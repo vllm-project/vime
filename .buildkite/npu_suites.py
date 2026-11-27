@@ -75,6 +75,7 @@ class Preset(NamedTuple):
 
 
 A3_2 = Preset("a3", "npu-2")
+A3_3 = Preset("a3", "npu-3")
 A3_4 = Preset("a3", "npu-4")
 A3_8 = Preset("a3", "npu-8")
 A3_16 = Preset("a3", "npu-16")
@@ -94,6 +95,12 @@ SUITES = {
     "smk": [
         # A3
         Case("npu/check_weight_checker_backend.py", A3_2),
+        Case(
+            "npu/test_qwen3_moe_ep2_weight_checker_npu.py",
+            A3_3,
+            extra_args="--junitxml=managed-ep2.xml",
+            env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2"},
+        ),
         Case("test_delta_disk_weight_update.py", A3_4),
         Case("test_qwen3_4B_npu.py", A3_8),
         Case("test_qwen3_4B_eagle3_npu.py", A3_8),
@@ -215,6 +222,8 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
+    if case.script == "npu/test_qwen3_moe_ep2_weight_checker_npu.py":
+        step["artifact_paths"] = ["managed-ep2.xml"]
     return step
 
 

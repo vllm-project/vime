@@ -1,14 +1,18 @@
 """Single-node NPU integration test. Run from the repository root with
-VIME_PLATFORM=npu python tests/test_qwen3_moe_ep2_weight_checker_npu.py
+VIME_PLATFORM=npu python tests/npu/test_qwen3_moe_ep2_weight_checker_npu.py
 on a dedicated three-NPU allocation with the paired Megatron/vLLM runtimes.
 """
 
+import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
+
+import pytest
 
 
 def prepare(directory):
@@ -48,8 +52,26 @@ def prepare(directory):
     return model_dir, prompts
 
 
-def main():
+def runtime_revision(module):
+    package = Path(module.__file__).resolve().parent
+    if (package.parent / ".git").exists():
+        sha = subprocess.check_output(["git", "-C", str(package.parent), "rev-parse", "HEAD"], text=True).strip()
+    else:
+        direct_url = metadata.distribution(module.__name__).read_text("direct_url.json")
+        sha = json.loads(direct_url or "{}").get("vcs_info", {}).get("commit_id")
+    return {"version": metadata.version(module.__name__), "sha": sha, "path": str(package)}
+
+
+@pytest.mark.system
+@pytest.mark.skipif(os.environ.get("VIME_PLATFORM") != "npu", reason="requires a dedicated three-NPU allocation")
+def test_managed_ep2_first_weight_update(record_testsuite_property):
     import ray
+    import vllm
+    import vllm_ascend
+
+    revisions = {module.__name__: runtime_revision(module) for module in (vllm, vllm_ascend)}
+    record_testsuite_property("managed_ep2_runtime", json.dumps(revisions))
+    print(f"Managed EP2 runtime: {json.dumps(revisions)}", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="vime-ep2-") as tmp:
         model, prompts = prepare(Path(tmp))
@@ -77,7 +99,7 @@ def main():
             --vllm-max-num-seqs 4 --vllm-max-num-batched-tokens 128 --vllm-kv-cache-memory 268435456
             --vllm-additional-config '{{"weight_nz_mode":0}}' --check-weight-update-equal --weight-checker-timeout 300
         """
-        repo = Path(__file__).resolve().parents[1]
+        repo = Path(__file__).resolve().parents[2]
         with ray.init(address="local", num_gpus=0, resources={"NPU": 3}, include_dashboard=False) as cluster:
             completed = subprocess.run(
                 [sys.executable, str(repo / "train.py"), *shlex.split(args)],
@@ -91,9 +113,10 @@ def main():
             print(completed.stdout, flush=True)
             completed.check_returncode()
             assert "Weight checker passed; generation is ready" in completed.stdout, "First-sync check was skipped"
+            assert "step 0:" in completed.stdout, "Megatron did not complete the training step"
 
 
 if __name__ == "__main__":
     os.environ.setdefault("VIME_PLATFORM", "npu")
     os.environ.setdefault("RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES", "1")
-    main()
+    raise SystemExit(pytest.main([__file__, "-q", "-rs", "-s", *sys.argv[1:]]))
