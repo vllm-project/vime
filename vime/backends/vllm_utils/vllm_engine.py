@@ -22,7 +22,11 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
-from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes
+from vime.backends.vllm_utils.weight_checker import (
+    ASCEND_WEIGHT_CHECKER_WORKER,
+    expected_rank_prefixes,
+    unpack_native_checksums,
+)
 from vime.platforms import current_platform
 from vime.ray.ray_actor import RayActor
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
@@ -464,14 +468,16 @@ class VLLMEngine(RayActor):
             raise ValueError(f"Unsupported weight checker action {action!r}")
         if action == "compare" and baseline is None:
             raise ValueError("Weight checker compare requires a baseline")
-        payload = {"action": action}
-        if action != "reset":
-            payload["include_worker_ids"] = True
-        if baseline is not None:
-            payload["baseline"] = baseline
-        return self._make_request(
-            "weight_checker", payload, timeout=getattr(self.args, "weight_checker_timeout", 300.0)
-        )
+        timeout = getattr(self.args, "weight_checker_timeout", 300.0)
+        if action == "reset":
+            return self._make_request("weight_checker", {"action": "reset"}, timeout=timeout)
+        response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
+        state = unpack_native_checksums(response)
+        if action == "checksum":
+            return state
+        current = state["checksums"]
+        mismatches = sorted(key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key))
+        return {"match": not mismatches, "mismatches": mismatches, "worker_ids": state["worker_ids"]}
 
     def get_weight_check_info(self) -> dict | None:
         if self.node_rank != 0:
@@ -899,6 +905,15 @@ def _compute_server_args(
             kwargs[key] = value
         if "model_path" in vllm_overrides:
             kwargs["model"] = str(vllm_overrides["model_path"])
+
+    if (
+        getattr(args, "check_weight_update_equal", False)
+        and current_platform().is_npu
+        and not args.rollout_external
+        and worker_type != "encoder"
+        and kwargs.get("worker_cls") in (None, "auto")
+    ):
+        kwargs["worker_cls"] = ASCEND_WEIGHT_CHECKER_WORKER
 
     speculative = kwargs.get("speculative_config")
     if (

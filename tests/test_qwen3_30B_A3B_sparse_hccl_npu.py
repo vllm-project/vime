@@ -236,7 +236,7 @@ def run_e2e(args):
                 self._seed_baseline = self._baseline_state()
             super().sleep()
 
-        def update_weights(self):
+        def update_weights(self, *, resume_generation: bool = True):
             updater = self.weight_updater
             root = self._rank == 0
             publish = updater._publish_flush
@@ -272,7 +272,7 @@ def run_e2e(args):
             updater._publish_flush = observe
             updater._send_seed = observe_seed
             try:
-                super().update_weights()
+                super().update_weights(resume_generation=resume_generation)
             finally:
                 updater._publish_flush = publish
                 updater._send_seed = send_seed

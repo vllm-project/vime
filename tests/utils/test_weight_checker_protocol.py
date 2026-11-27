@@ -15,7 +15,12 @@ pytestmark = pytest.mark.unit
         ({"tensor_parallel_size": 2}, {"dp0:pp0:pcp0:tp0", "dp0:pp0:pcp0:tp1"}),
         ({"data_parallel_size": 2}, {"dp0:pp0:pcp0:tp0", "dp1:pp0:pcp0:tp0"}),
         (
-            {"data_parallel_size": 8, "data_parallel_index": 3, "data_parallel_external_lb": True},
+            {
+                "data_parallel_size": 8,
+                "data_parallel_index": 3,
+                "data_parallel_rank": 0,
+                "data_parallel_external_lb": True,
+            },
             {"dp3:pp0:pcp0:tp0"},
         ),
         (

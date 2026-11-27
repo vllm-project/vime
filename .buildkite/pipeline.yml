@@ -113,6 +113,7 @@ steps:
           python tests/test_docs_consistency.py
           python tests/test_placement_group.py
           python tests/test_external_vllm_engines.py
+          python tests/test_weight_checker.py
           python tests/plugin_contracts/test_plugin_rollout_contracts.py
           python tests/plugin_contracts/test_plugin_runtime_hook_contracts.py
           python tests/plugin_contracts/test_plugin_path_loading_contracts.py
@@ -259,8 +260,7 @@ steps:
             tests/test_vllm_server_control.py \
             tests/test_vllm_runtime.py \
             tests/observability/test_trace_utils.py; do
-            echo "Running $$test_file"
-            python -X faulthandler -m pytest "$$test_file"
+            python -m pytest "$$test_file"
           done
         '
 

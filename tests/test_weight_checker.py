@@ -420,23 +420,14 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
                 state.paused = path == "/pause"
                 body = {"status": "paused" if state.paused else "resumed"}
             elif payload["action"] == "checksum":
-                assert payload["include_worker_ids"] is True
-                body = {"checksums": checksums(), "worker_ids": {"dp0:pp0:pcp0:tp0": state.worker_id}}
+                assert payload == {"action": "checksum"}
+                body = {"checksums": {**checksums(), "__vime_worker_id__:dp0:pp0:pcp0:tp0": state.worker_id}}
             elif payload["action"] == "reset":
                 with torch.no_grad():
                     model.weight.zero_()
                 body = {"status": "reset"}
             else:
-                assert payload["include_worker_ids"] is True
-                current, baseline = checksums(), payload["baseline"]
-                mismatches = sorted(
-                    key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key)
-                )
-                body = {
-                    "match": not mismatches,
-                    "mismatches": mismatches,
-                    "worker_ids": {"dp0:pp0:pcp0:tp0": state.worker_id},
-                }
+                raise AssertionError(payload)
             self.respond(body)
 
         def log_message(self, *args):
@@ -511,3 +502,7 @@ def test_train_group_propagates_initial_resume_control(monkeypatch, tmp_path, tr
         )
     else:
         group._reload_rollout_weights_from_disk.assert_not_called()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

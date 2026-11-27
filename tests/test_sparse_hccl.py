@@ -1576,7 +1576,8 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     )
     sent = []
 
-    def send():
+    def send(*, resume_generation):
+        assert resume_generation is True
         events.append("send")
         if fail_update:
             raise RuntimeError("sparse update failed")
