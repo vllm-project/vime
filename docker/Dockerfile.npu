@@ -109,7 +109,6 @@ ENV SOC_VERSION=$SOC_VERSION \
     ASCEND_OPP_PATH=/usr/local/Ascend/ascend-toolkit/latest/opp \
     ASCEND_AICPU_PATH=/usr/local/Ascend/ascend-toolkit/latest \
     ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest \
-    VLLM_ASCEND_ENABLE_NZ=0 \
     RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 \
     HCCL_HOST_SOCKET_PORT_RANGE=60000-60050 \
     HCCL_NPU_SOCKET_PORT_RANGE=61000-61050 \
@@ -203,10 +202,14 @@ RUN pip install --no-deps /tmp/sunabako-wheels/*.whl && \
     rm -rf /tmp/sunabako-wheels
 
 # ring_flash_attn is a CUDA extension and is not used on Ascend.
+# speculators 0.9.0 requires numpy>=2/transformers>=5, which the pinned NPU
+# stack cannot satisfy; the library runs on the stack's own versions, so
+# install it without dependency resolution.
 RUN pip install \
       --constraint /tmp/vime-npu-constraints.txt \
       --requirement /root/vime/requirements.txt \
       'opentelemetry-exporter-otlp==1.45.1' && \
+    pip install --no-deps speculators==0.9.0 hs-connectors==0.9.0 && \
     pip install --no-deps --no-build-isolation -e /root/vime
 
 # Install the patched Python API and Rust extension together.

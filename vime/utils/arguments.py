@@ -158,18 +158,17 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Weight sync strategy. 'full' (default) broadcasts every parameter "
                     "every sync. 'delta' diffs each sync against a pinned-CPU snapshot of the "
-                    "previous one and ships only the changed bytes (disk transport only)."
+                    "previous one and ships only changed bytes (disk) or elements (sparse_hccl)."
                 ),
             )
             parser.add_argument(
                 "--update-weight-transport",
-                choices=["nccl", "disk"],
+                choices=["nccl", "disk", "sparse_hccl"],
                 default="nccl",
                 help=(
                     "Carrier for weight sync. In full mode, 'nccl' broadcasts chunks and "
                     "'disk' writes a complete HF checkpoint under --update-weight-disk-dir "
-                    "before engines reload it. Delta mode is 'disk' only: each host applies the "
-                    "published deltas into its local checkpoint and reloads via update_weights_from_disk."
+                    "before engines reload it. Delta mode supports disk or Ascend sparse_hccl."
                 ),
             )
             parser.add_argument(
@@ -608,6 +607,22 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "buffer size for update weight, in bytes. "
                     "This is used for updating weights by chunk and should be useful for MoE models."
+                ),
+            )
+            parser.add_argument(
+                "--update-weight-delta-batch-diff",
+                type=int,
+                default=32,
+                help="Number of local shards processed per sparse diff batch.",
+            )
+            parser.add_argument(
+                "--update-weight-delta-batch-gather",
+                type=int,
+                default=32,
+                help=(
+                    "Number of globally ordered Megatron directory rows combined into one "
+                    "sparse gather count matrix. The trigger is row-count-only so all ranks "
+                    "issue collectives in identical order."
                 ),
             )
             parser.add_argument(
@@ -1786,6 +1801,123 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
             return parser
 
+        def add_external_draft_training_arguments(parser):
+            """Add online external speculative Draft training arguments."""
+            group = parser.add_argument_group("external draft training")
+            group.add_argument(
+                "--enable-external-draft-training",
+                action="store_true",
+                default=False,
+                help="Train an external EAGLE3 or Qwen DSpark speculative Draft model during RL.",
+            )
+            group.add_argument("--draft-algorithm", choices=["eagle3", "dspark"], default="eagle3")
+            group.add_argument("--draft-model-path", type=str, default=None)
+            group.add_argument(
+                "--draft-target-embedding-path",
+                type=str,
+                default=None,
+                help="Target HF checkpoint used to initialize Draft embeddings; defaults to --hf-checkpoint.",
+            )
+            group.add_argument(
+                "--draft-target-embedding-key",
+                type=str,
+                default="model.embed_tokens.weight",
+            )
+            group.add_argument(
+                "--draft-model-factory-path",
+                type=str,
+                default=None,
+                help=(
+                    "Optional import path to a Draft model factory. The callable receives "
+                    "(args, device) and must return a compatible trainable Draft module. "
+                    "Qwen DSpark uses VIME's Speculators factory by default."
+                ),
+            )
+            # Kept so older launch scripts continue to parse. Actor-colocated
+            # Draft training no longer allocates a separate Draft worker group.
+            group.add_argument(
+                "--draft-num-nodes",
+                type=int,
+                default=1,
+                help="Deprecated and ignored; Draft training runs on Actor rank zero.",
+            )
+            group.add_argument(
+                "--draft-num-gpus-per-node",
+                type=int,
+                default=1,
+                help="Deprecated and ignored; Draft training runs on Actor rank zero.",
+            )
+            group.add_argument(
+                "--draft-feature-layer-ids",
+                type=str,
+                default=None,
+                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+            )
+            group.add_argument("--draft-collect-interval", type=int, default=1)
+            group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)
+            group.add_argument("--draft-max-samples-per-rollout-per-dp", type=int, default=16)
+            group.add_argument("--draft-max-tokens-per-rollout-per-dp", type=int, default=16384)
+            group.add_argument("--draft-hidden-window-mode", choices=["front", "random"], default="front")
+            group.add_argument("--draft-hidden-window-tokens", type=int, default=512)
+            group.add_argument("--draft-train-interval", type=int, default=1)
+            group.add_argument("--draft-train-steps-per-trigger", type=int, default=10)
+            group.add_argument("--draft-batch-size-per-gpu", type=int, default=4)
+            group.add_argument("--draft-learning-rate", type=float, default=1e-5)
+            group.add_argument("--draft-weight-decay", type=float, default=0.0)
+            group.add_argument("--draft-lr-scheduler-type", choices=["constant", "cosine"], default="constant")
+            group.add_argument("--draft-lr-warmup-steps", type=int, default=0)
+            group.add_argument(
+                "--draft-lr-total-steps",
+                type=int,
+                default=0,
+                help="Total Draft optimizer steps for cosine decay; 0 derives it from the rollout schedule.",
+            )
+            group.add_argument("--draft-max-grad-norm", type=float, default=1.0)
+            group.add_argument("--draft-temporal-decay", type=float, default=0.8)
+            group.add_argument("--draft-ttt-length", type=int, default=1)
+            group.add_argument("--draft-eagle3-loss-fn", type=str, default="kl_div")
+            group.add_argument(
+                "--draft-dspark-block-size",
+                type=int,
+                default=None,
+                help="DSpark block size; inferred from the checkpoint config when omitted.",
+            )
+            group.add_argument("--draft-dspark-max-anchors", type=int, default=64)
+            group.add_argument("--draft-dspark-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}')
+            group.add_argument("--draft-dspark-decay-gamma", type=float, default=4.0)
+            group.add_argument("--draft-dspark-confidence-head-alpha", type=float, default=1.0)
+            group.add_argument(
+                "--draft-dspark-per-position-loss-weight",
+                choices=["fixed-exp-decay", "dpace"],
+                default="fixed-exp-decay",
+            )
+            group.add_argument("--draft-dspark-dpace-alpha", type=float, default=0.5)
+            group.add_argument("--draft-publish-interval", type=int, default=1)
+            group.add_argument("--draft-publish-dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
+            group.add_argument("--draft-checkpoint-path", type=str, default=None)
+            group.add_argument("--draft-save-interval", type=int, default=None)
+            group.add_argument(
+                "--draft-save-hf",
+                type=str,
+                default=None,
+                help=(
+                    "Path template used to export a trained DSpark model in HuggingFace/Speculators format "
+                    "with Draft checkpoint saves and at the final rollout. Supports {rollout_id} formatting "
+                    "and must not resolve to "
+                    "--draft-model-path. With vLLM method=dspark, this option also enables the external "
+                    "Draft training replica and infers --draft-model-path from the speculative model."
+                ),
+            )
+            group.add_argument("--draft-queue-max-samples", type=int, default=2048)
+            group.add_argument("--draft-vocab-mapping-path", type=str, default=None)
+            group.add_argument("--draft-random-seed", type=int, default=1234)
+            group.add_argument(
+                "--draft-freeze-embeddings",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+            )
+            return parser
+
         def add_ci_arguments(parser):
             parser.add_argument(
                 "--ci-test",
@@ -1836,6 +1968,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
         parser = add_rollout_buffer_arguments(parser)
         parser = add_mtp_training_arguments(parser)
         parser = add_dspark_training_arguments(parser)
+        parser = add_external_draft_training_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
         reset_arg(
@@ -2064,7 +2197,13 @@ def vime_validate_args(args):
     get_pg_loss_type(args)
     validate_score_centering_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
-    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get("method") == "dspark"
+    # External-draft training owns the draft: with --enable-external-draft-training,
+    # method=dspark in the speculative config only configures vLLM serving, and the
+    # megatron-side DSpark submodule stays off (its draft_model.* params break HF
+    # target loading and would hijack the draft publication path).
+    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get(
+        "method"
+    ) == "dspark" and not getattr(args, "enable_external_draft_training", False)
 
     if args.rollout_temperature <= 0:
         raise ValueError(
@@ -2378,6 +2517,10 @@ def vime_validate_args(args):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
+    from vime.backends.speculative_training.config import validate_external_draft_args
+
+    validate_external_draft_args(args)
+
     if args.eval_max_context_len is None:
         logger.info(
             f"args.eval_max_context_len is not set. Use args.rollout_max_context_len {args.rollout_max_context_len} as default value."
@@ -2412,10 +2555,19 @@ def vime_validate_args(args):
             args.save_interval = 1
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
             raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
+    if args.update_weight_transport == "sparse_hccl":
+        from vime.platforms import current_platform
+
+        if not current_platform().is_npu:
+            raise ValueError("--update-weight-transport=sparse_hccl requires an NPU platform.")
+        if args.update_weight_mode != "delta" or args.colocate:
+            raise ValueError("sparse_hccl requires --update-weight-mode=delta without --colocate.")
+        if args.use_critic:
+            raise ValueError("sparse_hccl does not support critic training (--advantage-estimator ppo).")
     if args.update_weight_mode == "delta":
-        if args.update_weight_transport != "disk":
+        if args.update_weight_transport not in {"disk", "sparse_hccl"}:
             raise ValueError(
-                "--update-weight-mode=delta requires --update-weight-transport=disk, "
+                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse_hccl, "
                 f"got {args.update_weight_transport!r}."
             )
         if args.colocate:
@@ -2424,11 +2576,15 @@ def vime_validate_args(args):
                 "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
                 "(snapshot + diff + encode) is pure overhead."
             )
-        if not args.update_weight_local_checkpoint_dir:
+        if args.update_weight_transport == "disk" and not args.update_weight_local_checkpoint_dir:
             raise ValueError(
                 "--update-weight-mode=delta requires --update-weight-local-checkpoint-dir "
                 "(a rollout-host-local NVMe directory)."
             )
+        if args.update_weight_delta_batch_diff < 1:
+            raise ValueError("--update-weight-delta-batch-diff must be at least 1.")
+        if args.update_weight_delta_batch_gather < 1:
+            raise ValueError("--update-weight-delta-batch-gather must be at least 1.")
 
     if args.flush_cache_interval != 1:
         if args.colocate or args.offload_rollout or args.release_train:

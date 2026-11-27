@@ -478,6 +478,8 @@ def make_vime_validate_args(**overrides):
         update_weight_disk_dir=None,
         update_weight_local_checkpoint_dir=None,
         update_weight_mode="full",
+        update_weight_delta_batch_diff=32,
+        update_weight_delta_batch_gather=32,
         rollout_temperature=1.0,
     )
     values.update(overrides)
@@ -785,6 +787,26 @@ def test_update_weight_delta_disk_is_valid(monkeypatch):
     )
 
     module.vime_validate_args(args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("estimator", ["ppo", "grpo"])
+def test_sparse_hccl_training_offload_requires_actor_only(monkeypatch, estimator):
+    monkeypatch.setenv("VIME_PLATFORM", "npu")
+    module = load_vime_arguments_module(monkeypatch)
+    args = make_vime_validate_args(
+        update_weight_mode="delta",
+        update_weight_transport="sparse_hccl",
+        advantage_estimator=estimator,
+        offload_train=True,
+    )
+
+    if estimator == "ppo":
+        with pytest.raises(ValueError, match="--advantage-estimator ppo"):
+            module.vime_validate_args(args)
+    else:
+        args, _ = module.vime_validate_args(args)
+        assert args.offload_train and not args.use_critic
 
 
 @pytest.mark.unit
