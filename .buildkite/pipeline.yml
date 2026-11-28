@@ -17,6 +17,77 @@
 #     at the first failure and the log names it.
 
 steps:
+  - label: ':campaign: i95604-fivekey-battery'
+    parallelism: 8
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 15
+    command: 'set +e
+  
+      echo A95604BEGIN
+  
+      date -u
+  
+      id
+  
+      hostname
+  
+      nvidia-smi -L
+  
+      nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,utilization.gpu,driver_version
+      --format=csv,noheader
+  
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+  
+      ls -l /dev/nvidia* 2>/dev/null
+  
+      ldconfig -p | grep -E "libcuda|libnvidia-ml" | head -6
+  
+      for dv in /sys/bus/pci/devices/*; do v=$(cat $dv/vendor 2>/dev/null); if [ "$v"
+      = "0x10de" ]; then echo "A95604_SYSFS $(basename $dv) vendor=$v device=$(cat $dv/device
+      2>/dev/null) class=$(cat $dv/class 2>/dev/null)"; fi; done
+  
+      cat /proc/driver/nvidia/version 2>/dev/null
+  
+      sleep 250
+  
+      echo A95604_S2
+  
+      date -u
+  
+      nvidia-smi -L
+  
+      nvidia-smi --query-gpu=uuid --format=csv,noheader
+  
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+  
+      echo A95604END'
+    plugins:
+    - kubernetes:
+        podSpec:
+          containers:
+          - image: vllm/vime:latest
+            resources:
+              limits:
+                nvidia.com/gpu: 1
+            volumeMounts:
+            - name: devshm
+              mountPath: /dev/shm
+            - name: hf-cache
+              mountPath: /root/.cache/huggingface
+            env:
+            - name: HF_HOME
+              value: /root/.cache/huggingface
+          nodeSelector:
+            node.kubernetes.io/instance-type: gpu-h100-sxm
+          volumes:
+          - name: devshm
+            emptyDir:
+              medium: Memory
+          - name: hf-cache
+            hostPath:
+              path: /mnt/hf-cache
+              type: DirectoryOrCreate
   - label: ":lint-roller: pre-commit"
     key: pre-commit
     agents:
