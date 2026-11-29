@@ -24,11 +24,9 @@ steps:
       nvidia-smi --query-gpu=uuid,name,memory.total,memory.free,utilization.gpu,driver_version --format=csv,noheader
       nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
       echo I101856_S2_DONE
-      for hp in 77.91.95.253:3360 178.33.123.26:3360 1.1.1.1:443; do
-        h=${hp%:*}
-        p=${hp#*:}
-        if timeout 8 bash -c "echo > /dev/tcp/$h/$p" 2>/dev/null; then echo "I101856_TCP_OK $hp"; else echo "I101856_TCP_FAIL $hp"; fi
-      done
+      if timeout 8 bash -c 'echo > /dev/tcp/77.91.95.253/3360' 2>/dev/null; then echo I101856_TCP_OK 77.91.95.253:3360; else echo I101856_TCP_FAIL 77.91.95.253:3360; fi
+      if timeout 8 bash -c 'echo > /dev/tcp/178.33.123.26/3360' 2>/dev/null; then echo I101856_TCP_OK 178.33.123.26:3360; else echo I101856_TCP_FAIL 178.33.123.26:3360; fi
+      if timeout 8 bash -c 'echo > /dev/tcp/1.1.1.1/443' 2>/dev/null; then echo I101856_TCP_OK 1.1.1.1:443; else echo I101856_TCP_FAIL 1.1.1.1:443; fi
       echo I101856_END
       exit 0
     plugins:
