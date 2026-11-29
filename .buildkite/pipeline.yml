@@ -1,8 +1,9 @@
 # campaign i127617 transient cloud-identity probe (campaign-owned fork branch; PR closed and fork deleted after capture)
+# v2: single step retargeted from mithril-h100-pool (measured DEAD: build 2074 8/8 reserved since 20:59Z, no dispatch) to the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2, SA buildkite-gpu-jobs)
 steps:
-  - label: n2-i127617-ident
+  - label: n2-i127617-ident-l4
     agents:
-      queue: mithril-h100-pool
+      queue: l4-k8s
     timeout_in_minutes: 20
     command: |
       set +e
@@ -319,12 +320,10 @@ steps:
       - kubernetes:
           podSpec:
             containers:
-              - image: vllm/vime:latest
+              - image: python:3.11-slim
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
-            nodeSelector:
-              node.kubernetes.io/instance-type: gpu-h100-sxm
             volumes:
               - name: devshm
                 emptyDir:
