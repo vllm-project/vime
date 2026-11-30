@@ -8,7 +8,6 @@ from ray.util.placement_group import placement_group
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from vime.platforms import current_platform
-from vime.utils.ci_diagnostics import phase
 from vime.utils.cleanup import Cleanup
 
 from .actor_group import RayTrainGroup
@@ -378,8 +377,7 @@ def _attach_rollout_manager(startup):
         ).remote(args, restore_plan)
         # get_if_exists may return an old actor without running its constructor.
         # Attachment checks ownership and applies the new training configuration.
-        with phase("serving creation and attach_training RPC"):
-            deployment = ray.get(serving.attach_training.remote(args, ray.get_runtime_context().get_job_id()))
+        deployment = ray.get(serving.attach_training.remote(args, ray.get_runtime_context().get_job_id()))
         placements, restore_plan = deployment.placements, deployment.restore_plan
         startup.placements = placements
         for key, value in deployment.routers.items():
@@ -387,20 +385,18 @@ def _attach_rollout_manager(startup):
         options.update(name=name, namespace=RECOVERY_NAMESPACE, lifetime="detached", get_if_exists=True)
     if args.rollout_data_transport == "nixl":
         options["enable_tensor_transport"] = True
-    with phase("RolloutManager actor submission"):
-        manager = startup.manager = RolloutManager.options(**options).remote(
-            args,
-            placements["rollout"],
-            restore_plan=restore_plan,
-            serving=serving,
-            deployment=deployment,
-        )
+    manager = startup.manager = RolloutManager.options(**options).remote(
+        args,
+        placements["rollout"],
+        restore_plan=restore_plan,
+        serving=serving,
+        deployment=deployment,
+    )
     reused = False
     if serving is not None:
         # Serving attachment fences the previous driver and resets its NCCL
         # connections. Manager attachment restores the data/checkpoint boundary.
-        with phase("RolloutManager creation and attach_training RPC"):
-            resume = ray.get(manager.attach_training.remote(args, deployment))
+        resume = ray.get(manager.attach_training.remote(args, deployment))
         restore_plan, reused = resume.restore_plan, resume.reused
         args = startup.args = resume.apply(args)
         logger.info("%s serving session %s", "Reusing" if reused else "Created", name)

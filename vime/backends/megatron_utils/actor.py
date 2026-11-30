@@ -20,7 +20,6 @@ from vime.observability.timer import Timer, inverse_timer, timer, with_defer
 from vime.platforms import current_platform
 from vime.ray.train_actor import TrainRayActor
 from vime.utils import accelerator
-from vime.utils.ci_diagnostics import phase
 from vime.utils.data import process_rollout_data
 from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.memory_utils import clear_memory, print_memory, reset_cuda_stack_size
@@ -91,22 +90,17 @@ class MegatronTrainRayActor(TrainRayActor):
         self.prof = TrainProfiler(args)
 
         # read config and tokenizer serialized to prevent concurrent writing bug.
-        with phase(f"training rank={self._rank} tokenizer and configuration loading"):
-            for i in range(args.num_gpus_per_node):
-                if i == dist.get_rank() % args.num_gpus_per_node:
-                    self.hf_config = load_hf_config(args.hf_checkpoint, trust_remote_code=True)
-                    self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
-                dist.barrier(group=get_gloo_group())
-
+        for i in range(args.num_gpus_per_node):
+            if i == dist.get_rank() % args.num_gpus_per_node:
+                self.hf_config = load_hf_config(args.hf_checkpoint, trust_remote_code=True)
+                self.tokenizer = AutoTokenizer.from_pretrained(self.args.hf_checkpoint, trust_remote_code=True)
             dist.barrier(group=get_gloo_group())
 
-        with phase(
-            f"training rank={self._rank} model and optimizer initialization "
-            f"pin_cpu_params={getattr(args, 'pin_cpu_params', None)}"
-        ):
-            self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
-                args, role
-            )
+        dist.barrier(group=get_gloo_group())
+
+        self.model, self.optimizer, self.opt_param_scheduler, loaded_rollout_id = initialize_model_and_optimizer(
+            args, role
+        )
 
         vpp_size = mpu.get_virtual_pipeline_model_parallel_world_size() or 1
         if vpp_size > 1:

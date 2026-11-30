@@ -19,7 +19,6 @@ from vime.observability.rollout_data_utils import (
 from vime.observability.rollout_metrics import log_eval_rollout_data, log_rollout_data
 from vime.rollout.base_types import RolloutFnTrainOutput, call_rollout_fn
 from vime.rollout.sample_hooks import set_current_rollout_id
-from vime.utils.ci_diagnostics import phase
 from vime.utils.cleanup import Cleanup
 from vime.utils.http_utils import init_http_client
 from vime.utils.misc import load_function
@@ -121,15 +120,13 @@ class RolloutManager:
                                 excluded.add(receipt["position"])
                     self.data_source.restore_manager(self.recovery.source_state, excluded=sorted(excluded))
         else:
-            with phase("RolloutManager data source, tokenizer and dataset loading"):
-                self.data_source = data_source_cls(args)
+            self.data_source = data_source_cls(args)
             if self.recovery is not None and self.recovery.source_state is not None:
                 self.data_source.load_state_dict(self.recovery.source_state)
 
-        with phase("RolloutManager rollout functions import"):
-            self.generate_rollout = load_function(self.args.rollout_function_path)
-            self.eval_generate_rollout = load_function(self.args.eval_function_path)
-            self.batch_builder = BatchBuilder(args, controller=self.controller)
+        self.generate_rollout = load_function(self.args.rollout_function_path)
+        self.eval_generate_rollout = load_function(self.args.eval_function_path)
+        self.batch_builder = BatchBuilder(args, controller=self.controller)
         logger.info(f"import {self.args.rollout_function_path} as generate_rollout function.")
         logger.info(f"import {self.args.eval_function_path} as eval_generate_rollout function.")
 

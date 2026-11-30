@@ -19,7 +19,7 @@ NPU suites to run via a multi-select field:
 - **`smk`** — runs all registered smoke cases on their declared hardware. Qwen3-4B
   runs twice, once on eight A3 devices and once on eight A5 devices (four training,
   four rollout). The other smoke cases run on A3. The uploader resolves
-  `quay.io/ascend/vime:vime-latest` for A3 and `quay.io/ascend/vime:vime-latest-a5`
+  `quay.io/ascend/vime:vime-latest` for A3 and `quay.io/ascend/vime:vime-a5-latest`
   for A5 once per build. Both tags must exist for a prebuilt smoke run.
 - **`image-build`** — includes `smk` and builds a commit image for each hardware
   variant used by the selected tests. This mode can run before prebuilt tags exist.

@@ -1,10 +1,7 @@
 import os
 import shlex
 
-from vime.utils.ci_diagnostics import phase
-
-with phase("test utilities import"):
-    import vime.utils.external_utils.command_utils as U
+import vime.utils.external_utils.command_utils as U
 
 
 TEST_ROOT = os.environ.get("HF_HOME") or "/root"
@@ -19,10 +16,8 @@ def prepare():
     dataset_dir = shlex.quote(DATASET_DIR)
 
     U.exec_command(f"mkdir -p {models_dir} {datasets_dir}")
-    with phase("model download"):
-        U.exec_command(f"hf download Qwen/Qwen3-4B --local-dir {model_dir}")
-    with phase("dataset download"):
-        U.exec_command("hf download --repo-type dataset zhuzilin/dapo-math-17k " f"--local-dir {dataset_dir}")
+    U.exec_command(f"hf download Qwen/Qwen3-4B --local-dir {model_dir}")
+    U.exec_command("hf download --repo-type dataset zhuzilin/dapo-math-17k " f"--local-dir {dataset_dir}")
 
 
 def execute():

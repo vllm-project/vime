@@ -31,8 +31,6 @@ IMAGE_REGISTRY = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry"
 IMAGE_NAME = "vime-ci-npu"
 VIME_IMAGE_TAG = os.environ.get("BUILDKITE_COMMIT", "latest")
 BUILDKITE_SOURCE = os.environ.get("BUILDKITE_SOURCE", "")
-# Keep the PR #547 prebuilt A5 run comparable to Buildkite #754.
-A5_754_IMAGE = "quay.io/ascend/vime@sha256:bd980b0006615c023c1aba6ae350b94999ca73ce4964b34385abeb623bf5b973"
 
 
 @dataclass(frozen=True)
@@ -93,18 +91,16 @@ class Case:
 
 SUITES = {
     "smk": [
-        # Temporarily pause A3 cases while validating the A5 runtime environment.
-        # Case("test_delta_disk_weight_update.py", A3_4),
-        # Case("test_qwen3_4B_npu.py", A3_8),
-        # Temporary for Buildkite #752. Remove this flag after diagnosing the rollout HCCL failure.
-        Case("test_qwen3_4B_npu.py", A5_8, env={"VIME_CI_A5_HCCL_PROBE": "1"}),
-        # Case("test_qwen3_4B_eagle3_npu.py", A3_8),
-        # Case("test_qwen3_4B_dspark_npu.py", A3_8),
-        # Case("test_qwen3_30B_A3B_npu.py", A3_16),
-        # Case("test_qwen3_vl_8B_npu.py", A3_8),
-        # Case("test_glm4.7_30B_A3B_npu.py", A3_16),
+        Case("test_delta_disk_weight_update.py", A3_4),
+        Case("test_qwen3_4B_npu.py", A3_8),
+        Case("test_qwen3_4B_npu.py", A5_8),
+        Case("test_qwen3_4B_eagle3_npu.py", A3_8),
+        Case("test_qwen3_4B_dspark_npu.py", A3_8),
+        Case("test_qwen3_30B_A3B_npu.py", A3_16),
+        Case("test_qwen3_vl_8B_npu.py", A3_8),
+        Case("test_glm4.7_30B_A3B_npu.py", A3_16),
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
-        # Case("test_qwen3.6_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
+        Case("test_qwen3.6_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
     ],
     "nightly": [],
 }
@@ -155,7 +151,7 @@ def selected_suites(values: list[str]) -> list:
     return [s for s in SUITES if s in values]
 
 
-def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) -> dict:
+def npu_step(suite: str, case: Case, image: str) -> dict:
     hardware = HARDWARE[case.preset.variant]
     step_env = {
         "VIME_TEST_ENABLE_INFINITE_RUN": "false",
@@ -185,9 +181,6 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
                 "volumeMounts": [{"name": name, "mountPath": path, "readOnly": True} for name, path, _ in paths],
             }
         ]
-        if replay_754:
-            pod_patch["nodeSelector"] = {"kubernetes.io/hostname": "lab-worker-a5-01"}
-            step_env["VIME_CI_A5_EXPECTED_CHIPS"] = "4,5,6,7"
 
     commands = [
         'echo "INFO: update NPU environment"',
@@ -200,10 +193,7 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
     ]
     if hardware.toolkit_env:
         commands.append(f"source {hardware.toolkit_env} || exit 1")
-    test_command = f"python tests/{case.script} {case.extra_args}".rstrip()
-    if case.preset.variant == "a5":
-        test_command = f"python .buildkite/scripts/a5_diagnostics.py -- {test_command}"
-    commands.append(test_command)
+    commands.append(f"python tests/{case.script} {case.extra_args}".rstrip())
     command = "bash -c '" + "\n".join(commands) + "'"
 
     label = f":fire: {suite} [{case.preset.variant.upper()} {case.preset.resource_class}]: {case.script} {case.extra_args}".rstrip()
@@ -219,8 +209,6 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
         "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
-    if case.preset.variant == "a5":
-        step["artifact_paths"] = ["a5-diagnostics/**/*"]
     return step
 
 
@@ -244,27 +232,23 @@ def generate_steps(values: list[str], *, include_builds: bool) -> list[dict]:
     build_images = "image-build" in values or BUILDKITE_SOURCE == "schedule"
     cases = [(suite, case) for suite in suites for case in SUITES[suite]]
     variants = {case.preset.variant for _, case in cases}
-    # Temporarily pause the scheduled A3 image refresh for the A5-only run.
-    # if BUILDKITE_SOURCE == "schedule":
-    #     variants.add("a3")
+    if BUILDKITE_SOURCE == "schedule":
+        variants.add("a3")
 
     images = {}
     steps = []
-    replay_754 = not build_images and os.environ.get("BUILDKITE_PULL_REQUEST") == "547"
     for variant in sorted(variants):
         hardware = HARDWARE[variant]
         if build_images:
             images[variant] = f"{IMAGE_REGISTRY}/{IMAGE_NAME}:{hardware.build_tag}"
             if include_builds:
                 steps.append(build_image_step(variant, hardware))
-        elif variant == "a5" and replay_754:
-            images[variant] = A5_754_IMAGE
         else:
             images[variant] = resolve_digest(hardware.default_image)
 
     for suite, case in cases:
         variant = case.preset.variant
-        step = npu_step(suite, case, images[variant], replay_754=replay_754 and variant == "a5")
+        step = npu_step(suite, case, images[variant])
         if build_images:
             step["depends_on"] = HARDWARE[variant].build_key
         steps.append(step)

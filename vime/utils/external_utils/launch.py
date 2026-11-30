@@ -10,7 +10,6 @@ the actual `exec_command` calls live in `command_utils`.
 """
 
 import json
-import os
 import shlex
 from dataclasses import dataclass, field
 
@@ -112,9 +111,6 @@ def launch_commands(
     extra_env = extra_env or {}
     all_env = {**platform.env, **extra_env}
     all_env["VIME_PLATFORM"] = platform.name
-    diagnostics_dir = os.environ.get("VIME_CI_DIAGNOSTICS_DIR")
-    if diagnostics_dir:
-        all_env["VIME_CI_DIAGNOSTICS_DIR"] = diagnostics_dir
     cmds: list = []
     if not external_ray and not ray_running:
         # Export the device env BEFORE `ray start` so the raylet and the actors it spawns
@@ -126,8 +122,6 @@ def launch_commands(
         )
 
     runtime_env = {"env_vars": {"no_proxy": f"127.0.0.1,{master_addr}", "MASTER_ADDR": master_addr, **all_env}}
-    if diagnostics_dir:
-        runtime_env["worker_process_setup_hook"] = "vime.utils.ci_diagnostics.setup_worker"
     src = f'source "{repo_base_dir}/scripts/models/{megatron_model_type}.sh" && ' if megatron_model_type else ""
     model_args = "${MODEL_ARGS[@]}" if megatron_model_type else ""
     cmds.append(
