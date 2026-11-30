@@ -48,6 +48,7 @@ steps:
       VIME_IMAGE_TAG: "${BUILDKITE_COMMIT}"
       IMAGE_NAME: "vime-ci-npu"
       IMAGE_REGISTRY: "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry"
+      BASE_IMAGE: "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/vllm-ascend-ci"
       RUST_IMAGE: "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vllm-ascend/rust:1.95-bookworm"
       CARGO_REGISTRY: "sparse+https://rsproxy.cn/index/"
       GITHUB_MIRROR: "https://gh-proxy.test.osinfra.cn/https://github.com/"
@@ -58,11 +59,15 @@ steps:
       echo "Image: $${IMAGE_REGISTRY}/$${IMAGE_NAME}:$${VIME_IMAGE_TAG}"
       echo "buildkitd address: $${BUILDKITD_ADDR}"
 
-      if ! command -v buildctl &> /dev/null; then
+      if ! command -v buildctl > /dev/null 2>&1; then
         echo "Installing buildctl..."
         mkdir -p /tmp/buildkit
         BUILDKIT_VERSION="v0.29.0"
-        wget -q "https://gh-proxy.test.osinfra.cn/https://github.com/moby/buildkit/releases/download/$${BUILDKIT_VERSION}/buildkit-$${BUILDKIT_VERSION}.linux-arm64.tar.gz" -O /tmp/buildkit.tar.gz
+        # curl, not wget: this step runs in the default Buildkite agent image
+        # (Alpine), whose wget is a BusyBox applet that cannot fetch https
+        # through an HTTP proxy (it never sends CONNECT). curl tunnels via the
+        # proxy and follows redirects (-L).
+        curl -fsSL "https://gh-proxy.test.osinfra.cn/https://github.com/moby/buildkit/releases/download/$${BUILDKIT_VERSION}/buildkit-$${BUILDKIT_VERSION}.linux-arm64.tar.gz" -o /tmp/buildkit.tar.gz
         tar -xzf /tmp/buildkit.tar.gz -C /tmp/buildkit
         cp /tmp/buildkit/bin/buildctl /usr/local/bin/
       fi
@@ -70,6 +75,29 @@ steps:
       sed -i '/^# syntax=docker\/dockerfile:1\.7$$/d' docker/Dockerfile.npu
 
       export DOCKER_CONFIG=/home/user/.docker
+      BASE_IMAGE_TAG="$$(sed -n 's/^ARG BASE_IMAGE_TAG=//p' docker/Dockerfile.npu)"
+      test -n "$${BASE_IMAGE_TAG}"
+      BASE_IMAGE_PROBE_DIR="$$(mktemp -d)"
+      trap 'rm -rf "$${BASE_IMAGE_PROBE_DIR}"' EXIT
+      printf 'FROM %s:%s\n' "$${BASE_IMAGE}" "$${BASE_IMAGE_TAG}" > "$${BASE_IMAGE_PROBE_DIR}/Dockerfile"
+
+      # Fall back to the Dockerfile default when the internal tag is unavailable.
+      if ! timeout 60 buildctl \
+        --addr="$${BUILDKITD_ADDR}" \
+        --tlscacert=/home/user/.docker/ca.pem \
+        --tlscert=/home/user/.docker/cert.pem \
+        --tlskey=/home/user/.docker/key.pem \
+        build \
+        --frontend dockerfile.v0 \
+        --local context="$${BASE_IMAGE_PROBE_DIR}" \
+        --local dockerfile="$${BASE_IMAGE_PROBE_DIR}" \
+        --opt image-resolve-mode=pull \
+        --progress=plain; then
+        BASE_IMAGE="$$(sed -n 's/^ARG BASE_IMAGE=//p' docker/Dockerfile.npu)"
+        test -n "$${BASE_IMAGE}"
+        echo "Internal base image unavailable; using $${BASE_IMAGE}:$${BASE_IMAGE_TAG}"
+      fi
+
       buildctl \
         --addr="$${BUILDKITD_ADDR}" \
         --tlscacert=/home/user/.docker/ca.pem \
@@ -80,12 +108,11 @@ steps:
         --local context=. \
         --local dockerfile=./docker \
         --opt filename=Dockerfile.npu \
+        --opt build-arg:BASE_IMAGE="$${BASE_IMAGE}" \
         --opt build-arg:VIME_COMMIT="$${VIME_IMAGE_TAG}" \
         --opt build-arg:RUST_IMAGE="$${RUST_IMAGE}" \
         --opt build-arg:CARGO_REGISTRY="$${CARGO_REGISTRY}" \
         --opt build-arg:GITHUB_MIRROR="$${GITHUB_MIRROR}" \
-        --opt build-arg:APTMIRROR=http://cache-service.nginx-pypi-cache.svc.cluster.local:8081 \
-        --opt build-arg:PIP_INDEX_URL=http://cache-service.nginx-pypi-cache.svc.cluster.local/pypi/simple \
         --secret id=dockerconfig,src=/home/user/.docker/config.json \
         --output type=image,name=$${IMAGE_REGISTRY}/$${IMAGE_NAME}:$${VIME_IMAGE_TAG},push=true \
         --progress=plain
