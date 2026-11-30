@@ -73,6 +73,7 @@ def execute():
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
         "--optimizer-cpu-offload "
+        "--no-pin-cpu-params "
         "--overlap-cpu-optimizer-d2h-h2d "
         "--use-precision-aware-optimizer "
     )

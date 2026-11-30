@@ -173,10 +173,11 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
 
     pod_patch = {"imagePullSecrets": [{"name": "swr-secret"}]}
     if case.preset.variant == "a5":
-        # Use the node's driver topology. Some deployments also provision rootinfo.
-        paths = [("ascend-driver-topo", "/usr/local/Ascend/driver/topo", "Directory")]
-        if os.environ.get("VIME_A5_MOUNT_ROOTINFO") == "1":
-            paths.append(("hccl-rootinfo", "/etc/hccl_rootinfo.json", "File"))
+        # HCCL reads the node's rootinfo and the topology file it references.
+        paths = [
+            ("ascend-driver-topo", "/usr/local/Ascend/driver/topo", "Directory"),
+            ("hccl-rootinfo", "/etc/hccl_rootinfo.json", "File"),
+        ]
         pod_patch["volumes"] = [{"name": name, "hostPath": {"path": path, "type": kind}} for name, path, kind in paths]
         pod_patch["containers"] = [
             {
