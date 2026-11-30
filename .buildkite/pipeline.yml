@@ -26,3 +26,5 @@ steps:
               - name: devshm
                 emptyDir:
                   medium: Memory
+
+# synchronize discriminator event (intent 148546)
