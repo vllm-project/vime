@@ -200,7 +200,10 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
     ]
     if hardware.toolkit_env:
         commands.append(f"source {hardware.toolkit_env} || exit 1")
-    commands.append(f"python tests/{case.script} {case.extra_args}".rstrip())
+    test_command = f"python tests/{case.script} {case.extra_args}".rstrip()
+    if case.preset.variant == "a5":
+        test_command = f"python .buildkite/scripts/a5_diagnostics.py -- {test_command}"
+    commands.append(test_command)
     command = "bash -c '" + "\n".join(commands) + "'"
 
     label = f":fire: {suite} [{case.preset.variant.upper()} {case.preset.resource_class}]: {case.script} {case.extra_args}".rstrip()
@@ -216,6 +219,8 @@ def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) ->
         "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
+    if case.preset.variant == "a5":
+        step["artifact_paths"] = ["a5-diagnostics/**/*"]
     return step
 
 

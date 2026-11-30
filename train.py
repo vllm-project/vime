@@ -1,11 +1,14 @@
 import logging
 
-import ray
+from vime.utils.ci_diagnostics import phase
 
-from vime.platforms import current_platform
+with phase("driver imports"):
+    import ray
 
-if current_platform().is_npu:
-    import vime.backends.megatron_utils  # noqa: F401
+    from vime.platforms import current_platform
+
+    if current_platform().is_npu:
+        import vime.backends.megatron_utils  # noqa: F401
 
 from vime.backends.speculative_training.draft_group import DraftTrainingLoop
 from vime.data.checkpoint import save_checkpoint
@@ -19,7 +22,8 @@ from vime.utils.misc import should_run_periodic_action
 def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
     release_train = args.release_train
 
-    actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
+    with phase("training actors creation and initialization"):
+        actor_model, critic_model = create_training_models(args, pgs, rollout_manager)
     draft_model = create_draft_model(args, actor_model)
     draft_loop = DraftTrainingLoop(args, draft_model) if draft_model is not None else None
 
@@ -27,7 +31,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         ray.get(rollout_manager.onload_weights.remote())
 
     # Always push actor weights to rollout once weights are loaded.
-    actor_model.update_weights()
+    with phase("initial training to serving weight transfer"):
+        actor_model.update_weights()
     # Reattached async producers stay paused until restored weights are installed.
     # This startup notification resumes them once, before entering the train loop.
     ray.get(rollout_manager.training_ready.remote())
@@ -56,7 +61,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
-        rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
+        with phase(f"rollout {rollout_id} generation"):
+            rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
 
         if args.offload_rollout:
             ray.get(rollout_manager.offload.remote())
@@ -75,7 +81,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             else:
                 ray.get(value_refs)
         else:
-            actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            with phase(f"rollout {rollout_id} training"):
+                actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
@@ -114,7 +121,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             ray.get(rollout_manager.onload_weights.remote())
         if draft_snapshot is not None:
             actor_model.set_external_draft_weights(*draft_snapshot)
-        actor_model.update_weights()
+        with phase(f"rollout {rollout_id} weight transfer"):
+            actor_model.update_weights()
         if draft_snapshot is not None:
             draft_loop.commit_publish(rollout_id)
         # Final evaluation uses the synchronized engines directly. Keep training

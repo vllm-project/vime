@@ -13,6 +13,7 @@ from vime.observability.logging_utils import configure_logger
 from vime.platforms import current_platform
 from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator
+from vime.utils.ci_diagnostics import check_collectives, phase
 from vime.utils.distributed_utils import init_gloo_group
 from vime.utils.memory_utils import clear_memory, print_memory
 
@@ -70,11 +71,14 @@ class TrainRayActor(RayActor):
 
         backend = accelerator.process_group_backend(args.distributed_backend)
 
-        dist.init_process_group(
-            backend=backend,
-            timeout=timedelta(minutes=args.distributed_timeout_minutes),
-        )
-        init_gloo_group()
+        with phase(f"training rank={self._rank} process group initialization"):
+            dist.init_process_group(
+                backend=backend,
+                timeout=timedelta(minutes=args.distributed_timeout_minutes),
+            )
+            init_gloo_group()
+        if os.environ.get("VIME_CI_DIAGNOSTICS_DIR") and backend == "hccl":
+            check_collectives(f"npu:{local_rank}", "training")
 
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()

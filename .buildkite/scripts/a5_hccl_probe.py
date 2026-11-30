@@ -103,6 +103,10 @@ def probe_rank(rank: int, rendezvous: str, cards: dict[int, str]) -> None:
     print(f"{prefix} all_reduce sum={result} expected=10", flush=True)
     if result != 10:
         raise RuntimeError(f"{prefix} incorrect all_reduce result: {result}")
+    if os.environ.get("VIME_CI_DIAGNOSTICS_DIR"):
+        from vime.utils.ci_diagnostics import check_collectives
+
+        check_collectives(f"npu:{device}", "rollout")
     dist.destroy_process_group()
 
 
