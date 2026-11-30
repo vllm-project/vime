@@ -31,6 +31,8 @@ IMAGE_REGISTRY = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry"
 IMAGE_NAME = "vime-ci-npu"
 VIME_IMAGE_TAG = os.environ.get("BUILDKITE_COMMIT", "latest")
 BUILDKITE_SOURCE = os.environ.get("BUILDKITE_SOURCE", "")
+# Keep the PR #547 prebuilt A5 run comparable to Buildkite #754.
+A5_754_IMAGE = "quay.io/ascend/vime@sha256:bd980b0006615c023c1aba6ae350b94999ca73ce4964b34385abeb623bf5b973"
 
 
 @dataclass(frozen=True)
@@ -153,7 +155,7 @@ def selected_suites(values: list[str]) -> list:
     return [s for s in SUITES if s in values]
 
 
-def npu_step(suite: str, case: Case, image: str) -> dict:
+def npu_step(suite: str, case: Case, image: str, *, replay_754: bool = False) -> dict:
     hardware = HARDWARE[case.preset.variant]
     step_env = {
         "VIME_TEST_ENABLE_INFINITE_RUN": "false",
@@ -168,6 +170,23 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         **hardware.test_env,
         **case.env,
     }
+
+    pod_patch = {"imagePullSecrets": [{"name": "swr-secret"}]}
+    if case.preset.variant == "a5":
+        # Use the node's driver topology. Some deployments also provision rootinfo.
+        paths = [("ascend-driver-topo", "/usr/local/Ascend/driver/topo", "Directory")]
+        if os.environ.get("VIME_A5_MOUNT_ROOTINFO") == "1":
+            paths.append(("hccl-rootinfo", "/etc/hccl_rootinfo.json", "File"))
+        pod_patch["volumes"] = [{"name": name, "hostPath": {"path": path, "type": kind}} for name, path, kind in paths]
+        pod_patch["containers"] = [
+            {
+                "name": "container-0",
+                "volumeMounts": [{"name": name, "mountPath": path, "readOnly": True} for name, path, _ in paths],
+            }
+        ]
+        if replay_754:
+            pod_patch["nodeSelector"] = {"kubernetes.io/hostname": "lab-worker-a5-01"}
+            step_env["VIME_CI_A5_EXPECTED_CHIPS"] = "4,5,6,7"
 
     commands = [
         'echo "INFO: update NPU environment"',
@@ -193,15 +212,7 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         },
         "timeout_in_minutes": case.timeout_in_minutes,
         "image": image,
-        "plugins": [
-            {
-                "kubernetes": {
-                    "podSpecPatch": {
-                        "imagePullSecrets": [{"name": "swr-secret"}],
-                    },
-                }
-            }
-        ],
+        "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
     return step
@@ -233,18 +244,21 @@ def generate_steps(values: list[str], *, include_builds: bool) -> list[dict]:
 
     images = {}
     steps = []
+    replay_754 = not build_images and os.environ.get("BUILDKITE_PULL_REQUEST") == "547"
     for variant in sorted(variants):
         hardware = HARDWARE[variant]
         if build_images:
             images[variant] = f"{IMAGE_REGISTRY}/{IMAGE_NAME}:{hardware.build_tag}"
             if include_builds:
                 steps.append(build_image_step(variant, hardware))
+        elif variant == "a5" and replay_754:
+            images[variant] = A5_754_IMAGE
         else:
             images[variant] = resolve_digest(hardware.default_image)
 
     for suite, case in cases:
         variant = case.preset.variant
-        step = npu_step(suite, case, images[variant])
+        step = npu_step(suite, case, images[variant], replay_754=replay_754 and variant == "a5")
         if build_images:
             step["depends_on"] = HARDWARE[variant].build_key
         steps.append(step)

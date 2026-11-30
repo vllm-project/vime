@@ -1,6 +1,8 @@
 """Temporary CI probe for Buildkite #752. Remove together with its launcher hook and A5 case flag."""
 
 import ctypes
+import hashlib
+import json
 import os
 import re
 import socket
@@ -45,6 +47,29 @@ def physical_chip_id(device: int) -> int:
     return physical.value
 
 
+def topology_summary(chip: int) -> str:
+    # Follow HCOMM 9.2.1 GetTopoFilePath: rootinfo if readable, otherwise the driver lookup.
+    rootinfo = Path("/etc/hccl_rootinfo.json")
+    try:
+        root_data = rootinfo.read_bytes()
+    except (FileNotFoundError, PermissionError):
+        lookup = ctypes.CDLL("libtopoaddrinfo.so").TopoAddrInfoGetTopoFilePath
+        lookup.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_char), ctypes.c_size_t]
+        lookup.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(1024)
+        status = lookup(chip, buf, len(buf))
+        if status:
+            raise RuntimeError(f"TopoAddrInfoGetTopoFilePath({chip}) returned {status}") from None
+        path = Path(os.fsdecode(buf.value))
+        source = "driver lookup"
+    else:
+        path = Path(json.loads(root_data)["topo_file_path"])
+        source = f"{rootinfo} sha256={hashlib.sha256(root_data).hexdigest()}"
+    data = path.read_bytes()
+    layers = sorted({edge["net_layer"] for edge in json.loads(data)["edge_list"]})
+    return f"source={source} topology={path} sha256={hashlib.sha256(data).hexdigest()} net_layers={layers}"
+
+
 def probe_rank(rank: int, rendezvous: str, cards: dict[int, str]) -> None:
     import torch
     import torch.distributed as dist
@@ -53,12 +78,21 @@ def probe_rank(rank: int, rendezvous: str, cards: dict[int, str]) -> None:
     prefix = f"[A5 HCCL rank={rank} pid={os.getpid()}]"
     torch_npu.npu.set_device(rank)
     device = torch_npu.npu.current_device()
+    expected_chips = os.environ.get("VIME_CI_A5_EXPECTED_CHIPS")
     try:
         chip = physical_chip_id(device)
-        mapping = f"physical_chip={chip} npu_card={cards.get(chip, 'unknown')}"
     except (AttributeError, OSError, RuntimeError) as exc:
-        mapping = f"physical mapping unavailable: {exc}"
-    print(f"{prefix} local_device={device} {mapping}; initializing HCCL", flush=True)
+        if expected_chips:
+            raise
+        print(f"{prefix} physical mapping unavailable: {exc}", flush=True)
+    else:
+        print(f"{prefix} local_device={device} physical_chip={chip} npu_card={cards.get(chip, 'unknown')}", flush=True)
+        if expected_chips and str(chip) != expected_chips.split(",")[rank]:
+            raise RuntimeError(f"{prefix} physical chip {chip} differs from the #754 assignment {expected_chips}")
+        try:
+            print(f"{prefix} {topology_summary(chip)}", flush=True)
+        except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+            print(f"{prefix} topology lookup unavailable: {exc}", flush=True)
     dist.init_process_group(
         "hccl", init_method=rendezvous, world_size=WORLD_SIZE, rank=rank, timeout=timedelta(seconds=90)
     )
