@@ -62,5 +62,9 @@ steps:
             python3 -m pip install --quiet --target "$$yaml_deps" pyyaml
             export PYTHONPATH="$$yaml_deps$${PYTHONPATH:+:$$PYTHONPATH}"
           fi
+          # Compare the node's HCCL rootinfo against the driver-only mount in build 792.
+          if [ "$${BUILDKITE_PULL_REQUEST:-}" = "547" ]; then
+            export VIME_A5_MOUNT_ROOTINFO=1
+          fi
           NPU_STEPS=$$(python3 .buildkite/npu_suites.py --pipeline)
           buildkite-agent pipeline upload <<< "$$NPU_STEPS"
