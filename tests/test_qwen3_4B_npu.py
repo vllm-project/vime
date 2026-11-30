@@ -73,10 +73,11 @@ def execute():
         "--adam-beta1 0.9 "
         "--adam-beta2 0.98 "
         "--optimizer-cpu-offload "
-        "--no-pin-cpu-params "
         "--overlap-cpu-optimizer-d2h-h2d "
         "--use-precision-aware-optimizer "
     )
+    if os.environ.get("SOC_VERSION", "").lower().startswith("ascend950"):
+        optimizer_args += "--no-pin-cpu-params "
 
     vllm_args = (
         "--vllm-additional-config '{\"weight_nz_mode\":0}' "
