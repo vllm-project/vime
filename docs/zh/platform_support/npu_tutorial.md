@@ -10,7 +10,7 @@
 权重同步路径将 actor 权重同步到 vLLM。
 
 当前 NPU 支持面向 Ascend **Atlas A2 / A3**（aarch64）主机，需要安装 Ascend 驱动和
-**CANN 9.1.0**（Toolkit、Kernels 和 NNAL/ATB）。仅支持 `python==3.12`。
+**CANN 9.2.1**（Toolkit、Kernels 和 NNAL/ATB）。仅支持 `python==3.12`。
 
 ## Docker
 

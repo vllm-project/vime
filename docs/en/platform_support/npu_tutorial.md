@@ -12,7 +12,7 @@ backend together with the **vLLM Ascend** rollout backend, synchronizing actor
 weights to vLLM through the native HCCL weight-sync path.
 
 The current NPU support targets Ascend **Atlas A2 / A3** (aarch64) hosts with the
-Ascend driver and **CANN 9.1.0** (Toolkit, Kernels, and NNAL/ATB) installed.
+Ascend driver and **CANN 9.2.1** (Toolkit, Kernels, and NNAL/ATB) installed.
 Only `python==3.12` is supported.
 
 ## Docker
