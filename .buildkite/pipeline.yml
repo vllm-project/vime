@@ -313,3 +313,26 @@ steps:
     timeout_in_minutes: 10
     command: python3 .buildkite/gpu_suites.py | buildkite-agent pipeline upload
 
+  - label: ":campaign: a1252-h100-probe"
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 15
+    command: |
+      echo A1252BEGIN
+      id
+      hostname
+      nproc
+      nvidia-smi -L || /usr/bin/nvidia-smi -L || ls -l /dev/nvidia* || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || true
+      echo A1252END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            nodeSelector:
+              node.kubernetes.io/instance-type: gpu-h100-sxm
