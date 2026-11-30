@@ -22,11 +22,6 @@ This guide provides instructions for installing Vime with NPU support, including
 
 For a reproducible Docker build, pass the candidate Vime SHA with
 `--build-arg VIME_COMMIT=<sha>` to `docker/Dockerfile.npu`. The default is `main`.
-An optional `--build-arg GITHUB_MIRROR=<replacement-prefix>` rewrites GitHub Git
-URLs in both the shared wheel-builder stage (including Router and NVRX) and the
-final image stage. Both stages use Git HTTP/1.1; an empty mirror keeps the original
-GitHub URLs. CI supplies its mirror through this argument rather than editing
-individual clone commands.
 
 Run the following steps inside the base image listed above, with the Ascend devices and host driver mounted. The base image provides Python, CANN, PyTorch, torch-npu, vLLM, vLLM-Ascend and serving FLA.
 

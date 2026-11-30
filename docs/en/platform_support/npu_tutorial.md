@@ -11,7 +11,7 @@ end-to-end example for running GRPO training. It uses the **Megatron** training
 backend together with the **vLLM Ascend** rollout backend, synchronizing actor
 weights to vLLM through the native HCCL weight-sync path.
 
-The current NPU support targets Ascend **Atlas A2 / A3** (aarch64) hosts with the
+The current NPU support targets Ascend **Atlas A2 / A3 / A5** (aarch64) hosts with the
 Ascend driver and **CANN 9.2.1** (Toolkit, Kernels, and NNAL/ATB) installed.
 Only `python==3.12` is supported.
 
@@ -22,6 +22,7 @@ The recommended path for validation is the published vime NPU image.
 ```bash
 export IMAGE=quay.io/ascend/vime:vime-latest
 # A2:  export IMAGE=quay.io/ascend/vime:vime-a2-latest
+# A5:  export IMAGE=quay.io/ascend/vime:vime-a5-latest
 
 docker pull "${IMAGE}"
 ```

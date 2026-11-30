@@ -2,15 +2,14 @@
 
 ARG BASE_IMAGE=quay.io/atlas-ci/vllm-ascend
 ARG BASE_IMAGE_TAG=v0.32.0-bf07462-a3
-ARG RUST_IMAGE=rust:1.95-bookworm
+ARG RUST_IMAGE=docker.m.daocloud.io/library/rust
+ARG RUST_IMAGE_TAG=1.95-bookworm
 ARG PIP_INDEX_URL="https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple"
 ARG APTMIRROR=""
 # Optional Cargo mirror, e.g. sparse+https://rsproxy.cn/index/.
 ARG CARGO_REGISTRY=""
-# Optional replacement prefix for https://github.com/ in every Git build stage.
-ARG GITHUB_MIRROR=""
 
-FROM ${RUST_IMAGE} AS rust-toolchain
+FROM ${RUST_IMAGE}:${RUST_IMAGE_TAG} AS rust-toolchain
 
 # Shared Rust toolchain and mirrors for wheel builds.
 FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS wheel-builder-base
@@ -18,7 +17,6 @@ FROM ${BASE_IMAGE}:${BASE_IMAGE_TAG} AS wheel-builder-base
 ARG PIP_INDEX_URL
 ARG APTMIRROR
 ARG CARGO_REGISTRY
-ARG GITHUB_MIRROR
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
@@ -48,13 +46,6 @@ RUN if [ -n "$APTMIRROR" ]; then \
         '[net]' \
         'retry = 5' \
         > "${CARGO_HOME}/config.toml"; \
-    fi
-
-RUN apt-get update && apt-get install -y --no-install-recommends git && \
-    rm -rf /var/lib/apt/lists/* && \
-    git config --global http.version HTTP/1.1 && \
-    if [ -n "$GITHUB_MIRROR" ]; then \
-      git config --global url."${GITHUB_MIRROR%/}/".insteadOf "https://github.com/"; \
     fi
 
 FROM wheel-builder-base AS sunabako-wheel
@@ -110,7 +101,6 @@ ARG TRANSFORMER_ENGINE_NPU_COMMIT=d405be23773968bf7fdc567854005054550830fc
 ARG SOC_VERSION="ascend910_9391"
 ARG PIP_INDEX_URL
 ARG APTMIRROR
-ARG GITHUB_MIRROR
 
 ENV SOC_VERSION=$SOC_VERSION \
     DEBIAN_FRONTEND=noninteractive \
@@ -126,15 +116,12 @@ ENV SOC_VERSION=$SOC_VERSION \
     HYDRA_FULL_ERROR=1 \
     PYTHONPATH=/root/Megatron-LM:/root/MegatronAdaptor:/root/TransformerEngineNPU:/root/vime
 
-# For patches managed by docker/npu_patch/series.conf, keep the corresponding
-# COPY/apply operations synchronized. Build-only patches are handled separately.
+# PATCH MAINTENANCE: keep patch COPY/apply operations and
+# docker/npu_patch/series.conf synchronized for runtime source patches.
+# Compiled TMS changes are build-only and require an image rebuild.
 COPY docker/npu_patch /opt/npu_patch
 
-RUN git config --global http.sslVerify false && \
-    git config --global http.version HTTP/1.1 && \
-    if [ -n "$GITHUB_MIRROR" ]; then \
-      git config --global url."${GITHUB_MIRROR%/}/".insteadOf "https://github.com/"; \
-    fi
+RUN git config --global http.sslVerify false
 
 # System and pip dependencies.
 RUN if [ -n "$APTMIRROR" ];then sed -i "s@^\(deb.*\)https\?://[a-z0-9.-]*\.ubuntu\.com@\1$APTMIRROR@g" /etc/apt/sources.list; \
@@ -146,7 +133,8 @@ RUN if [ -n "$APTMIRROR" ];then sed -i "s@^\(deb.*\)https\?://[a-z0-9.-]*\.ubunt
     pip config set global.index-url ${PIP_INDEX_URL} && \
     if [ "${PIP_INDEX_URL#http://}" != "${PIP_INDEX_URL}" ]; then pip config set global.trusted-host "$(echo ${PIP_INDEX_URL} | awk -F/ '{print $3}')"; fi && \
     pip config set global.extra-index-url \
-      "https://download.pytorch.org/whl/cpu/ https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.aliyun.com/pypi/simple/"
+      "https://download.pytorch.org/whl/cpu/ https://mirrors.huaweicloud.com/ascend/repos/pypi https://mirrors.aliyun.com/pypi/simple/" && \
+    git config --global http.version HTTP/1.1
 
 # vllm and vllm-ascend are installed editable (-e) in the base image; apply the
 # NPU colocate patches directly to their source trees.

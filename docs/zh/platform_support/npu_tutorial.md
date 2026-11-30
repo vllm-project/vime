@@ -9,7 +9,7 @@
 示例使用 **Megatron** 训练后端和 **vLLM Ascend** rollout 后端，通过原生 HCCL
 权重同步路径将 actor 权重同步到 vLLM。
 
-当前 NPU 支持面向 Ascend **Atlas A2 / A3**（aarch64）主机，需要安装 Ascend 驱动和
+当前 NPU 支持面向 Ascend **Atlas A2 / A3 / A5**（aarch64）主机，需要安装 Ascend 驱动和
 **CANN 9.2.1**（Toolkit、Kernels 和 NNAL/ATB）。仅支持 `python==3.12`。
 
 ## Docker
@@ -19,6 +19,7 @@
 ```bash
 export IMAGE=quay.io/ascend/vime:vime-latest
 # A2:  export IMAGE=quay.io/ascend/vime:vime-a2-latest
+# A5:  export IMAGE=quay.io/ascend/vime:vime-a5-latest
 
 docker pull "${IMAGE}"
 ```
