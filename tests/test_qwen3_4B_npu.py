@@ -77,7 +77,7 @@ def execute():
         "--use-precision-aware-optimizer "
     )
     if os.environ.get("SOC_VERSION", "").lower().startswith("ascend950"):
-        optimizer_args += "--no-pin-cpu-params "
+        optimizer_args += "--no-pin-cpu-params --no-pin-cpu-grads "
 
     vllm_args = (
         "--vllm-additional-config '{\"weight_nz_mode\":0}' "
