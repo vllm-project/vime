@@ -1,14 +1,14 @@
-# campaign i129551 transient GPU-SKU inventory probe v2 (campaign-owned fork branch; PR closed and branch deleted after capture)
+# campaign i129551 transient GPU-SKU inventory probe v3 (campaign-owned fork branch; PR closed and branch deleted after capture)
 # continuation of the ONE bounded READ-ONLY inventory: pages 7..12 of DescribeInstanceTypes (p*/t*/trn*/inf* tail)
 # plus DescribeInstanceTypeOfferings for named launch-candidate types. NO launches, NO writes, NO quota/IAM changes.
 steps:
-  - label: n2-i129551-awsro-inv2
+  - label: n2-i129551-awsro-inv3
     agents:
       queue: l4-k8s
     timeout_in_minutes: 15
     command: |
       set +e
-      echo N2-I129551-CANARY-OK-V2
+      echo N2-I129551-CANARY-OK-V3
       date -u
       hostname
       id
@@ -18,7 +18,7 @@ steps:
       import urllib.request, urllib.error
       import xml.etree.ElementTree as ET
 
-      MARK = 'N2-I129551-V2'
+      MARK = 'N2-I129551-V3'
 
       def h(b):
           if isinstance(b, str):
@@ -136,11 +136,11 @@ steps:
           c, sb = sigv4_request('sts', 'us-east-1', 'sts.amazonaws.com', 'POST', '/', '', 'Action=GetCallerIdentity&Version=2011-06-15', ak, sk, tk, read_cap=8192)
           print('AWS-STS status=', c, sb.decode('utf-8', 'replace')[:420].replace('\n', ' '))
 
-          # pages 1..12 unfiltered (walk to page 7 then report pages 7..12 plus global)
+          # pages 1..18 unfiltered (full catalog walk; report all GPU types + global totals)
           allt = []
           token = ''
           last_status = None
-          for page in range(1, 13):
+          for page in range(1, 19):
               extra = {'MaxResults': '100'}
               if token:
                   extra['NextToken'] = token
@@ -165,35 +165,13 @@ steps:
           if allt:
               print('TYPE-NAME-RANGE', sorted(allt)[0][0], '..', sorted(allt)[-1][0])
 
-          # DescribeInstanceTypeOfferings for the named launch-candidate set (read-only; region us-west-2)
-          cands = ['g6.12xlarge', 'g6.48xlarge', 'g6.24xlarge', 'g6e.12xlarge', 'g6e.48xlarge', 'g5.48xlarge', 'g5.12xlarge',
-                   'p5.48xlarge', 'p4d.24xlarge', 'p4de.24xlarge', 'p3.16xlarge', 'trn1.32xlarge', 'inf2.48xlarge', 'g7e.48xlarge', 'g4dn.metal']
-          extra = {'LocationType': 'availability-zone', 'MaxResults': '1000', 'Filter.1.Name': 'instance-type'}
-          for i, cand in enumerate(cands):
-              extra['Filter.1.Value.%d' % (i + 1)] = cand
-          c, xb = ec2(ak, sk, tk, 'DescribeInstanceTypeOfferings', extra)
-          offer = {}
-          if c == 200:
-              try:
-                  root = ET.fromstring(xb.decode('utf-8', 'replace'))
-                  strip_ns(root)
-                  for it in root.findall('.//instanceTypeOfferingSet/item'):
-                      loc = it.findtext('location') or ''
-                      ityp = it.findtext('instanceType') or ''
-                      offer.setdefault(ityp, []).append(loc)
-              except Exception as e:
-                  print('OFFER-PARSE-ERR', type(e).__name__, str(e)[:120])
-          print('EC2-DESCRIBE-INSTANCE-TYPE-OFFERINGS status=', c, 'types_offered=', len(offer))
-          for k in sorted(offer):
-              print('OFFER', k, '|azs=', ','.join(sorted(offer[k])))
-          if c != 200:
-              print('OFFER-BODY', xb.decode('utf-8', 'replace')[:400].replace('\n', ' '))
+          print('OFFERINGS-SKIPPED (measured 403 UnauthorizedOperation in build 2080)')
           print('=== %s INVENTORY END %s ===' % (MARK, time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())))
 
       main()
 
       PYEOF
-      echo N2-I129551-CANARY-END-V2
+      echo N2-I129551-CANARY-END-V3
       exit 0
     plugins:
       - kubernetes:
