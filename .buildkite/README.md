@@ -3,7 +3,7 @@
 Buildkite runs the always-on CPU jobs and the manual GPU-suite gate for vime.
 
 The always-on steps live in [`pipeline.yml`](./pipeline.yml) and run on every
-build (PR and push to `main`):
+admitted CUDA build (PRs labeled `ready` and configured branch builds):
 
 | Step | Purpose | Queue (machine) |
 |---|---|---|
@@ -21,32 +21,11 @@ lightweight dependencies at runtime. `upstream-sync-cpu` uses `VIME_CI_IMAGE`
 (defaulting to `vllm/vime:latest`) because the synchronized GLM and checkpoint
 tests import the image-pinned Megatron stack even though they do not allocate a GPU.
 
-## Creating the pipeline (one-time, Buildkite UI)
+## Setting up Buildkite
 
-Org `vllm`, cluster **CI** (the premerge queues live there).
-
-1. New pipeline: name `vime-ci`, repository
-   `https://github.com/vllm-project/vime.git`.
-2. Leave the pipeline's Steps field as the default upload step — it reads the
-   committed `.buildkite/pipeline.yml`:
-
-   ```yaml
-   steps:
-     - command: buildkite-agent pipeline upload
-       agents:
-         queue: small_cpu_queue_premerge
-   ```
-
-3. GitHub settings on the pipeline:
-   - Trigger builds after pushing code; branch filter: `main`.
-   - Build pull requests (same-repository PRs only); skip builds for existing
-     commits.
-   - Update commit statuses.
-   The Buildkite GitHub app must have access to `vllm-project/vime`.
-4. Pipeline settings: enable **Skip Intermediate Builds** and
-   **Cancel Intermediate Builds**.
-
-No secrets are required for these steps (WANDB etc. is GPU-suite only).
+Use the [platform setup](README-PR-CI.md) for native label triggers and suite
+selection. `ready` starts CUDA, `amd-test` starts AMD, and `npu-test` starts
+NPU. Each platform keeps its own checks; labels stay on the PR across pushes.
 
 ## GPU suites
 

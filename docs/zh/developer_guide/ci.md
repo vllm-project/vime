@@ -5,7 +5,7 @@ Vime 使用 Buildkite 进行持续集成。提交到仓库中的 pipeline 是
 
 ## 始终运行的检查
 
-每个 pull request 都会运行以下 CPU step：
+带有 `ready` 标签的 PR 在 `vime-ci` 中运行以下 CPU step：
 
 | Step | 覆盖范围 |
 |---|---|
@@ -19,8 +19,11 @@ Vime 使用 Buildkite 进行持续集成。提交到仓库中的 pipeline 是
 
 ## GPU 套件
 
-CPU step 通过后，Buildkite build 会显示名为 `Run GPU test suites?` 的
-block step。可以选择一个或多个套件：
+Buildkite 根据 PR 标签独立启动平台：`ready` 对应 CUDA，`amd-test` 对应 AMD，
+`npu-test` 对应 Ascend。多个标签可以同时使用，后续推送继续保留标签。
+CUDA 和 NPU 沿用原有 pre-commit，各平台无需查询其他流水线的 CPU 结果。
+
+CUDA 的 pre-commit 通过后显示 `Run GPU test suites?`，可以选择一个或多个套件：
 
 - `short`
 - `vllm-config`

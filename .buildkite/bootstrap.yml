@@ -1,0 +1,36 @@
+# Copy this literal step to Buildkite Settings > Steps after merging the changes.
+steps:
+  - label: "Upload platform pipeline"
+    agents:
+      queue: vime-pr-upload
+    checkout:
+      skip: true
+    timeout_in_minutes: 10
+    command: |
+      python3 -I - <<'PY'
+      import os
+      import subprocess
+      import sys
+      import tempfile
+      from pathlib import Path
+
+      env = os.environ
+      pipeline, branch = {
+          "vime-ci": ("pipeline.yml", env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH") or "main"),
+          "vime-amd-ci": ("pipeline-rocm.yaml", "main"),
+          "vime-npu-ci": ("pipeline-npu.yaml", "ascend"),
+      }[env["BUILDKITE_PIPELINE_SLUG"]]
+      if branch not in {"main", "ascend"}:
+          sys.exit("Unsupported configuration branch")
+      revision = env.get("VIME_CI_CONFIG_COMMIT") or "refs/heads/" + branch
+      with tempfile.TemporaryDirectory() as directory:
+          def git(*args):
+              subprocess.run(["git", "-C", directory, *args], check=True)
+          git("init", "--quiet")
+          git("fetch", "--quiet", "--depth=1", "https://github.com/vllm-project/vime.git", revision)
+          git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+          args = [sys.executable, "-I", str(Path(directory) / ".buildkite/scripts/upload_pipeline.py"), pipeline]
+          if env.get("VIME_CI_UPLOAD_SUITES") == "1":
+              args.append("--suites")
+          subprocess.run(args, cwd=directory, check=True)
+      PY

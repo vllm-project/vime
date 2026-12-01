@@ -12,6 +12,24 @@ steps:
   - block: ":amd: Run AMD ROCm GPU suites?"
     key: rocm-gate
     blocked_state: passed
+    fields:
+      - select: "ROCm suites"
+        key: rocm-suites
+        multiple: true
+        required: true
+        options:
+          - label: "short (4 GPUs per test)"
+            value: short
+          - label: "vllm-config (8 GPUs per test)"
+            value: vllm-config
+
+  - label: ":pipeline: upload selected ROCm suites"
+    key: rocm-suites-upload
+    depends_on: rocm-gate
+    agents:
+      queue: small_cpu_queue_premerge
+    timeout_in_minutes: 10
+    command: python3 .buildkite/scripts/upload_pipeline.py pipeline-rocm.yaml --suites
 
   - group: ":amd: ROCm GPU Tests"
     depends_on: rocm-gate
