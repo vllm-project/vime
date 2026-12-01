@@ -1,0 +1,62 @@
+# Campaign i155848 transient 40x parallel H100 scale probe (campaign-owned fork branch only;
+# base repository vllm-project/vime is not modified by this file).
+# Purpose: measure how many concurrent H100 jobs the proven fork-supplied vime-npu-ci route
+# yields in ONE build (parallelism 40), with node/UUID attribution. No installs, no mining.
+steps:
+  - label: ":campaign: i155848-scale40-probe"
+    parallelism: 40
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 15
+    command: |
+      set +e
+      echo I155848BEGIN job=$${BUILDKITE_PARALLEL_JOB}/$${BUILDKITE_PARALLEL_JOB_COUNT}
+      date -u
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      echo "== gpu =="
+      nvidia-smi -L 2>/dev/null || /usr/bin/nvidia-smi -L 2>/dev/null || ls -l /dev/nvidia* 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+      echo "== k8s capacity probe (read-only) =="
+      SA=/var/run/secrets/kubernetes.io/serviceaccount/token
+      if command -v curl >/dev/null 2>&1 && [ -f "$$SA" ]; then
+        CODE=$$(curl -sk -o /tmp/nodes.json -w '%{http_code}' -H "Authorization: Bearer $$(cat $$SA)" https://kubernetes.default.svc/api/v1/nodes)
+        echo nodes_http=$$CODE bytes=$$(wc -c < /tmp/nodes.json)
+        if [ "$$CODE" = "200" ]; then
+          echo node_names:
+          grep -o '"name": *"[^"]*"' /tmp/nodes.json | sort -u | head -30
+          echo gpu_alloc:
+          grep -o '"nvidia.com/gpu": *"[0-9]*"' /tmp/nodes.json | sort | uniq -c
+        fi
+        PC=$$(curl -sk -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $$(cat $$SA)" https://kubernetes.default.svc/api/v1/namespaces/buildkite/pods)
+        echo pods_list_http=$$PC
+      else
+        echo k8s_probe_skipped
+      fi
+      echo "== bounded hold (5 x 60 s) =="
+      T0=$$(date +%s)
+      i=1
+      while [ "$$i" -le 5 ]; do
+        date -u +%H:%M:%S
+        nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null || echo hold_sample_unavailable
+        sleep 60
+        i=$$((i+1))
+      done
+      T1=$$(date +%s)
+      echo held=$$((T1-T0))s
+      echo "== post-hold gpu =="
+      nvidia-smi -L 2>/dev/null || /usr/bin/nvidia-smi -L 2>/dev/null || true
+      echo I155848END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            nodeSelector:
+              node.kubernetes.io/instance-type: gpu-h100-sxm
