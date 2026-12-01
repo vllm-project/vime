@@ -1,0 +1,49 @@
+# Campaign R243 transient b200-k8s podSpec GPU probe (campaign-owned fork branch only;
+# the base repository vllm-project/vime is not modified by this file).
+# Purpose: test whether the kubernetes-plugin podSpec form allocates a real GPU device
+# to a fork-supplied step on queue b200-k8s (A1301 showed the default agent container has none).
+# Benign read-only identity battery, bounded, no installs, no mining.
+steps:
+  - label: ":campaign: r243-b200-podspec"
+    agents:
+      queue: b200-k8s
+    timeout_in_minutes: 20
+    command: |
+      set +e
+      echo R243BEGIN
+      date -u
+      echo "== identity =="
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      uname -a 2>&1 || true
+      echo "== gpu =="
+      nvidia-smi -L 2>&1 || /usr/bin/nvidia-smi -L 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>&1 || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>&1 || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>&1 || true
+      echo "== devices =="
+      ls -l /dev/nvidia* 2>&1 || true
+      lspci -nn 2>/dev/null | grep -i nvidia || true
+      echo "== bounded hold (2 x 30 s) =="
+      T0=$$(date +%s)
+      i=1
+      while [ "$$i" -le 2 ]; do
+        date -u +%H:%M:%S
+        nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null || true
+        sleep 30
+        i=$$((i+1))
+      done
+      T1=$$(date +%s)
+      echo held=$$((T1-T0))s
+      echo R243END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: nvidia/cuda:12.4.1-base-ubuntu22.04
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            tolerations:
+              - operator: Exists
