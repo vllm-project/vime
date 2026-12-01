@@ -97,14 +97,14 @@ SUITES = {
         Case("test_qwen3_4B_eagle3_npu.py", A3_8),
         Case("test_qwen3_4B_dspark_npu.py", A3_8),
         Case("test_qwen3_30B_A3B_npu.py", A3_16),
+        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A3_8),
+        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A3_8, extra_args="--offload-train"),
         Case("test_qwen3_vl_8B_npu.py", A3_8),
         Case("test_glm4.7_30B_A3B_npu.py", A3_16),
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
         Case("test_qwen3.6_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
         # A5
         Case("test_qwen3_4B_npu.py", A5_8),
-        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8),
-        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8, extra_args="--offload-train"),
     ],
     "nightly": [],
 }
