@@ -22,6 +22,8 @@ The authoritative commands and queue configuration are in
 
 For fork PRs, keep `ready` and one or more of `cuda-test`, `amd-test` and `npu-test` on the PR. Each new head runs the seven CPU jobs in `vime-ci` and reports `vime/cpu`. AMD and NPU can use this result while CUDA is waiting for selection. After all seven pass, follow the platform check on the desired commit and select suites in Buildkite. A later push needs a new suite selection. The labels can stay in place.
 
+Authorized Buildkite users can also use New Build with Branch `refs/pull/NUMBER/head` and the full current PR SHA, or rebuild an existing PR build. Manual runs require the same CPU result and a fresh suite selection; GitHub labels are optional. Manual vime-ci runs refresh CPU checks first.
+
 CUDA suites:
 
 - `short`

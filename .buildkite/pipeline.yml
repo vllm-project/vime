@@ -102,8 +102,8 @@ steps:
           pip install -q pytest numpy msgspec==0.22.0 packaging pyyaml omegaconf tqdm httpx requests ray pybase64 pylatexenc sympy aiohttp pillow safetensors transformers cloudpickle blake3 xxhash zstandard psutil wandb
           pip install -q --upgrade --no-deps --only-binary=straw-queue "straw-queue==0.1.6"
           pip install -q -e . --no-deps
-          if [ -f .buildkite/test_pr_ci.py ]; then
-            python -m unittest discover -s .buildkite -p "test_pr*.py"
+          if [ -f tests/ci/test_buildkite_pipeline.py ]; then
+            python -m unittest discover -s tests/ci -p "test_buildkite*.py"
           fi
           python tests/test_megatron_argument_validation.py
           python -m pytest -q -rs tests/test_sparse_hccl.py

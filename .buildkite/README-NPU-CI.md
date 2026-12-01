@@ -8,7 +8,7 @@ click it in the Buildkite UI like GPU CI test suites.
 
 ## Fork PR suites
 
-Once the [native PR entry](PR-CI.md) is deployed, apply `ready` + `npu-test`
+Once the [native PR entry](README-PR-CI.md) is deployed, apply `ready` + `npu-test`
 once, wait for the current head's CPU pass and select in Buildkite:
 `smk` uses the prebuilt A3 image. `image-build` builds a candidate first and
 uses the returned digest for the smoke jobs. Empty nightly suites are omitted.

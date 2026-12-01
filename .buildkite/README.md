@@ -23,7 +23,7 @@ tests import the image-pinned Megatron stack even though they do not allocate a 
 
 ## Setting up Buildkite
 
-Use the [fork PR setup](PR-CI.md) for always-on CPU checks, sticky platform
+Use the [fork PR setup](README-PR-CI.md) for always-on CPU checks, sticky platform
 labels and Buildkite suite selection. Keep the existing branch and scheduled
 upload steps scoped to their trusted sources when enabling fork events.
 

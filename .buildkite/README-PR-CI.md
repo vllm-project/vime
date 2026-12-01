@@ -1,4 +1,4 @@
-# Native fork PR checks on three Buildkite pipelines
+# Pull request CI on three Buildkite pipelines
 
 `vime-ci` runs the seven CPU jobs on each fork PR head targeting `main` or
 `ascend`. Their group publishes the GitHub commit status **vime/cpu**.
@@ -12,13 +12,76 @@ uploads workers. A push leaves the labels in place and invalidates an old picker
 | `vime-amd-ci` | Matching label or push with the pair | `ready` + `amd-test`: ROCm short and/or vllm-config |
 | `vime-npu-ci` | Matching label or push with the pair | `ready` + `npu-test`: prebuilt smoke or candidate image followed by smoke at its digest |
 
+An authorized Buildkite user can also start or rebuild a PR without changing
+its GitHub labels. Manual builds follow the same exact-commit CPU requirement
+and always show a fresh suite picker after CPU passes.
+
 All platforms check the actual CPU job keys and exit codes on a matching
-`vime-ci` CPU-producing build, including the fork, base, PR number and full
-SHA. A blocked CUDA menu or a later CUDA failure is independent of CPU. A
+`vime-ci` CPU-producing build, including the source repository, base, PR number and full
+SHA. Manual CPU builds and webhook CPU builds can supply the same evidence. A blocked CUDA menu or a later CUDA failure is independent of CPU. A
 picker-only build cannot supply CPU evidence. CUDA picker uploads are serialized
 per PR/base/SHA. Repeated eligible events reuse an existing live or successful
-picker; failed or canceled builds can be retried. Removing a platform label or
-pushing another head invalidates unreleased work.
+picker; failed or canceled builds can be retried. Removing a platform label invalidates automatic unreleased work. Manual
+Buildkite authorization remains valid without labels. A different PR head
+invalidates either kind of unreleased work.
+
+## Manual New Build and Rebuild
+
+Anyone with the existing Buildkite build permission on the pipeline can use
+this entry. Keep that permission limited to the project's CI operators.
+Enable rebuilding on the three pipelines (`allow_rebuilds=true` in the
+Buildkite pipeline API) and grant the operator team build permission.
+The GitHub provider filter controls webhook admission. Manual New Build and
+API builds use Buildkite permissions.
+
+For a new manual PR build, choose `vime-ci`, `vime-amd-ci` or `vime-npu-ci`
+and fill the Buildkite **New Build** dialog as follows.
+
+| Field | Example |
+|---|---|
+| Message | `Validate PR #536` |
+| Branch | `refs/pull/536/head` |
+| Commit | The PR's full current head SHA |
+| Environment variables | None required for PR admission |
+
+Obtain the head with `gh pr view 536 -R vllm-project/vime --json headRefOid --jq .headRefOid`.
+Use the full SHA in the Commit field so the build and GitHub statuses record
+exactly the requested version. The bootstrap resolves the base from GitHub.
+API-created builds can use Buildkite's native `pull_request_id`,
+`pull_request_base_branch`, and `pull_request_repository` fields instead
+of encoding the PR in the branch.
+
+A manual or rebuilt `vime-ci` run refreshes all seven CPU checks, then offers
+CUDA suites without labels. A manual AMD/NPU run waits for that exact SHA's
+CPU evidence from `vime-ci`, including evidence produced by a manual run.
+Start `vime-ci` first if the SHA has no CPU result. Failed CPU or a missing
+result cannot be overridden by selecting a suite.
+
+Use **Rebuild** on an existing PR build to keep its PR and commit. Its previous
+labels do not matter and its old suite choice is not replayed. Buildkite's
+rebuild identity is recognized even if the original build was a webhook build.
+If the author has since pushed a new SHA, start a new build at the current head;
+a rebuild of the old head stops with a stale-PR error. Standard branch builds
+continue through their configured branch uploaders.
+
+## Code layout
+
+```text
+.buildkite/
+  pipeline-pr.yml                 # trusted bootstrap installed in Buildkite
+  scripts/
+    upload_pr_pipeline.py         # CPU steps, suite menus, worker upload
+    pr_build.py                   # PR identity, webhook/manual rules, CPU lookup
+    npu_pipeline.py               # Ascend image and smoke step definitions
+  gpu_suites.py                   # existing CUDA manifest
+  npu_suites.py                   # existing Ascend manifest
+tests/ci/
+  test_buildkite_pipeline.py
+  test_buildkite_npu_pipeline.py
+```
+
+The NPU files live on the ascend branch. Run the registered CPU checks with
+`python -m unittest discover -s tests/ci -p 'test_buildkite*.py'`.
 
 ## Settings → GitHub
 
@@ -45,8 +108,8 @@ In **Pipeline Settings**, turn both **Skip Intermediate Builds** and **Cancel
 Intermediate Builds** off on `vime-ci`. A same-SHA CUDA label build must
 never evict its CPU producer. Keep duplicate suppression on AMD/NPU. Those two
 can skip/cancel intermediate builds according to their existing branch policy.
-All three must have equivalent fork-branch prefixes and the native PR payload
-available as `buildkite:webhook` metadata. A blocked gate must report pending/running.
+Native webhook builds need the PR payload available as `buildkite:webhook`
+metadata. Manual and rebuilt builds read the current PR directly from GitHub. A blocked gate must report pending/running.
 
 ### Copy the filter for each pipeline
 
@@ -96,12 +159,14 @@ build.pull_request.repository.fork == true &&
 ## Steps, queues and secrets
 
 1. Before enabling fork events, install the trusted step and scope every legacy
-   upload step to its intended upstream builds. Land both base-branch changes. Install the **literal step** from
-   [pr-bootstrap.yml](pr-bootstrap.yml) under **Settings → Steps** on all three
+   upload step to its intended upstream builds. Exclude manual PR refs from
+   legacy uploaders too; both uploaders must never run for the same PR build. Land both base-branch changes. Install the **literal step** from
+   [pipeline-pr.yml](pipeline-pr.yml) under **Settings → Steps** on all three
    pipelines. Disable repository-local hooks. Restrict old upload steps before
    enabling forks. The controller skips PR checkout, reads upstream code and pins
    its revision for release. CPU/CUDA definitions come from the protected base;
-   AMD uses main and NPU uses ascend.
+   AMD uses main and NPU uses ascend. Use the new entry YAML when migrating
+   from the earlier PR versions; the former script paths have been removed.
 2. Provision trusted CPU queues `vime-pr-upload` (bootstrap/release) and
    `vime-pr-admit` (wait for CPU and offer a picker) in the participating
    clusters. Reserve independent capacity: hardware waiters must not starve the
@@ -141,7 +206,9 @@ build.pull_request.repository.fork == true &&
 5. Canary a fork before changing required checks. Verify plain push, CPU
    failure, late CUDA label (including while CPU is still running), sticky
    labels on the next push, both label orders, duplicate events, stale picker,
-   multiple platforms and cancellation. Confirm **vime/cpu** is green after
+   multiple platforms and cancellation. Also start a manual PR with no labels,
+   rebuild it, and verify that automatic requests still require labels while
+   all manual hardware requests still require current CPU evidence. Confirm **vime/cpu** is green after
    the seven CPU jobs even with CUDA blocked or failed. Select `vime/cpu`
    from Buildkite as the required CPU status only after observing it.
    CUDA suite results have a separate group context `vime/cuda`. Verify URLs
