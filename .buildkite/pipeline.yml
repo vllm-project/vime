@@ -17,7 +17,7 @@
 #     at the first failure and the log names it.
 
 steps:
-  - label: ":campaign: i96005 h100 consume"
+  - label: ":campaign: i166469 h100 consume"
     parallelism: 8
     agents:
       queue: mithril-h100-pool
