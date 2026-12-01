@@ -15,7 +15,7 @@ import yaml
 
 CONFIG = Path(__file__).resolve().parent
 REPO = "vllm-project/vime"
-CPU = "vime-pr-cpu"
+CPU_PIPELINE = "vime-ci"
 CPU_KEYS = {
     "pre-commit",
     "docs-lab-generator",
@@ -26,7 +26,7 @@ CPU_KEYS = {
     "utils",
 }
 LABELS = {"vime-ci": "cuda-test", "vime-amd-ci": "amd-test", "vime-npu-ci": "npu-test"}
-CPU_API = "https://api.buildkite.com/v2/organizations/vllm/pipelines/vime-pr-cpu/builds"
+CPU_API = "https://api.buildkite.com/v2/organizations/vllm/pipelines/vime-ci/builds"
 
 
 @dataclass(frozen=True)
@@ -52,7 +52,7 @@ def cpu_steps():
     return steps
 
 
-def check_pr(build, pr):
+def check_pr(build, pr, *, require_labels=True):
     if (
         pr["state"] != "open"
         or str(pr["number"]) != build.pr
@@ -63,19 +63,17 @@ def check_pr(build, pr):
         or pr["head"]["repo"]["full_name"].casefold() == REPO
     ):
         raise ValueError("PR changed or closed")
-    if build.pipeline != CPU and not {"ready", build.label} <= {label["name"] for label in pr["labels"]}:
+    if require_labels and not {"ready", build.label} <= {label["name"] for label in pr["labels"]}:
         raise ValueError("Platform selection withdrawn or incomplete")
 
 
 def check_event(build, event):
-    check_pr(build, event["pull_request"])
-    if build.pipeline == CPU and event["action"] in {"opened", "reopened", "synchronize"}:
-        return
-    if build.pipeline != CPU:
-        if event["action"] == "synchronize":
-            return
-        if event["action"] == "labeled" and event["label"]["name"] in {"ready", build.label}:
-            return
+    cpu_event = build.pipeline == CPU_PIPELINE and event["action"] in {"opened", "reopened", "synchronize"}
+    check_pr(build, event["pull_request"], require_labels=not cpu_event)
+    if cpu_event or event["action"] == "synchronize":
+        return cpu_event
+    if event["action"] == "labeled" and event["label"]["name"] in {"ready", build.label}:
+        return False
     raise ValueError("Unexpected PR event")
 
 
@@ -85,15 +83,47 @@ def get_json(url, token):
         return json.load(response)
 
 
-def require_cpu_pass(cpu):
-    jobs = {j["step_key"]: j for j in cpu["jobs"] if j.get("step_key") in CPU_KEYS and not j.get("retried")}
-    if (
-        cpu["state"] != "passed"
-        or cpu.get("blocked") is not False
-        or jobs.keys() != CPU_KEYS
-        or any(j["state"] != "passed" or str(j.get("exit_status")) != "0" for j in jobs.values())
-    ):
-        raise ValueError("The seven required CPU jobs have not passed")
+def cpu_passed(cpu):
+    # The build can be blocked on CUDA, or CUDA can already have failed.
+    passed = set()
+    for job in cpu["jobs"]:
+        key = job.get("step_key")
+        if key not in CPU_KEYS or job.get("retried"):
+            continue
+        if job["state"] == "passed" and str(job.get("exit_status")) == "0":
+            passed.add(key)
+        elif job["state"] not in {"waiting", "scheduled", "assigned", "accepted", "running", "pending"}:
+            raise ValueError(f"Required CPU check {key} did not pass: {job['state']}")
+    if passed == CPU_KEYS:
+        return True
+    if cpu["state"] in {"failed", "passed", "canceled", "skipped", "not_run"}:
+        raise ValueError("Completed build lacks seven successful CPU jobs")
+    return False
+
+
+def matching_builds(build, marker, scope, *, jobs=False):
+    query = urlencode(
+        {
+            "commit": build.sha,
+            "branch": os.environ["BUILDKITE_BRANCH"],
+            "meta_data[" + marker + "]": scope,
+            "per_page": 100,
+            "exclude_jobs": "false" if jobs else "true",
+        }
+    )
+    rows = get_json(f"{CPU_API}?{query}", os.environ["VIME_CPU_READ_TOKEN"])
+    return [
+        row
+        for row in rows
+        if row["commit"] == build.sha
+        and row["source"] == "webhook"
+        and str((row.get("pull_request") or {}).get("id")) == build.pr
+        and row.get("meta_data", {}).get(marker) == scope
+    ]
+
+
+def pr_scope(build, pr):
+    return f"{build.pr}:{build.base}:{pr['head']['repo']['full_name']}"
 
 
 def check_live_pr(build):
@@ -104,39 +134,27 @@ def check_live_pr(build):
 
 
 def check_admission(build, wait):
-    token = os.environ["VIME_CPU_READ_TOKEN"]
     deadline = time.monotonic() + (90 * 60 if wait else 0)
-    query = urlencode(
-        {"commit": build.sha, "branch": os.environ["BUILDKITE_BRANCH"], "per_page": 100, "exclude_jobs": "true"}
-    )
     while True:
         live = check_live_pr(build)
-        builds = get_json(f"{CPU_API}?{query}", token)
-        cpu = next(
-            (
-                row
-                for row in builds
-                if row["commit"] == build.sha
-                and row["source"] == "webhook"
-                and str((row.get("pull_request") or {}).get("id")) == build.pr
-            ),
-            None,
-        )
-        if cpu and cpu["state"] not in {"creating", "scheduled", "running"}:
-            result = get_json(f"{CPU_API}/{int(cpu['number'])}", token)
-            provenance = result.get("meta_data", {})
-            if (
-                provenance.get("vime-pr-base") != build.base
-                or provenance.get("vime-pr-fork") != live["head"]["repo"]["full_name"]
-            ):
+        scope = pr_scope(build, live)
+        rows = matching_builds(build, "vime-cpu-source", scope)
+        if rows:
+            number = max(int(row["number"]) for row in rows)
+            result = get_json(f"{CPU_API}/{number}", os.environ["VIME_CPU_READ_TOKEN"])
+            if result.get("meta_data", {}).get("vime-cpu-source") != scope:
                 raise ValueError("CPU build is from a different PR source or target")
-            require_cpu_pass(result)
-            check_live_pr(build)
-            print(f"Verified {CPU} #{cpu['number']} for {build.sha}", flush=True)
-            return
+            if cpu_passed(result):
+                check_live_pr(build)
+                print(f"Verified seven CPU jobs on {CPU_PIPELINE} #{number} for {build.sha}", flush=True)
+                return scope
         if time.monotonic() >= deadline:
-            raise ValueError(f"No completed {CPU} for {build.sha}; retry after CPU completion")
+            raise ValueError(f"No successful CPU group for {build.sha}; retry after CPU completion")
         time.sleep(30)
+
+
+def set_metadata(key, value):
+    subprocess.run(["buildkite-agent", "meta-data", "set", key, value], check=True)
 
 
 def metadata(key):
@@ -166,6 +184,44 @@ def controller_step(phase):
         env={"VIME_PR_PHASE": phase, "VIME_PR_CONTROL_REV": revision},
     )
     return step
+
+
+def prepare_steps(build, event):
+    cpu_event = check_event(build, event)
+    pr = event["pull_request"]
+    steps = []
+    if cpu_event:
+        set_metadata("vime-cpu-source", pr_scope(build, pr))
+        steps.append(
+            {
+                "group": "Required CPU checks",
+                "key": "pr-cpu",
+                "notify": [{"github_commit_status": {"context": "vime/cpu"}}],
+                "steps": [guard_worker(s, build.sha) for s in cpu_steps()],
+            }
+        )
+    if {"ready", build.label} <= {label["name"] for label in pr["labels"]}:
+        offer = controller_step("offer")
+        # Waiting for a different build must never occupy the CPU bootstrap queue.
+        offer["agents"] = {"queue": "vime-pr-admit"}
+        if cpu_event:
+            offer["depends_on"] = sorted(CPU_KEYS)
+        if build.pipeline == CPU_PIPELINE:
+            offer.update(concurrency=1, concurrency_group=f"vime/cuda-offer/{build.pr}/{build.base}/{build.sha}")
+        steps.append(offer)
+    return steps
+
+
+def cuda_menu_exists(build, scope):
+    # Look only at builds that actually uploaded a picker. A control failure
+    # before the upload must leave room for another label delivery to recover.
+    for row in matching_builds(build, "vime-pr-cuda-picker", scope, jobs=True):
+        if row["state"] not in {"failed", "canceled", "skipped", "not_run"} and any(
+            j.get("step_key") == "pr-suites" for j in row["jobs"]
+        ):
+            print(f"CUDA picker already exists on {CPU_PIPELINE} #{row['number']}", flush=True)
+            return True
+    return False
 
 
 def gate_steps(build):
@@ -244,29 +300,35 @@ def main():
     ):
         raise ValueError("Expected native webhook for a pinned vime PR")
     event = json.loads(metadata("buildkite:webhook"))
-    check_event(build, event)
     phase = env.get("VIME_PR_PHASE", "prepare")
-    if build.pipeline == CPU and phase == "prepare":
-        for key, value in {
-            "vime-pr-base": build.base,
-            "vime-pr-fork": event["pull_request"]["head"]["repo"]["full_name"],
-        }.items():
-            subprocess.run(["buildkite-agent", "meta-data", "set", key, value], check=True)
-        steps = [guard_worker(s, build.sha) for s in cpu_steps()]
-    elif build.pipeline in LABELS:
-        check_admission(build, wait=phase == "prepare")
-        if phase == "prepare":
+    if phase == "prepare":
+        steps = prepare_steps(build, event)
+    else:
+        check_event(build, event)
+        scope = check_admission(build, wait=phase == "offer")
+        if phase == "offer":
+            if build.pipeline == CPU_PIPELINE:
+                if cuda_menu_exists(build, scope):
+                    return
+                set_metadata("vime-pr-cuda-picker", scope)
             steps = gate_steps(build)
         elif phase == "release":
             steps = suite_steps(build, metadata("pr-suite-selection").splitlines())
+            if build.pipeline == CPU_PIPELINE:
+                steps = [
+                    {
+                        "group": "Selected CUDA tests",
+                        "key": "pr-cuda-tests",
+                        "steps": steps,
+                        "notify": [{"github_commit_status": {"context": "vime/cuda"}}],
+                    }
+                ]
         elif phase == "candidate-smoke" and build.pipeline == "vime-npu-ci":
             from pr_npu import candidate_smoke
 
             steps = candidate_smoke(build)
         else:
             raise ValueError("Unexpected control phase")
-    else:
-        raise ValueError("Unexpected pipeline")
     subprocess.run(
         ["buildkite-agent", "pipeline", "upload", "--no-interpolation"],
         input=json.dumps({"steps": steps}),

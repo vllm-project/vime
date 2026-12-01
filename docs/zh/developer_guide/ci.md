@@ -19,7 +19,7 @@ Vime 使用 Buildkite 进行持续集成。提交到仓库中的 pipeline 是
 
 ## PR 硬件套件
 
-外部 PR 保留 `ready` 和所需的 `cuda-test`、`amd-test` 或 `npu-test` 标签。每个新提交先运行七项 CPU 检查。全部通过后，从目标提交的平台检查进入 Buildkite 选择套件。推送新提交后标签继续有效，维护者可以跳过中间版本，只为需要验证的版本选套件。
+外部 PR 保留 `ready` 和所需的 `cuda-test`、`amd-test` 或 `npu-test` 标签。每个新提交由 `vime-ci` 运行七项 CPU 检查，单独回写 `vime/cpu` 状态。CUDA 等待选套件时，AMD 和 NPU 可直接复用已通过的 CPU 结果。全部通过后，从目标提交的平台检查进入 Buildkite 选择套件。推送新提交后标签继续有效，维护者可以跳过中间版本，只为需要验证的版本选套件。
 
 CUDA 套件：
 
