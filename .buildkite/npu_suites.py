@@ -104,7 +104,7 @@ SUITES = {
         # A5
         Case("test_qwen3_4B_npu.py", A5_8),
         Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8),
-        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", "--offload-train", A5_8),
+        Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8, extra_args="--offload-train"),
     ],
     "nightly": [],
 }
