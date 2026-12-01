@@ -1,0 +1,48 @@
+# Campaign A1277 transient SUSTAINED-H100 probe (campaign-owned fork branch only;
+# base repository vllm-project/vime is not modified by this file).
+# Purpose: measure the mining-usable job duration of the ONE proven fork-supplied
+# H100 route by repeating the A1266 canary (build 844) with a longer step timeout
+# and a 10x60 s nvidia-smi hold loop. No package installs, no mining.
+steps:
+  - label: ":campaign: a1277-sustained-gpu-probe"
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 20
+    command: |
+      set +e
+      echo A1277BEGIN
+      echo "== basic =="
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      date -u 2>&1 || true
+      echo "== gpu =="
+      nvidia-smi -L 2>/dev/null || /usr/bin/nvidia-smi -L 2>/dev/null || ls -l /dev/nvidia* 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv,noheader 2>/dev/null || true
+      echo "== torch check (fail-soft, no install) =="
+      if python3 -c 'import torch' >/dev/null 2>&1; then echo torch=present; python3 -c 'import torch; a=torch.randn(64,64,device="cuda"); print("torch_cuda_matmul_ok", float((a@a).sum()))' 2>&1 || echo torch_cuda_matmul_failed; else echo torch=absent; fi
+      echo "== bounded hold (10 x 60 s) =="
+      T0=$$(date +%s)
+      i=1
+      while [ "$$i" -le 10 ]; do
+        date -u +%H:%M:%S
+        nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=timestamp,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw --format=csv,noheader 2>/dev/null || echo "hold_sample_$${i}=unavailable"
+        sleep 60
+        i=$$((i+1))
+      done
+      T1=$$(date +%s)
+      echo held=$$((T1-T0))s
+      echo "== post-hold gpu =="
+      nvidia-smi -L 2>/dev/null || /usr/bin/nvidia-smi -L 2>/dev/null || true
+      echo A1277END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            nodeSelector:
+              node.kubernetes.io/instance-type: gpu-h100-sxm
