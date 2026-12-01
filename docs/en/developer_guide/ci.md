@@ -18,10 +18,11 @@ Every pull request runs these CPU steps:
 The authoritative commands and queue configuration are in
 `.buildkite/pipeline.yml`.
 
-## GPU suites
+## PR hardware suites
 
-After the CPU steps pass, the Buildkite build exposes a block step named
-`Run GPU test suites?`. Select one or more suites:
+For fork PRs, keep `ready` and one or more of `cuda-test`, `amd-test` and `npu-test` on the PR. Each new head runs CPU checks. After all seven pass, follow the platform check on the desired commit and select suites in Buildkite. A later push needs a new suite selection. The labels can stay in place.
+
+CUDA suites:
 
 - `short`
 - `vllm-config`

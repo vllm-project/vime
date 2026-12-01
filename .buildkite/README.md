@@ -21,32 +21,11 @@ lightweight dependencies at runtime. `upstream-sync-cpu` uses `VIME_CI_IMAGE`
 (defaulting to `vllm/vime:latest`) because the synchronized GLM and checkpoint
 tests import the image-pinned Megatron stack even though they do not allocate a GPU.
 
-## Creating the pipeline (one-time, Buildkite UI)
+## Setting up Buildkite
 
-Org `vllm`, cluster **CI** (the premerge queues live there).
-
-1. New pipeline: name `vime-ci`, repository
-   `https://github.com/vllm-project/vime.git`.
-2. Leave the pipeline's Steps field as the default upload step — it reads the
-   committed `.buildkite/pipeline.yml`:
-
-   ```yaml
-   steps:
-     - command: buildkite-agent pipeline upload
-       agents:
-         queue: small_cpu_queue_premerge
-   ```
-
-3. GitHub settings on the pipeline:
-   - Trigger builds after pushing code; branch filter: `main`.
-   - Build pull requests (same-repository PRs only); skip builds for existing
-     commits.
-   - Update commit statuses.
-   The Buildkite GitHub app must have access to `vllm-project/vime`.
-4. Pipeline settings: enable **Skip Intermediate Builds** and
-   **Cancel Intermediate Builds**.
-
-No secrets are required for these steps (WANDB etc. is GPU-suite only).
+Use the [fork PR setup](PR-CI.md) for always-on CPU checks, sticky platform
+labels and Buildkite suite selection. Keep the existing branch and scheduled
+upload steps scoped to their trusted sources when enabling fork events.
 
 ## GPU suites
 

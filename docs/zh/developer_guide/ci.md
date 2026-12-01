@@ -17,10 +17,11 @@ Vime 使用 Buildkite 进行持续集成。提交到仓库中的 pipeline 是
 
 权威命令与队列配置位于 `.buildkite/pipeline.yml`。
 
-## GPU 套件
+## PR 硬件套件
 
-CPU step 通过后，Buildkite build 会显示名为 `Run GPU test suites?` 的
-block step。可以选择一个或多个套件：
+外部 PR 保留 `ready` 和所需的 `cuda-test`、`amd-test` 或 `npu-test` 标签。每个新提交先运行七项 CPU 检查。全部通过后，从目标提交的平台检查进入 Buildkite 选择套件。推送新提交后标签继续有效，维护者可以跳过中间版本，只为需要验证的版本选套件。
+
+CUDA 套件：
 
 - `short`
 - `vllm-config`

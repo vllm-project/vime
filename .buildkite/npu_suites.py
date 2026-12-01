@@ -13,6 +13,8 @@ testing, set NPU_SUITES=smk,nightly instead of having a buildkite-agent on PATH.
 stdlib only — runs with the agent host's python3.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import subprocess
@@ -94,6 +96,8 @@ def npu_step(
     extra_args: str,
     env: dict,
     timeout_in_minutes: int = 180,
+    *,
+    image: str | None = None,
 ) -> dict:
     step_env = {
         "VIME_TEST_ENABLE_INFINITE_RUN": "false",
@@ -133,7 +137,7 @@ def npu_step(
             "resource_class": resource_class,
         },
         "timeout_in_minutes": timeout_in_minutes,
-        "image": _ci_image(),
+        "image": image if image is not None else _ci_image(),
         "plugins": [
             {
                 "kubernetes": {

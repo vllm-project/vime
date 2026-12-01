@@ -1,0 +1,30 @@
+# Install in Buildkite Settings > Steps. See PR-CI.md before enabling forks.
+steps:
+  - label: "Prepare PR checks"
+    key: pr-control
+    if: build.pull_request.repository.fork == true
+    agents: {queue: vime-pr-upload}
+    checkout: {skip: true}
+    timeout_in_minutes: 95
+    command: |
+      python3 -I - <<'PY'
+      import os, re, subprocess, sys, tempfile
+      from pathlib import Path
+
+      env = os.environ
+      pipeline = env["BUILDKITE_PIPELINE_SLUG"]
+      base = env["BUILDKITE_PULL_REQUEST_BASE_BRANCH"]
+      if base not in {"main", "ascend"}:
+          sys.exit("Unsupported PR base")
+      branch = {"vime-npu-ci": "ascend", "vime-amd-ci": "main"}.get(pipeline, base)
+      ref = env.get("VIME_PR_CONTROL_REV", "refs/heads/" + branch)
+      if ref != "refs/heads/" + branch and not re.fullmatch("[0-9a-f]{40}", ref):
+          sys.exit("Invalid trusted configuration revision")
+      with tempfile.TemporaryDirectory() as directory:
+          def git(*args):
+              subprocess.run(["git", "-C", directory, *args], check=True)
+          git("init", "--quiet")
+          git("fetch", "--quiet", "--depth=1", "https://github.com/vllm-project/vime.git", ref)
+          git("checkout", "--quiet", "--detach", "FETCH_HEAD")
+          subprocess.run([sys.executable, "-I", Path(directory) / ".buildkite/pr_ci.py"], cwd=directory, check=True)
+      PY
