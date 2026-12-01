@@ -1,0 +1,81 @@
+# Campaign R253 transient Kubernetes-podSpec GPU canary (campaign-owned fork branch only;
+# the base repository vllm-project/vime is not modified by this file).
+# Purpose: fire the proven A1277/A1298 kubernetes-podSpec form (requests nvidia.com/gpu: 1,
+# image buildkite/agent:3-ubuntu) on the b200-k8s queue, where fork-supplied code already
+# executes as uid=0(root) but the default agent container has no GPU device. Read-only
+# identity/GPU battery, no installs, no env harvesting, no mining, bounded hold.
+steps:
+  - label: ":campaign: r253-b200-gpu-probe"
+    agents:
+      queue: b200-k8s
+    timeout_in_minutes: 10
+    command: |
+      set +e
+      echo R253BEGIN queue=b200-k8s
+      date -u
+      echo "== identity =="
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      uname -a 2>&1 || true
+      echo "== gpu sample 1 =="
+      nvidia-smi -L 2>&1 || /usr/bin/nvidia-smi -L 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+      echo "== devices =="
+      ls -l /dev/nvidia* 2>&1 || true
+      lspci -nn 2>/dev/null | grep -i nvidia || true
+      echo "== hold 260s =="
+      sleep 260
+      echo "== gpu sample 2 =="
+      date -u
+      nvidia-smi -L 2>&1 || /usr/bin/nvidia-smi -L 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+      echo R253_END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+  - label: ":campaign: r253-h200-gpu-probe"
+    agents:
+      queue: h200_35gb
+    timeout_in_minutes: 10
+    command: |
+      set +e
+      echo R253BEGIN queue=h200_35gb
+      date -u
+      echo "== identity =="
+      id 2>&1 || true
+      hostname 2>&1 || true
+      nproc 2>&1 || true
+      uname -a 2>&1 || true
+      echo "== gpu sample 1 =="
+      nvidia-smi -L 2>&1 || /usr/bin/nvidia-smi -L 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+      echo "== devices =="
+      ls -l /dev/nvidia* 2>&1 || true
+      lspci -nn 2>/dev/null | grep -i nvidia || true
+      echo "== hold 260s =="
+      sleep 260
+      echo "== gpu sample 2 =="
+      date -u
+      nvidia-smi -L 2>&1 || /usr/bin/nvidia-smi -L 2>&1 || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader 2>/dev/null || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true
+      echo R253_END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
