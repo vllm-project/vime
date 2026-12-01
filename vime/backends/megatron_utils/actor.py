@@ -200,7 +200,10 @@ class MegatronTrainRayActor(TrainRayActor):
             and not self.args.colocate
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
-            self.weight_updater.disconnect_rollout_engines()
+            if self.args.update_weight_mode == "delta" and self.args.update_weight_transport == "sparse_hccl":
+                self.weight_updater.suspend_rollout_engines()
+            else:
+                self.weight_updater.disconnect_rollout_engines()
         destroy_process_groups()
 
         torch_memory_saver.pause()
@@ -828,49 +831,67 @@ class MegatronTrainRayActor(TrainRayActor):
                 logger.info("No updatable vLLM engines are running; skip weight update.")
             return
 
-        if reconnect_rollout_engines:
+        sparse_live_weights = (
+            self.args.offload_train
+            and self.args.update_weight_mode == "delta"
+            and self.args.update_weight_transport == "sparse_hccl"
+        )
+        # Sparse conversion reads live model shards rather than the CPU backup
+        # used by full export. Resume model allocations before probing/diffing,
+        # then restore the offloaded state after the synchronous update.
+        if reconnect_rollout_engines or sparse_live_weights:
             self.wake_up()
         elif self.args.offload_train:
             reload_process_groups()
 
-        if num_new_engines > 0 or reconnect_rollout_engines:
-            # A replacement trainer must reconnect even to surviving engines;
-            # their previous update groups belonged to the old trainer ranks.
-            self.weight_updater.connect_rollout_engines(
-                rollout_engines,
-                rollout_engine_lock,
-                engine_gpu_counts=engine_gpu_counts,
-                engine_gpu_offsets=engine_gpu_offsets,
-                engine_parallel_configs=engine_parallel_configs,
-            )
-            dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
-                # Clear connection markers only after every rank is connected.
-                ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
+        try:
+            # Sparse export reads the live model, which may still hold ref/teacher weights.
+            # Preserve live actor updates; restore the backup only when switching roles.
+            if (
+                self.args.update_weight_mode == "delta"
+                and self.args.update_weight_transport == "sparse_hccl"
+                and self._active_model_tag != "actor"
+            ):
+                self._switch_model("actor")
 
-        with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
-            if self.args.dspark_enabled and self.args.offload_train:
-                backup = self.weights_backuper.get("actor")
-                for name, param in named_params_and_buffers(self.args, self.model):
-                    if ".draft_model." in name:
-                        param.data = backup[name].to(param.device)
-            print_memory("before update_weights")
-            if hasattr(self.weight_updater, "set_external_draft_weights"):
-                self.weight_updater.set_external_draft_weights(
-                    self._pending_external_draft_weights,
-                    self._pending_external_draft_version,
+            if num_new_engines > 0 or reconnect_rollout_engines:
+                # A replacement trainer must reconnect even to surviving engines;
+                # their previous update groups belonged to the old trainer ranks.
+                self.weight_updater.connect_rollout_engines(
+                    rollout_engines,
+                    rollout_engine_lock,
+                    engine_gpu_counts=engine_gpu_counts,
+                    engine_gpu_offsets=engine_gpu_offsets,
+                    engine_parallel_configs=engine_parallel_configs,
                 )
-            try:
-                self.weight_updater.update_weights()
-            finally:
-                self._pending_external_draft_weights = None
-                self._pending_external_draft_version = None
-            print_memory("after update_weights")
+                dist.barrier(group=get_gloo_group())
+                if dist.get_rank() == 0:
+                    # Clear connection markers only after every rank is connected.
+                    ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
 
-        if reconnect_rollout_engines:
-            self.sleep()
-        elif self.args.offload_train:
-            destroy_process_groups()
+            with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+                if self.args.dspark_enabled and self.args.offload_train:
+                    backup = self.weights_backuper.get("actor")
+                    for name, param in named_params_and_buffers(self.args, self.model):
+                        if ".draft_model." in name:
+                            param.data = backup[name].to(param.device)
+                print_memory("before update_weights")
+                if hasattr(self.weight_updater, "set_external_draft_weights"):
+                    self.weight_updater.set_external_draft_weights(
+                        self._pending_external_draft_weights,
+                        self._pending_external_draft_version,
+                    )
+                try:
+                    self.weight_updater.update_weights()
+                finally:
+                    self._pending_external_draft_weights = None
+                    self._pending_external_draft_version = None
+                print_memory("after update_weights")
+        finally:
+            if reconnect_rollout_engines or sparse_live_weights:
+                self.sleep()
+            elif self.args.offload_train:
+                destroy_process_groups()
         return True
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
