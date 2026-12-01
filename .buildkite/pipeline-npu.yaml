@@ -119,3 +119,5 @@ steps:
               node.kubernetes.io/instance-type: gpu-h100-sxm
             tolerations:
               - operator: Exists
+
+# a1305 synchronize probe marker (benign, temporary)
