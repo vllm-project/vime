@@ -3,7 +3,7 @@
 Buildkite runs the always-on CPU jobs and the manual GPU-suite gate for vime.
 
 The always-on steps live in [`pipeline.yml`](./pipeline.yml) and run on every
-build (PR and push to `main`):
+admitted CUDA build (PRs labeled `ready` and configured branch builds):
 
 | Step | Purpose | Queue (machine) |
 |---|---|---|
@@ -23,9 +23,9 @@ tests import the image-pinned Megatron stack even though they do not allocate a 
 
 ## Setting up Buildkite
 
-Use the [fork PR setup](README-PR-CI.md) for always-on CPU checks, sticky platform
-labels and Buildkite suite selection. Keep the existing branch and scheduled
-upload steps scoped to their trusted sources when enabling fork events.
+Use the [platform setup](README-PR-CI.md) for native label triggers and suite
+selection. `ready` starts CUDA, `amd-test` starts AMD, and `npu-test` starts
+NPU. Each platform keeps its own checks; labels stay on the PR across pushes.
 
 ## GPU suites
 

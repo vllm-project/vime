@@ -6,27 +6,14 @@ vime on Ascend NPU hardware.
 The NPU suites are behind a **block step** (`:rocket: Run NPU test suites?`):
 click it in the Buildkite UI like GPU CI test suites.
 
-## Fork PR suites
+## Label trigger
 
-Once the [native PR entry](README-PR-CI.md) is deployed, apply `ready` + `npu-test`
-once, wait for the current head's CPU pass and select in Buildkite:
-`smk` uses the prebuilt A3 image. `image-build` builds a candidate first and
-uses the returned digest for the smoke jobs. Empty nightly suites are omitted.
-PRs targeting ascend run the complete upstream smoke manifest. PRs targeting main use
-the Qwen3-4B case shared with the NPU integration PR; the tested head must supply
-its NPU test and environment updater. Both paths check the exact head before uploading and verify checkout on the worker.
-
-Enable the candidate choice only after provisioning `vime-npu-pr-image` with
-isolated ARM64 BuildKit, buildctl, jq, Git and Buildkite agent. Set
-`VIME_NPU_PR_REPOSITORY` on the hardware **control** queue to a dedicated
-candidate repository. Configure buildctl's connection and authentication on
-the image worker; grant push only to this repository and pull on A3 workers.
-Keep BuildKit client/registry credentials outside the PR checkout and Docker
-build context. The candidate command supplies no Dockerfile secret mounts.
-Allow the image worker to publish build metadata but not upload steps.
-Set candidate retention, runtime, concurrency and registry quotas. Leave
-`VIME_NPU_PR_REPOSITORY` unset to offer only prebuilt smoke. The existing
-non-PR image publication pipeline is separate.
+Configure `vime-npu-ci` to accept PRs with `npu-test` as described in
+[platform setup](README-PR-CI.md). No additional `ready` label is required.
+The original `pre-commit-npu`, suite gate and image-build template provide
+the complete NPU flow. Suite definitions are loaded from protected ascend;
+test and image-build workers use the build's commit. For a scheduled build,
+keep the existing `NPU_SUITES` setting and fresh-image behavior.
 
 ## Pipeline steps
 

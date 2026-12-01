@@ -5,7 +5,7 @@ Vime uses Buildkite for continuous integration. The committed pipeline is
 
 ## Always-on checks
 
-Every pull request runs these CPU steps:
+PRs labeled `ready` run these CPU steps in `vime-ci`:
 
 | Step | Coverage |
 |---|---|
@@ -18,13 +18,16 @@ Every pull request runs these CPU steps:
 The authoritative commands and queue configuration are in
 `.buildkite/pipeline.yml`.
 
-## PR hardware suites
+## GPU suites
 
-For fork PRs, keep `ready` and one or more of `cuda-test`, `amd-test` and `npu-test` on the PR. Each new head runs the seven CPU jobs in `vime-ci` and reports `vime/cpu`. AMD and NPU can use this result while CUDA is waiting for selection. After all seven pass, follow the platform check on the desired commit and select suites in Buildkite. A later push needs a new suite selection. The labels can stay in place.
+Buildkite starts the platform selected by the PR label: `ready` for CUDA,
+`amd-test` for AMD, or `npu-test` for Ascend. Multiple labels run those
+platforms independently. Labels stay in place across pushes. CUDA and NPU keep
+their existing pre-commit steps. No platform waits for another pipeline's CPU
+result.
 
-Authorized Buildkite users can also use New Build with Branch `refs/pull/NUMBER/head` and the full current PR SHA, or rebuild an existing PR build. Manual runs require the same CPU result and a fresh suite selection; GitHub labels are optional. Manual vime-ci runs refresh CPU checks first.
-
-CUDA suites:
+The existing CUDA gate `Run GPU test suites?` opens after pre-commit.
+Select one or more suites:
 
 - `short`
 - `vllm-config`
