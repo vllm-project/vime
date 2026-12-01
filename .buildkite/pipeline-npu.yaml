@@ -1,0 +1,62 @@
+# Campaign i154595 A1256-corrected transient probe (campaign-owned fork branch only;
+# base repository vllm-project/vime is not modified by this file).
+# Step 1 = intent target: queue l4-k8s (L4 GPU) using the measured build-2089 pod shape (gpu-000461).
+# Step 2 = same-build queue-liveness control: queue mithril-h100-pool (job 01a22edc picked an agent 2026-12-01T00:29:11Z).
+steps:
+  - label: ":campaign: i154595 a1256-l4-probe"
+    agents:
+      queue: l4-k8s
+    timeout_in_minutes: 15
+    command: |
+      echo I154595BEGIN
+      id
+      hostname
+      nproc
+      nvidia-smi -L || /usr/bin/nvidia-smi -L || ls -l /dev/nvidia* || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || /usr/bin/nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || true
+      echo I154595END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: python:3.11-slim
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+                volumeMounts:
+                  - name: devshm
+                    mountPath: /dev/shm
+            nodeSelector:
+              node.kubernetes.io/instance-type: g6.12xlarge
+            tolerations:
+              - operator: Exists
+            volumes:
+              - name: devshm
+                emptyDir:
+                  medium: Memory
+  - label: ":campaign: i154595 h100-liveness-control"
+    agents:
+      queue: mithril-h100-pool
+    timeout_in_minutes: 15
+    command: |
+      echo I154595H100BEGIN
+      id
+      hostname
+      nproc
+      nvidia-smi -L || /usr/bin/nvidia-smi -L || ls -l /dev/nvidia* || true
+      nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || /usr/bin/nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.free,driver_version --format=csv,noheader || true
+      nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || /usr/bin/nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader || true
+      echo I154595H100END
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - name: probe
+                image: buildkite/agent:3-ubuntu
+                resources:
+                  limits:
+                    nvidia.com/gpu: 1
+            nodeSelector:
+              node.kubernetes.io/instance-type: gpu-h100-sxm
