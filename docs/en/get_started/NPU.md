@@ -20,8 +20,8 @@ Only `python==3.12` is supported.
 The recommended path for validation is the published vime NPU image.
 
 ```bash
-export IMAGE=quay.io/ascend/vime:vime-latest
-# A2:  export IMAGE=quay.io/ascend/vime:vime-a2-latest
+export IMAGE=quay.io/ascend/vime:ascend-a3
+# A2:  export IMAGE=quay.io/ascend/vime:ascend-a2
 
 docker pull "${IMAGE}"
 ```
