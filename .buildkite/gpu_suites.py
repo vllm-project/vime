@@ -6,10 +6,9 @@ pipeline.yml. The suites and their env-var combinations are defined here.
 
 GPU jobs run on the shared `mithril-h100-pool` queue the same way vllm-omni
 uses it: one Kubernetes pod per job via the agent-stack-k8s `kubernetes`
-plugin, GPUs allocated with `nvidia.com/gpu` limits on H100 SXM nodes,
-memory-backed /dev/shm, and the node's /mnt/hf-cache mounted as HF_HOME (vime
-tests `hf download` their models at startup, so a warm cache is all they
-need — no pre-staged model mounts).
+plugin, GPUs allocated with `nvidia.com/gpu` limits on isolated H100 nodes,
+memory-backed /dev/shm, and a per-job emptyDir mounted as HF_HOME. Tests
+download their models at startup; the shared host cache is not mounted.
 
 The selection is read from the block step's multi-select field (newline-
 separated values in the `gpu-suites` build meta-data key). For local testing,
@@ -25,9 +24,7 @@ import subprocess
 
 GPU_QUEUE = "mithril-h100-pool"
 CI_IMAGE = os.environ.get("VIME_CI_IMAGE", "vllm/vime:latest")
-HF_CACHE_HOST_PATH = "/mnt/hf-cache"
 HF_HOME = "/root/.cache/huggingface"
-NODE_INSTANCE_TYPE = "gpu-h100-sxm"
 
 # (test_file, num_gpus, extra_args, env overrides)
 SUITES = {
@@ -206,9 +203,18 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             {
                 "kubernetes": {
                     "podSpec": {
+                        "runtimeClassName": "nvidia",
+                        "hostNetwork": False,
+                        "automountServiceAccountToken": False,
+                        "serviceAccountName": "h100-job",
+                        "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
                         "containers": [
                             {
                                 "image": CI_IMAGE,
+                                "securityContext": {
+                                    "allowPrivilegeEscalation": False,
+                                    "capabilities": {"drop": ["ALL"], "add": ["IPC_LOCK", "SYS_RESOURCE"]},
+                                },
                                 "resources": {"limits": {"nvidia.com/gpu": num_gpus}},
                                 "volumeMounts": [
                                     {"name": "devshm", "mountPath": "/dev/shm"},
@@ -217,13 +223,10 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
                                 "env": pod_env,
                             }
                         ],
-                        "nodeSelector": {"node.kubernetes.io/instance-type": NODE_INSTANCE_TYPE},
+                        "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
                         "volumes": [
                             {"name": "devshm", "emptyDir": {"medium": "Memory"}},
-                            {
-                                "name": "hf-cache",
-                                "hostPath": {"path": HF_CACHE_HOST_PATH, "type": "DirectoryOrCreate"},
-                            },
+                            {"name": "hf-cache", "emptyDir": {}},
                         ],
                     }
                 }
@@ -240,7 +243,6 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
         pod = step["plugins"][0]["kubernetes"]["podSpec"]
         pod["hostNetwork"] = True
         pod["dnsPolicy"] = "ClusterFirstWithHostNet"
-        pod["containers"][0]["securityContext"] = {"capabilities": {"add": ["IPC_LOCK", "SYS_RESOURCE"]}}
         pod["volumes"].append({"name": "rdma", "hostPath": {"path": "/dev/infiniband", "type": "Directory"}})
         pod["containers"][0]["volumeMounts"].append({"name": "rdma", "mountPath": "/dev/infiniband"})
     if test_file == "test_mooncake_memory_reregister.py":
