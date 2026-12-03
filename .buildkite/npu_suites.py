@@ -55,14 +55,14 @@ class Hardware:
 HARDWARE = {
     "a3": Hardware(
         queue="ascend-a3",
-        default_image="quay.io/ascend/vime:vime-latest",
+        default_image="quay.io/ascend/vime:main-a3",
         build_suffix="",
         test_env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"},
         toolkit_env="${ASCEND_HOME:-/usr/local/Ascend}/ascend-toolkit/set_env.sh",
     ),
     "a5": Hardware(
         queue="ascend-a5",
-        default_image="quay.io/ascend/vime:vime-a5-latest",
+        default_image="quay.io/ascend/vime:main-a5",
         build_suffix="-a5",
         soc_version="ascend950dt_9582",
         toolkit_env="/usr/local/Ascend/ascend-toolkit/set_env.sh",

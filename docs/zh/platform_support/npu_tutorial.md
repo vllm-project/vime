@@ -17,9 +17,9 @@
 建议使用已发布的 vime NPU 镜像进行验证。
 
 ```bash
-export IMAGE=quay.io/ascend/vime:vime-latest
-# A2:  export IMAGE=quay.io/ascend/vime:vime-a2-latest
-# A5:  export IMAGE=quay.io/ascend/vime:vime-a5-latest
+export IMAGE=quay.io/ascend/vime:main-a3
+# A2:  export IMAGE=quay.io/ascend/vime:main-a2
+# A5:  export IMAGE=quay.io/ascend/vime:main-a5
 
 docker pull "${IMAGE}"
 ```
