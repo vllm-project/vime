@@ -320,7 +320,10 @@ steps:
         if [[ "$$base" != "main" && "$$base" != "ascend" && ! "$$base" =~ ^release/[A-Za-z0-9._-]+$$ ]]; then
           base="main"
         fi
+        tmp_dir=$$(mktemp -d)
+        trap 'rm -rf "$$tmp_dir"' EXIT
         git fetch --depth=1 origin "refs/heads/$${base}"
-        git show "FETCH_HEAD:.buildkite/gpu_suites.py" | python3 - | buildkite-agent pipeline upload
+        git show "FETCH_HEAD:.buildkite/gpu_suites.py" > "$$tmp_dir/gpu_suites.py"
+        python3 "$$tmp_dir/gpu_suites.py" | buildkite-agent pipeline upload
       fi
 
