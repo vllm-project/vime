@@ -1,0 +1,66 @@
+# Usage:  buildkite-agent pipeline upload .buildkite/pipeline-npu.yaml
+#
+# This pipeline is for running NPU tests on PRs.
+# Scheduled builds always build a fresh image. PR builds reuse the selected hardware's image
+# unless image-build is selected; patch-only changes are reconciled at runtime.
+
+steps:
+  - group: ":pipeline: Run NPU test"
+    key: npu-tests
+    steps:
+      # Before run any test, check pre-commit
+      - label: ":lint-roller: pre-commit-npu"
+        key: pre-commit-npu
+        agents:
+          queue: small_cpu_queue_premerge
+        timeout_in_minutes: 15
+        retry:
+          automatic:
+            - exit_status: -1  # agent lost (fresh instance failed to boot)
+              limit: 2
+        command: |
+          docker run --rm \
+            -e GIT_CONFIG_PARAMETERS="'safe.directory=/workspace'" \
+            -v "$$PWD:/workspace" -w /workspace \
+            python:3.11 bash -c '
+              set -euo pipefail
+              pip install -q pre-commit
+              pre-commit run --all-files --show-diff-on-failure --color=always
+            '
+
+      - block: ":rocket: Run NPU test suites?"
+        key: npu-gate
+        depends_on: pre-commit-npu
+        if: build.source != "schedule"
+        blocked_state: passed
+        prompt: "Select the npu suites to run."
+        fields:
+          - select: "NPU suites"
+            key: npu-suites
+            multiple: true
+            required: true
+            options:
+              - label: "run-npu-ci-image-build (test new image, auto include smk)"
+                value: image-build
+              - label: "run-npu-ci-smk"
+                value: smk
+              - label: "run-npu-ci-nightly"
+                value: nightly
+
+      - label: ":pipeline: upload NPU suites"
+        key: upload-npu-suites
+        depends_on:
+          - npu-gate
+        agents:
+          queue: small_cpu_queue_premerge
+        timeout_in_minutes: 180
+        command: |
+          set -e
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            yaml_deps=$$(mktemp -d)
+            trap 'rm -rf "$$yaml_deps"' EXIT
+            python3 -m pip install --quiet --target "$$yaml_deps" pyyaml
+            export PYTHONPATH="$$yaml_deps$${PYTHONPATH:+:$$PYTHONPATH}"
+          fi
+          NPU_STEPS=$$(python3 .buildkite/npu_suites.py --pipeline)
+          buildkite-agent pipeline upload <<< "$$NPU_STEPS"
