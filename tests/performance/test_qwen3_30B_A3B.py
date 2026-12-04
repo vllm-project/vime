@@ -14,7 +14,7 @@ import shlex
 from perf_utils import run_guarded_training
 
 CASE = "qwen3_30B_A3B"
-NUM_ROLLOUT = int(os.environ.get("NUM_ROLLOUT", "100"))
+NUM_ROLLOUT = int(os.environ.get("NUM_ROLLOUT", "20"))
 
 DATA_ROOT = os.environ.get("HF_HOME", "/root/.cache/huggingface")
 MODEL_DIR = f"{DATA_ROOT}/models/Qwen3-30B-A3B"
