@@ -475,7 +475,7 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
     sent = []
     updater._send_sparse_delta = lambda: sent.append("delta")
     updater._send_seed = lambda: sent.append("seed")
-    updater._finish_update = lambda: None
+    updater._finish_update = lambda **_: None
     updater.update_weights()
     assert sent == [expected_send]
 
@@ -597,8 +597,8 @@ def _run_publish_failure_regression():
                 )
                 instance._begin_update = instance._ensure_export_index = lambda: None
                 recovered, finished, visited, sent = [], [], [], []
-                instance._recover_before_payload = lambda recovered=recovered: recovered.append(True)
-                instance._finish_update = lambda finished=finished: finished.append(True)
+                instance._recover_before_payload = lambda recovered=recovered, **_: recovered.append(True)
+                instance._finish_update = lambda finished=finished, **_: finished.append(True)
 
                 def send(patches, sent=sent, failure=failure):
                     sent.extend(patches)
@@ -1027,7 +1027,7 @@ def test_sparse_updates_do_not_replay_seed(updater):
     finishes = []
     updater._send_sparse_delta = lambda: None
     updater._send_seed = lambda: pytest.fail("steady updates must not replay seed")
-    updater._finish_update = lambda: finishes.append(updater.weight_version)
+    updater._finish_update = lambda **_: finishes.append(updater.weight_version)
     for _ in range(3):
         updater.update_weights()
     assert finishes == [2, 3, 4]
@@ -1051,7 +1051,7 @@ def test_nan_guard_precedes_payload_and_snapshots(updater, monkeypatch, local_na
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
     recovered = []
-    updater._recover_before_payload = lambda: recovered.append(True)
+    updater._recover_before_payload = lambda **_: recovered.append(True)
     if local_nan or remote_nan:
         updater._send_seed = lambda **kwargs: pytest.fail("NaN seed must not be sent")
         updater._send_sparse_delta = lambda **kwargs: pytest.fail("NaN delta must not be sent")
@@ -1061,7 +1061,7 @@ def test_nan_guard_precedes_payload_and_snapshots(updater, monkeypatch, local_na
         assert recovered == [True] and not updater._payload_started
     else:
         updater._send_sparse_delta = lambda **kwargs: None
-        updater._finish_update = lambda: None
+        updater._finish_update = lambda **_: None
         updater.update_weights()
         assert not recovered
     assert calls == [int(local_nan)]
@@ -1073,7 +1073,7 @@ def test_update_failure_preserves_safe_state(updater, phase):
     """Recover before transmission; partial apply or failed finish must reject reuse."""
     recovered = []
 
-    def fail():
+    def fail(**_):
         raise RuntimeError(f"{phase} failed")
 
     def send():
@@ -1084,9 +1084,9 @@ def test_update_failure_preserves_safe_state(updater, phase):
 
     updater._send_sparse_delta = send
     updater._ensure_export_index = fail if phase == "prepare" else lambda: None
-    updater._recover_before_payload = lambda: recovered.append(True)
+    updater._recover_before_payload = lambda **_: recovered.append(True)
     updater._finish_update = (
-        fail if phase == "finish" else lambda: pytest.fail("failed update must not resume generation")
+        fail if phase == "finish" else lambda **_: pytest.fail("failed update must not resume generation")
     )
     with pytest.raises(RuntimeError, match=f"{phase} failed"):
         updater.update_weights()
@@ -1576,7 +1576,8 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     )
     sent = []
 
-    def send():
+    def send(*, resume_generation):
+        assert resume_generation is True
         events.append("send")
         if fail_update:
             raise RuntimeError("sparse update failed")
@@ -1716,8 +1717,9 @@ def test_seed_publication_result_precedes_next_export_collective(tmp_path, cpu_g
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("resume_generation", [False, True], ids=["deferred-resume", "resume"])
 @pytest.mark.parametrize("retry_failure", [None, "cleanup", "seed", "finish", "version"])
-def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gather, retry_failure):
+def test_partial_update_reconnect_stays_paused_until_full_seed(cpu_gather, retry_failure, resume_generation):
     # Run the production recovery state machine with a receiver session double.
     # Tensor writes and comparisons are real; no NPU/bootstrap dependencies.
     import logging
@@ -1857,13 +1859,14 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
                     updater.update_weights()
                 assert updater._requires_full_seed and state["resumes"] == 0
                 updater.connect_rollout_engines([engine], None)
-            updater.update_weights()
-            assert not updater._requires_full_seed and state["resumes"] == 1
+            updater.update_weights(resume_generation=resume_generation)
+            assert not updater._requires_full_seed and state["resumes"] == int(resume_generation)
             assert torch.equal(receiver, expected)
         else:
-            updater.update_weights()
-            assert events[-2:] == ["seed", "resume"]
-            assert not updater._requires_full_seed and state["resumes"] == 1
+            updater.update_weights(resume_generation=resume_generation)
+            expected_events = ["seed", "resume"] if resume_generation else ["seed"]
+            assert events[-len(expected_events) :] == expected_events
+            assert not updater._requires_full_seed and state["resumes"] == int(resume_generation)
             assert state["version"] == str(updater.weight_version)
             assert torch.equal(receiver, expected)
     finally:

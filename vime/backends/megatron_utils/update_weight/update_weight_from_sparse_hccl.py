@@ -281,7 +281,7 @@ class UpdateWeightFromSparseHCCL:
         ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
         self._client.start_weight_update()
 
-    def _finish_update(self) -> None:
+    def _finish_update(self, *, resume_generation: bool) -> None:
         if dist.get_rank() != 0:
             return
         assert self._client is not None
@@ -291,7 +291,8 @@ class UpdateWeightFromSparseHCCL:
             if not versions or any(version != str(self.weight_version) for version in versions):
                 raise RuntimeError("Sparse full-seed recovery did not confirm every receiver version")
         torch.accelerator.synchronize()
-        ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
+        if resume_generation:
+            ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
 
     def _sync_update_state(self, error: BaseException | None) -> tuple[bool, bool]:
         """Replace the existing phase barrier with synchronized failure state."""
@@ -302,7 +303,7 @@ class UpdateWeightFromSparseHCCL:
         dist.all_reduce(state, op=dist.ReduceOp.MAX, group=get_gloo_group())
         return bool(state[0].item()), bool(state[1].item())
 
-    def _recover_before_payload(self) -> None:
+    def _recover_before_payload(self, *, resume_generation: bool) -> None:
         """Restore a no-payload session; reconnect before a new dense baseline."""
         cleanup_error = None
         if dist.get_rank() == 0:
@@ -316,7 +317,7 @@ class UpdateWeightFromSparseHCCL:
                     exc_info=True,
                 )
             try:
-                if cleanup_error is None and not self._requires_full_seed:
+                if resume_generation and cleanup_error is None and not self._requires_full_seed:
                     ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
             except Exception as error:
                 cleanup_error = error
@@ -408,7 +409,7 @@ class UpdateWeightFromSparseHCCL:
                 bucket.flush()
 
     @torch.no_grad()
-    def update_weights(self) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> None:
         if self._client is None:
             raise RuntimeError("Sparse HCCL updater is not connected")
         if self._failed:
@@ -426,7 +427,7 @@ class UpdateWeightFromSparseHCCL:
             begin_error = error
         failed, _ = self._sync_update_state(begin_error)
         if failed:
-            self._recover_before_payload()
+            self._recover_before_payload(resume_generation=resume_generation)
             dist.barrier(group=get_gloo_group())
             self._raise_synchronized_error(begin_error, "begin")
 
@@ -456,13 +457,13 @@ class UpdateWeightFromSparseHCCL:
                         "Sparse HCCL update failed after payload transmission began; generation remains paused"
                     )
             else:
-                self._recover_before_payload()
+                self._recover_before_payload(resume_generation=resume_generation)
             dist.barrier(group=get_gloo_group())
             self._raise_synchronized_error(phase_error, "prepare/publish")
 
         finish_error: BaseException | None = None
         try:
-            self._finish_update()
+            self._finish_update(resume_generation=resume_generation)
         except BaseException as error:
             finish_error = error
         failed, _ = self._sync_update_state(finish_error)
