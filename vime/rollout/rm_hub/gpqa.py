@@ -34,12 +34,16 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
     # Patterns are tried from the most to the least explicit statement, and the
     # last valid match of a pattern wins because replies usually discuss the
     # options before they state the answer.
+    # Common adverbs are allowed after "is" so "the answer is clearly B" is
+    # still read by the answer pattern and does not fall through to a ruled
+    # out "Option A" later in the reply.
+    adverb = r"(?i:clearly|obviously|definitely|certainly|surely|indeed|actually|probably|likely|therefore|thus|hence)"
     letter = r"[\(\[*]*([A-Z])\b"
-    separator = r"(?:\s*(?i:is)\b)?\s*:?\s*"
+    separator = r"(?:\s*(?i:is)\b)?(?:\s*" + adverb + r"\b,?)*\s*:?\s*"
     patterns = [
         r"(?i:\bfinal\s+(?:answer|option|choice))" + separator + letter,
         r"(?i:\banswer)" + separator + letter,
-        r"\b([A-Z])\b[)\]*]*\s*(?i:is\s+(?:the\s+)?correct)",
+        r"\b([A-Z])\b[)\]*]*\s*(?i:is\s+(?:" + adverb + r"\s+)?(?:the\s+)?correct)",
         r"(?i:\b(?:option|choice))" + separator + letter,
     ]
 

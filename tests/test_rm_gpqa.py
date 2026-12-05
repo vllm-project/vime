@@ -100,6 +100,9 @@ def test_extract_letter_respects_valid_letters_restriction():
         # Discussing an option before stating the answer.
         ("Option A can be ruled out. The answer is C.", "C"),
         ("Choice A looks tempting, but the final answer is D.", "D"),
+        ("The answer is clearly B. Option A can be ruled out.", "B"),
+        ("The final answer is therefore C. Choice A was close.", "C"),
+        ("B is clearly correct. Option A is incorrect.", "B"),
         # The last stated answer wins.
         ("At first the answer seemed to be A. On reflection the answer is B.", "B"),
     ],
