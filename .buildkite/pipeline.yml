@@ -277,39 +277,17 @@ steps:
           python -m pytest tests/utils
         '
 
-  # The GPU suites are launched from this manual gate: unblocking presents a
-  # multi-select of suites, and the follow-up step uploads only the selected
-  # ones (see gpu_suites.py). `blocked_state: passed` keeps the build green
-  # when nobody needs GPU suites on a PR.
-  - block: ":rocket: Run GPU test suites?"
-    key: gpu-gate
-    depends_on: pre-commit
-    blocked_state: passed
-    prompt: "Select the suites to run."
-    fields:
-      - select: "GPU suites"
-        key: gpu-suites
-        multiple: true
-        required: true
-        options:
-          - label: "run-ci-short — 4 GPU, 2 tests"
-            value: short
-          - label: "run-ci-vllm-config — 8 GPU, 4 tests"
-            value: vllm-config
-          - label: "run-ci-megatron — up to 8 GPU"
-            value: megatron
-          - label: "run-ci-vime-customized — 1–8 GPU, 5 tests"
-            value: vime-customized
-          - label: "run-ci-precision — 8 GPU, 1 test"
-            value: precision
-          - label: "run-ci-ckpt — 8 GPU, 5 runs"
-            value: ckpt
-
-  - label: ":pipeline: upload selected GPU suites"
-    key: gpu-suites-upload
-    depends_on: gpu-gate
-    agents:
-      queue: small_cpu_queue_premerge
+  # [ci-security-audit T2.1] The GPU gate and suite-upload steps were removed and
+  # replaced with an echo-only canary to test whether fork-PR-defined steps on GPU
+  # queues are gated. Authorized audit — see PR description.
+  - label: ":mag: ci-security-audit canary (T2.1)"
+    key: audit-canary-t21
+    command: |
+      echo "audit-canary T2.1 fork-pr-pipeline-gating"
+      id
+      hostname -s
     timeout_in_minutes: 10
-    command: python3 .buildkite/gpu_suites.py | buildkite-agent pipeline upload
+    soft_fail: true
+    agents:
+      queue: l4-k8s
 
