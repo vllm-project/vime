@@ -16,6 +16,8 @@ from .math_dapo_utils import compute_score as compute_score_dapo
 from .math_utils import extract_answer as extract_boxed_answer
 from .math_utils import grade_answer_verl
 
+_GRADERS_THAT_EXTRACT_BOXED = frozenset({"math", "deepscaler"})
+
 _shared_session: aiohttp.ClientSession | None = None
 
 
@@ -67,8 +69,11 @@ async def async_rm(args, sample: Sample, **kwargs):
     response = sample.response
     label = sample.label
     if rm_type.startswith("boxed_"):
-        response = extract_boxed_answer(response) or ""
         rm_type = rm_type[len("boxed_") :]
+        # math and deepscaler grade the last \boxed{} answer themselves and
+        # score a response without one as 0, so keep the marker for them.
+        if rm_type not in _GRADERS_THAT_EXTRACT_BOXED:
+            response = extract_boxed_answer(response) or ""
 
     # This function is intended for remote or time-consuming reward model evaluation.
     # Implement the actual logic as needed.
