@@ -85,6 +85,40 @@ def test_extract_letter_respects_valid_letters_restriction():
     assert _extract_letter_from_response(response, ["A", "B"]) == "B"
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "response,expected",
+    [
+        # A lowercase word after the keyword is not an option letter.
+        ("The answer is clearly B.", "B"),
+        ("The answer depends on the solvent. The answer is B.", "B"),
+        ("Option analysis: B fits best. Final answer: B", "B"),
+        # Parenthesized and bracketed letters.
+        ("After checking each option carefully, the answer is (B).", "B"),
+        ("Final Answer: [C]", "C"),
+        ("(D) is correct.", "D"),
+        # Discussing an option before stating the answer.
+        ("Option A can be ruled out. The answer is C.", "C"),
+        ("Choice A looks tempting, but the final answer is D.", "D"),
+        ("The answer is clearly B. Option A can be ruled out.", "B"),
+        ("The final answer is therefore C. Choice A was close.", "C"),
+        ("B is clearly correct. Option A is incorrect.", "B"),
+        # The last stated answer wins.
+        ("At first the answer seemed to be A. On reflection the answer is B.", "B"),
+    ],
+)
+def test_extract_letter_reads_the_stated_answer(response, expected):
+    assert _extract_letter_from_response(response, ["A", "B", "C", "D"]) == expected
+
+
+@pytest.mark.unit
+def test_reward_does_not_credit_a_discussed_option():
+    """Mentioning the correct option while answering another one scores 0."""
+    metadata = {"choices": ["w", "x", "y", "z"]}
+    assert compute_gpqa_reward("Option A can be ruled out. The answer is C.", label="A", metadata=metadata) == 0.0
+    assert compute_gpqa_reward("Option A can be ruled out. The answer is C.", label="C", metadata=metadata) == 1.0
+
+
 # ---------------------------------------------------------------------------
 # compute_gpqa_reward
 # ---------------------------------------------------------------------------
