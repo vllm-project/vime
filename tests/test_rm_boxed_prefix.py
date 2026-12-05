@@ -66,3 +66,41 @@ def test_boxed_prefix_still_extracts_for_graders_without_boxed_support():
     assert _reward("f1", response, "Paris") < 1.0
     assert _reward("boxed_f1", response, "Paris") == 1.0
     assert _reward("boxed_f1", "The capital is Paris.", "Paris") == 0.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("rm_type", "sent"),
+    [
+        ("remote_rm", r"The capital is \boxed{Paris}."),
+        ("boxed_remote_rm", "Paris"),
+    ],
+)
+def test_boxed_remote_rm_sends_the_boxed_answer(monkeypatch, rm_type, sent):
+    from vime.rollout import rm_hub
+
+    payloads = []
+
+    class _Response:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        async def json(self):
+            return 1
+
+    class _Session:
+        def post(self, url, json):
+            payloads.append(json)
+            return _Response()
+
+    monkeypatch.setattr(rm_hub, "_get_shared_session", lambda: _Session())
+    args = SimpleNamespace(custom_rm_path=None, rm_type=rm_type, rm_url="http://rm")
+    sample = Sample(prompt="q", response=r"The capital is \boxed{Paris}.", label="Paris", metadata={})
+    assert asyncio.run(async_rm(args, sample)) == 1
+    assert payloads == [{"prompt": "q", "response": sent, "label": "Paris"}]

@@ -33,10 +33,11 @@ def _get_shared_session() -> aiohttp.ClientSession:
     return _shared_session
 
 
-async def remote_rm(args, sample: Sample, max_retries: int = 10):
+async def remote_rm(args, sample: Sample, max_retries: int = 10, response: str | None = None):
+    # ``response`` overrides ``sample.response``, e.g. with the boxed answer under ``boxed_remote_rm``.
     payload = {
         "prompt": sample.prompt,
-        "response": sample.response,
+        "response": sample.response if response is None else response,
         "label": sample.label,
     }
     session = _get_shared_session()
@@ -78,7 +79,7 @@ async def async_rm(args, sample: Sample, **kwargs):
     # This function is intended for remote or time-consuming reward model evaluation.
     # Implement the actual logic as needed.
     if rm_type == "remote_rm":
-        return await remote_rm(args, sample)
+        return await remote_rm(args, sample, response=response)
     elif rm_type == "deepscaler":
         return get_deepscaler_rule_based_reward(response, label)
     elif rm_type == "dapo":
