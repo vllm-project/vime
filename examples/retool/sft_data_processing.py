@@ -3,7 +3,8 @@ from pathlib import Path
 
 from datasets import load_dataset
 
-dataset_path = Path(os.environ.get("DATASET_PATH", "/root/datasets/ReTool-SFT"))
+data_root = Path(os.environ.get("DATA_ROOT", "/root"))
+dataset_path = Path(os.environ.get("DATASET_PATH", str(data_root / "datasets/ReTool-SFT")))
 ds = load_dataset(str(dataset_path))["train"]
 
 

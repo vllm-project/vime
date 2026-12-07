@@ -46,10 +46,11 @@ export RUST_LOG=vllm_router_rs=warn
 NUM_NPUS=16
 source "${VIME_DIR}/scripts/models/qwen3-4B-Instruct-2507.sh"
 
-MODEL_PATH="${MODEL_PATH:-/root/models/Qwen3-4B-Instruct-2507}"
-DATASET_PATH="${DATASET_PATH:-/root/datasets/dapo-math-17k}"
-EVAL_DATA_PATH="${EVAL_DATA_PATH:-/root/datasets/aime-2024/aime-2024.jsonl}"
-OUTPUT_DIR="${OUTPUT_DIR:-/root/outputs/retool-rl}"
+DATA_ROOT="${DATA_ROOT:-/root}"
+MODEL_PATH="${MODEL_PATH:-${DATA_ROOT}/models/Qwen3-4B-Instruct-2507}"
+DATASET_PATH="${DATASET_PATH:-${DATA_ROOT}/datasets/dapo-math-17k}"
+EVAL_DATA_PATH="${EVAL_DATA_PATH:-${DATA_ROOT}/datasets/aime-2024/aime-2024.jsonl}"
+OUTPUT_DIR="${OUTPUT_DIR:-${DATA_ROOT}/outputs/retool-rl}"
 
 CKPT_ARGS=(
    --hf-checkpoint "$MODEL_PATH"
@@ -196,4 +197,5 @@ ray job submit --address="http://127.0.0.1:${RAY_DASHBOARD_PORT}" \
    "${VLLM_ARGS[@]}" \
    "${MISC_ARGS[@]}" \
    "${CUSTOM_ARGS[@]}" \
+   "$@" \
    2>&1 | tee "${LOG_FILE}"

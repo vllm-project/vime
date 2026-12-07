@@ -21,6 +21,7 @@ ds2 = ds.map(transform, remove_columns=ds.column_names)
 print(ds2[0])
 
 # save to jsonl
-dataset_path = Path(os.environ.get("DATASET_PATH", "/root/datasets/dapo-math-17k"))
+data_root = Path(os.environ.get("DATA_ROOT", "/root"))
+dataset_path = Path(os.environ.get("DATASET_PATH", str(data_root / "datasets/dapo-math-17k")))
 dataset_path.mkdir(parents=True, exist_ok=True)
 ds2.to_json(dataset_path / "dapo-math-17k.jsonl", orient="records", lines=True)

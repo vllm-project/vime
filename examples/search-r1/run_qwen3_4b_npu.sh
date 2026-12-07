@@ -47,9 +47,10 @@ export RUST_LOG=vllm_router_rs=warn
 NUM_NPUS=16
 source "${VIME_DIR}/scripts/models/qwen3-4B-Instruct-2507.sh"
 
-MODEL_PATH="${MODEL_PATH:-/root/models/Qwen3-4B-Instruct-2507}"
-DATASET_PATH="${DATASET_PATH:-/root/datasets/nq_hotpotqa_train}"
-OUTPUT_DIR="${OUTPUT_DIR:-/root/outputs/search-r1}"
+DATA_ROOT="${DATA_ROOT:-/root}"
+MODEL_PATH="${MODEL_PATH:-${DATA_ROOT}/models/Qwen3-4B-Instruct-2507}"
+DATASET_PATH="${DATASET_PATH:-${DATA_ROOT}/datasets/nq_hotpotqa_train}"
+OUTPUT_DIR="${OUTPUT_DIR:-${DATA_ROOT}/outputs/search-r1}"
 
 CKPT_ARGS=(
    --hf-checkpoint "$MODEL_PATH"
@@ -69,7 +70,7 @@ ROLLOUT_ARGS=(
    --num-rollout 200
    --rollout-batch-size 32
    --n-samples-per-prompt 8
-   --rollout-max-response-len 512
+   --rollout-max-response-len 4096
    --rollout-temperature 1
    --global-batch-size 256
    --balance-data
@@ -202,4 +203,5 @@ ray job submit --address="http://127.0.0.1:${RAY_DASHBOARD_PORT}" \
    "${VLLM_ARGS[@]}" \
    "${MISC_ARGS[@]}" \
    "${CUSTOM_ARGS[@]}" \
+   "$@" \
    2>&1 | tee "${LOG_FILE}"

@@ -197,4 +197,5 @@ ray job submit --address=http://127.0.0.1:8265 \
    "${WANDB_ARGS[@]}" \
    "${BACKEND_ARGS[@]}" \
    --no-gradient-accumulation-fusion \
-   --use-flash-attn
+   --use-flash-attn \
+   "$@"

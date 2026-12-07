@@ -1,18 +1,6 @@
 #!/bin/bash
 
-# for rerun the task
-pkill -9 -f '[v]llm serve|VLL[M]::'
-pkill -9 -f VLLM
-sleep 3
-ray stop --force
-pkill -9 ray
-pkill -9 python
-sleep 3
-pkill -9 ray
-pkill -9 python
-pkill -9 redis
-
-set -ex
+set -eo pipefail
 
 export PYTHONUNBUFFERED=1
 # The CANN runtime and its acl python bindings, by the toolkit's own script
@@ -32,11 +20,12 @@ export HYDRA_FULL_ERROR=1
 export DISABLE_L2_CACHE=1
 export VLLM_USE_AOT_COMPILE=0
 
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
-WEIGHT_DIR="${WEIGHT_DIR:-/root/models/Qwen3-4B}"
-DATA_FILE="${DATA_FILE:-/root/datasets/dapo-math-17k/dapo-math-17k.jsonl}"
+DATA_ROOT="${DATA_ROOT:-/root}"
+WEIGHT_DIR="${WEIGHT_DIR:-${DATA_ROOT}/models/Qwen3-4B}"
+DATA_FILE="${DATA_FILE:-${DATA_ROOT}/datasets/dapo-math-17k/dapo-math-17k.jsonl}"
 MASTER_ADDR="${MASTER_ADDR:-127.0.0.1}"
 
 source "${SCRIPT_DIR}/../../scripts/models/qwen3-4B.sh"
@@ -54,6 +43,7 @@ ROLLOUT_ARGS=(
    --apply-chat-template
    --rollout-shuffle
    --rm-type math
+   --custom-reward-post-process-path examples.multi_agent.agent_system.reward_post_process
 
    --vllm-gpu-memory-utilization 0.6
    --vllm-enable-sleep-mode
@@ -135,13 +125,14 @@ ray job submit --address="http://127.0.0.1:8265" \
    --actor-num-nodes 1 \
    --actor-num-gpus-per-node 4 \
    --rollout-num-gpus 4 \
-   ${MODEL_ARGS[@]} \
-   ${CKPT_ARGS[@]} \
-   ${ROLLOUT_ARGS[@]} \
-   ${OPTIMIZER_ARGS[@]} \
-   ${GRPO_ARGS[@]} \
-   ${WANDB_ARGS[@]} \
-   ${PERF_ARGS[@]} \
-   ${EVAL_ARGS[@]} \
-   ${VLLM_ARGS[@]} \
-   ${MISC_ARGS[@]}
+   "${MODEL_ARGS[@]}" \
+   "${CKPT_ARGS[@]}" \
+   "${ROLLOUT_ARGS[@]}" \
+   "${OPTIMIZER_ARGS[@]}" \
+   "${GRPO_ARGS[@]}" \
+   "${WANDB_ARGS[@]}" \
+   "${PERF_ARGS[@]}" \
+   "${EVAL_ARGS[@]}" \
+   "${VLLM_ARGS[@]}" \
+   "${MISC_ARGS[@]}" \
+   "$@"

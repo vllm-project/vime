@@ -46,9 +46,10 @@ export TRANSFORMERS_VERBOSITY=error
 NUM_NPUS=16
 source "${VIME_DIR}/scripts/models/qwen3-4B-Instruct-2507.sh"
 
-MODEL_PATH="${MODEL_PATH:-/root/models/Qwen3-4B-Instruct-2507}"
-DATASET_PATH="${DATASET_PATH:-/root/datasets/ReTool-SFT}"
-OUTPUT_DIR="${OUTPUT_DIR:-/root/outputs/retool-sft}"
+DATA_ROOT="${DATA_ROOT:-/root}"
+MODEL_PATH="${MODEL_PATH:-${DATA_ROOT}/models/Qwen3-4B-Instruct-2507}"
+DATASET_PATH="${DATASET_PATH:-${DATA_ROOT}/datasets/ReTool-SFT}"
+OUTPUT_DIR="${OUTPUT_DIR:-${DATA_ROOT}/outputs/retool-sft}"
 
 CKPT_ARGS=(
    --hf-checkpoint "$MODEL_PATH"
@@ -160,4 +161,5 @@ ray job submit --address="http://127.0.0.1:${RAY_DASHBOARD_PORT}" \
    "${OPTIMIZER_ARGS[@]}" \
    "${PERF_ARGS[@]}" \
    "${MISC_ARGS[@]}" \
+   "$@" \
    2>&1 | tee "${LOG_FILE}"
