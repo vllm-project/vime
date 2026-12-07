@@ -14,11 +14,13 @@ The uploader uses PyYAML to load the shared image-build step.
 """
 
 import argparse
-import hashlib
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
@@ -27,7 +29,7 @@ import yaml
 
 IMAGE_REGISTRY = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry"
 IMAGE_NAME = "vime-ci-npu"
-PREBUILT_IMAGE = "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime"
+PREBUILT_MIRROR = "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime"
 VIME_IMAGE_TAG = os.environ.get("BUILDKITE_COMMIT", "latest")
 BUILDKITE_SOURCE = os.environ.get("BUILDKITE_SOURCE", "")
 
@@ -54,13 +56,13 @@ class Hardware:
 HARDWARE = {
     "a3": Hardware(
         queue="ascend-a3",
-        default_image=f"{PREBUILT_IMAGE}:ascend-a3",
+        default_image="quay.io/ascend/vime:ascend-a3",
         build_suffix="",
         test_env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"},
     ),
     "a5": Hardware(
         queue="ascend-a5",
-        default_image=f"{PREBUILT_IMAGE}:ascend-a5",
+        default_image="quay.io/ascend/vime:ascend-a5",
         build_suffix="-a5",
         soc_version="ascend950dt_9582",
         toolkit_env="/usr/local/Ascend/ascend-toolkit/set_env.sh",
@@ -130,17 +132,26 @@ def _read_suite_values() -> list[str]:
 
 
 def resolve_digest(default_image: str) -> str:
-    # --raw preserves the bytes of the top-level manifest (or multi-platform index).
+    image, _, tag = default_image.rpartition(":")
+    if not image.startswith("quay.io/") or not tag:
+        raise SystemExit(f"Expected a tagged quay.io image for digest resolution, got {default_image}")
+    repository = image.removeprefix("quay.io/")
+    url = f"https://quay.io/api/v1/repository/{repository}/tag/?specificTag={tag}&onlyActiveTags=true"
     try:
-        manifest = subprocess.check_output(
-            ["docker", "buildx", "imagetools", "inspect", "--raw", default_image], timeout=30
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SystemExit(f"Failed to resolve SWR digest for {default_image}: {exc}") from exc
-    if not manifest:
-        raise SystemExit(f"SWR returned an empty manifest for {default_image}")
-    repository, _ = default_image.rsplit(":", 1)
-    return f"{repository}@sha256:{hashlib.sha256(manifest).hexdigest()}"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            data = json.load(response)
+    except (OSError, http.client.HTTPException, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Failed to resolve Quay digest for {default_image}: {exc}") from exc
+    tags = data.get("tags") if isinstance(data, dict) else None
+    if not isinstance(tags, list):
+        raise SystemExit(f"Invalid Quay response for {default_image}: expected a list of tags")
+    for entry in tags:
+        if not isinstance(entry, dict) or entry.get("name") != tag:
+            continue
+        digest = entry.get("manifest_digest")
+        if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            return digest
+    raise SystemExit(f"Quay returned no valid manifest digest for {default_image}")
 
 
 def selected_suites(values: list[str]) -> list:
@@ -250,7 +261,8 @@ def generate_steps(values: list[str], *, include_builds: bool) -> list[dict]:
             if include_builds:
                 steps.append(build_image_step(variant, hardware))
         else:
-            images[variant] = resolve_digest(hardware.default_image)
+            digest = resolve_digest(hardware.default_image)
+            images[variant] = f"{PREBUILT_MIRROR}@{digest}"
 
     for suite, case in cases:
         variant = case.preset.variant

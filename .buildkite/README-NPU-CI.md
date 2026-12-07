@@ -37,7 +37,7 @@ The gate offers:
 | A3 | `swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime:ascend-a3` | `vime-ci-npu:<commit>` |
 | A5 | `swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime:ascend-a5` | `vime-ci-npu:<commit>-a5` |
 
-The CPU upload agent needs Docker Buildx and read access to SWR to pin each tag by digest.
+The CPU uploader resolves each tag on Quay. NPU jobs pull that digest from SWR once the mirror has synced it.
 
 Image builds share [`pipeline-npu-image.yaml`](./pipeline-npu-image.yaml).
 The build steps are `image-build-npu` (A3) and `image-build-npu-a5` (A5),
