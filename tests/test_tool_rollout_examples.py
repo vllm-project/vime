@@ -109,6 +109,31 @@ def test_missing_model_logprobs_are_not_replaced_with_zeros(example, monkeypatch
 
 
 @pytest.mark.parametrize("example", [("retool", "generate_with_retool")], indirect=True)
+def test_retool_prompt_preserves_boxed_answer_marker(example):
+    module, _ = example
+    prompt = module.format_conversation_with_tools("question", tools=module.tool_registry.get_tool_specs())
+    assert r"\boxed{your_answer}" in prompt
+    assert "\b" not in prompt
+
+
+@pytest.mark.parametrize("example", [("retool", "generate_with_retool")], indirect=True)
+def test_retool_executes_with_one_tool_slot(example, monkeypatch):
+    import tool_sandbox
+
+    module, _ = example
+    semaphore = asyncio.Semaphore(1)
+    monkeypatch.setattr(tool_sandbox, "SEMAPHORE", semaphore)
+    monkeypatch.setattr(module, "SEMAPHORE", semaphore, raising=False)
+
+    async def execute():
+        return await asyncio.wait_for(module.execute_predictions("<code>print(1 + 1)</code>"), timeout=5)
+
+    observation, done = asyncio.run(execute())
+    assert "2" in observation
+    assert not done
+
+
+@pytest.mark.parametrize("example", [("retool", "generate_with_retool")], indirect=True)
 @pytest.mark.parametrize(
     "code, allowed",
     [
