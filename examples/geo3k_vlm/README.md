@@ -61,7 +61,7 @@ export WANDB_API_KEY=your_wandb_api_key
 
 ### Qwen3-VL on Ascend
 
-Use the NPU environment described in the [platform guide](../../docs/en/platform_support/npu_tutorial.md).
+Use the NPU environment described in the [platform guide](https://github.com/vllm-project/vime/blob/main/docs/en/platform_support/npu_tutorial.md).
 From the repository root, run:
 
 ```bash
