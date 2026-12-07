@@ -90,6 +90,7 @@ def execute(*, offload_train=False):
         "--vllm-enable-expert-parallel "
         "--vllm-expert-placement-strategy linear "
         "--vllm-gpu-memory-utilization 0.6 "
+        "--vllm-max-model-len 8192 --vllm-max-num-seqs 16 --vllm-max-num-batched-tokens 8192 "
         "--vllm-enforce-eager "
         "--vllm-enable-scale-out "
         """--vllm-additional-config '{"weight_nz_mode":0}' """
@@ -119,6 +120,7 @@ def execute(*, offload_train=False):
     )
     env = {
         "VIME_ACCELERATOR": "npu",
+        "CUDA_DEVICE_MAX_CONNECTIONS": "1",
         "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "DISABLE_L2_CACHE": "1",
@@ -504,6 +506,8 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
     assert "-- python3 train.py " not in commands[-1]
     assert "--update-weight-transport sparse_hccl" in commands[-1]
     assert "SPARSE_HCCL_RESULT_DIR" in commands[-1]
+    runtime_env = next(arg for arg in shlex.split(commands[-1]) if arg.startswith("--runtime-env-json="))
+    assert json.loads(runtime_env.split("=", 1)[1])["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
     assert f"--num-rollout {1 if offload_train else 2} " in commands[-1]
     assert ("--offload-train " in commands[-1]) == offload_train
     assert "--use-critic" not in commands[-1]
