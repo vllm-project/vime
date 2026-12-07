@@ -1233,6 +1233,31 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help="Number of upcoming disk-backed R3 microbatches to prefetch into CPU memory.",
             )
             parser.add_argument(
+                "--use-aux-mm-embeds",
+                action="store_true",
+                default=False,
+                help="Reuse precomputed multimodal encoder embeddings from vLLM AuxOutput objects and skip vision encoder recomputation during training.",
+            )
+            parser.add_argument(
+                "--aux-object-store",
+                type=str,
+                default="mooncake",
+                help="AuxOutput object store backend used when --use-aux-mm-embeds is enabled.",
+            )
+            parser.add_argument(
+                "--aux-object-store-extra-config",
+                type=json.loads,
+                default=None,
+                help="Optional JSON object passed as extra_config to create_aux_object_store.",
+            )
+            parser.add_argument(
+                "--no-aux-mm-embeds-release-after-load",
+                dest="aux_mm_embeds_release_after_load",
+                action="store_false",
+                default=True,
+                help="Keep group-scoped mm-* AuxOutput objects in the object store after all siblings in a rollout group have loaded them.",
+            )
+            parser.add_argument(
                 "--use-opsm",
                 action="store_true",
                 default=False,

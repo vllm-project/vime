@@ -62,6 +62,8 @@ class Glm5NextModel(MegatronModule):
         pixel_values_videos=None,
         image_grid_thw=None,
         video_grid_thw=None,
+        mm_embeds=None,
+        mm_embeds_videos=None,
         **kwargs,
     ):
         if packed_seq_params is None:
@@ -69,7 +71,11 @@ class Glm5NextModel(MegatronModule):
         decoder_input = None
         if self.pre_process:
             decoder_input = self.language_model.embedding(input_ids=input_ids, position_ids=None)
-            if pixel_values is not None or pixel_values_videos is not None:
+            has_mm = any(
+                x is not None
+                for x in (mm_embeds, mm_embeds_videos, pixel_values, pixel_values_videos)
+            )
+            if has_mm:
                 cp_group = self.language_model.pg_collection.cp
                 full_input_ids = input_ids
                 local_start = 0
@@ -78,15 +84,24 @@ class Glm5NextModel(MegatronModule):
                         input_ids.t().contiguous(), group=cp_group
                     ).t()
                     local_start = cp_group.rank() * input_ids.numel()
-            for values, grids, token in (
-                (pixel_values, image_grid_thw, self.image_token_id),
-                (pixel_values_videos, video_grid_thw, self.video_token_id),
+            for pre_embeds, values, grids, token in (
+                (mm_embeds, pixel_values, image_grid_thw, self.image_token_id),
+                (mm_embeds_videos, pixel_values_videos, video_grid_thw, self.video_token_id),
             ):
-                if values is None:
+                if pre_embeds is not None:
+                    features = (
+                        torch.cat(pre_embeds, dim=0)
+                        if isinstance(pre_embeds, (list, tuple))
+                        else pre_embeds
+                    )
+                    if features.ndim == 3:
+                        features = features.reshape(-1, features.shape[-1])
+                elif values is not None:
+                    if grids is None:
+                        raise ValueError("GLM5-next pixel values require grid_thw")
+                    features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
+                else:
                     continue
-                if grids is None:
-                    raise ValueError("GLM5-next pixel values require grid_thw")
-                features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
                 mask = input_ids.transpose(0, 1) == token
                 full_mask = full_input_ids[0] == token
                 if full_mask.sum().item() != features.shape[0]:
@@ -98,7 +113,9 @@ class Glm5NextModel(MegatronModule):
                 feature_indices = full_mask.long().cumsum(0) - 1
                 local_features = feature_indices[local_start : local_start + input_ids.numel()][mask[:, 0]]
                 decoder_input = decoder_input.clone()
-                decoder_input[mask] = features[local_features].to(decoder_input.dtype)
+                decoder_input[mask] = features[local_features].to(
+                    device=decoder_input.device, dtype=decoder_input.dtype
+                )
         return self.language_model(
             input_ids=input_ids,
             position_ids=None,

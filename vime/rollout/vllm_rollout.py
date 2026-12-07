@@ -431,6 +431,18 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
     skip_decode = True if skip_sp is None else bool(skip_sp)
     text = state.tokenizer.decode(new_response_tokens, skip_special_tokens=skip_decode) if new_response_tokens else ""
 
+    if meta_info.get("aux_objects") is not None:
+        sample.metadata["aux_objects"] = meta_info["aux_objects"]
+        if getattr(args, "use_aux_mm_embeds", False) and not getattr(sample, "_defer_aux_mm_attach", False):
+            from vime.utils.mm_embeds import attach_aux_mm_embeds
+
+            attach_aux_mm_embeds(
+                sample,
+                meta_info["aux_objects"],
+                object_store=getattr(args, "aux_object_store", "mooncake"),
+                object_store_extra_config=getattr(args, "aux_object_store_extra_config", None),
+            )
+
     sample.append_response_tokens(
         args,
         tokens=new_response_tokens,
@@ -486,6 +498,10 @@ def _inference_generate_meta_info(output: dict[str, Any]) -> dict[str, Any]:
     if routed_experts is not None:
         raw = base64.b64decode(routed_experts.encode("ascii"), validate=True)
         meta["routed_experts"] = np.load(io.BytesIO(raw), allow_pickle=False)
+
+    aux_objects = choice.get("aux_objects")
+    if aux_objects is not None:
+        meta["aux_objects"] = aux_objects
 
     sampling_mask = choice.get("sampling_mask")
     if sampling_mask is not None:
@@ -662,10 +678,13 @@ async def generate_and_rm_group(
         if sample.session_id is None:
             sample.session_id = str(uuid.uuid4())
 
+    use_aux_mm = bool(getattr(args, "use_aux_mm_embeds", False)) and not evaluation
     tasks = {}
     for idx, sample in enumerate(group):
         if isinstance(sample, list):
             continue
+        if use_aux_mm:
+            sample._defer_aux_mm_attach = True
         current_sampling_params = sampling_params.copy()
         if getattr(args, "vllm_enable_deterministic_inference", False):
             seed = state.group_sampling_seeds[idx]
@@ -676,6 +695,16 @@ async def generate_and_rm_group(
     group = list(group)
     for idx, result in zip(tasks, results, strict=True):
         group[idx] = result
+
+    if use_aux_mm and not state.aborted:
+        from vime.utils.mm_embeds import attach_and_release_group_mm_embeds
+
+        attach_and_release_group_mm_embeds(
+            group,
+            object_store=getattr(args, "aux_object_store", "mooncake"),
+            object_store_extra_config=getattr(args, "aux_object_store_extra_config", None),
+            release_after_load=getattr(args, "aux_mm_embeds_release_after_load", True),
+        )
 
     # for the rm that need the whole group, we will do the rm here
     if not state.aborted and args.group_rm:
