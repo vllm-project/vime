@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from threading import Thread
-from typing import Any
+from typing import Any, Literal
 
 import cloudpickle
 import requests
@@ -22,6 +22,11 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
+from vime.backends.vllm_utils.weight_checker import (
+    ASCEND_WEIGHT_CHECKER_WORKER,
+    expected_rank_prefixes,
+    unpack_native_checksums,
+)
 from vime.platforms import current_platform
 from vime.ray.ray_actor import RayActor
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
@@ -194,6 +199,7 @@ class VLLMEngine(RayActor):
         self.base_gpu_id = base_gpu_id
         self.vllm_overrides = vllm_overrides or {}
         self.num_gpus_per_engine = num_gpus_per_engine
+        self._server_generation = 0
 
     def init(
         self,
@@ -238,6 +244,7 @@ class VLLMEngine(RayActor):
             self._init_external(server_args_dict, external_engine_need_check_fields=external_engine_need_check_fields)
         else:
             self._init_normal(server_args_dict)
+        self._server_generation += 1
 
     def _init_external(self, expect_server_args, external_engine_need_check_fields):
         logger.info(f"Use external vLLM engine (rank={self.rank}, expect_server_args={expect_server_args})")
@@ -450,8 +457,45 @@ class VLLMEngine(RayActor):
             return {"ok": True}
         return response.json()
 
-    def check_weights(self, action: str):
-        raise NotImplementedError("vLLM weight checking is not implemented")
+    def check_weights(
+        self,
+        action: Literal["checksum", "reset", "compare"],
+        baseline: dict[str, str] | None = None,
+    ) -> dict | None:
+        if self.node_rank != 0:
+            return None
+        if action not in ("checksum", "reset", "compare"):
+            raise ValueError(f"Unsupported weight checker action {action!r}")
+        if action == "compare" and baseline is None:
+            raise ValueError("Weight checker compare requires a baseline")
+        timeout = getattr(self.args, "weight_checker_timeout", 300.0)
+        if action == "reset":
+            return self._make_request("weight_checker", {"action": "reset"}, timeout=timeout)
+        response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
+        state = unpack_native_checksums(response)
+        if action == "checksum":
+            return state
+        current = state["checksums"]
+        mismatches = sorted(key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key))
+        return {"match": not mismatches, "mismatches": mismatches, "worker_ids": state["worker_ids"]}
+
+    def get_weight_check_info(self) -> dict | None:
+        if self.node_rank != 0:
+            return None
+        timeout = getattr(self.args, "weight_checker_timeout", 300.0)
+        url = self.get_url()
+        response = requests.get(f"{url}/is_paused", timeout=timeout)
+        response.raise_for_status()
+        if response.json().get("is_paused") is not True:
+            # Serving survives a failed attachment. Keep the endpoint paused for recovery.
+            self.pause_generation()
+            raise RuntimeError(f"Weight checker requires paused generation at {url}")
+        config = get_server_info(url, timeout=timeout)
+        return {
+            "url": url,
+            "generation": self._server_generation,
+            "rank_prefixes": sorted(expected_rank_prefixes(config)),
+        }
 
     def init_weight_transfer_engine(self, payload: dict) -> dict:
         return self._make_request("init_weight_transfer_engine", payload)
@@ -861,6 +905,15 @@ def _compute_server_args(
             kwargs[key] = value
         if "model_path" in vllm_overrides:
             kwargs["model"] = str(vllm_overrides["model_path"])
+
+    if (
+        getattr(args, "check_weight_update_equal", False)
+        and current_platform().is_npu
+        and not args.rollout_external
+        and worker_type != "encoder"
+        and kwargs.get("worker_cls") in (None, "auto")
+    ):
+        kwargs["worker_cls"] = ASCEND_WEIGHT_CHECKER_WORKER
 
     speculative = kwargs.get("speculative_config")
     if (

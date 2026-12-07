@@ -77,6 +77,7 @@ class Preset(NamedTuple):
 A3_4 = Preset("a3", "npu-4")
 A3_8 = Preset("a3", "npu-8")
 A3_16 = Preset("a3", "npu-16")
+A5_4 = Preset("a5", "npu-4")
 A5_8 = Preset("a5", "npu-8")
 
 
@@ -87,6 +88,7 @@ class Case:
     extra_args: str = ""
     env: dict = field(default_factory=dict)
     timeout_in_minutes: int = 180
+    precheck_script: str = ""
 
 
 SUITES = {
@@ -104,6 +106,12 @@ SUITES = {
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
         Case("test_qwen3.6_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
         # A5
+        Case(
+            "npu/test_qwen3_moe_ep2_weight_checker_npu.py",
+            A5_4,
+            env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2"},
+            precheck_script="npu/check_weight_checker_backend.py",
+        ),
         Case("test_qwen3_4B_npu.py", A5_8),
     ],
     "nightly": [],
@@ -197,6 +205,10 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
     ]
     if hardware.toolkit_env:
         commands.append(f"source {hardware.toolkit_env} || exit 1")
+    if case.precheck_script:
+        commands.append(f'echo "--- {case.precheck_script}"')
+        commands.append(f"python tests/{case.precheck_script} || exit $?")
+        commands.append(f'echo "--- {case.script}"')
     commands.append(f"python tests/{case.script} {case.extra_args}".rstrip())
     command = "bash -c '" + "\n".join(commands) + "'"
 
