@@ -18,7 +18,7 @@ draws the single-curve chart.
 
 Environment knobs:
     PERF_BASELINE_PATH=<dir>    baseline directory (default: tests/performance)
-    PERF_OUT_DIR=<dir>          artifact directory (default: ./perf_output)
+    PERF_OUT_DIR=<dir>          artifact directory (default: <repo>/perf_output)
 """
 
 import json
@@ -35,6 +35,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
+DEFAULT_PERF_OUT_DIR = os.path.join(REPO_ROOT, "perf_output")
 ANSI_RE = r"\x1b\[[0-9;]*m"
 
 
@@ -416,6 +418,7 @@ class QuadChart(ChartRenderer):
                 return None
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
+            from matplotlib.ticker import MaxNLocator
         except ImportError:
             print("[perf] matplotlib not available, skipping chart")
             return None
@@ -509,6 +512,7 @@ class QuadChart(ChartRenderer):
             )
             ax.set_xlabel("rollout step", fontsize=9)
             ax.set_ylabel(UNITS.get(name, ""), fontsize=9)
+            ax.xaxis.set_major_locator(MaxNLocator(integer=True))
             ax.grid(alpha=0.25, color="gray", lw=0.5)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
@@ -591,9 +595,9 @@ class AnnotationReporter(Reporter):
                 continue
             rel = os.path.relpath(artifact).replace("\\", "/")
             url = f"artifact://{rel}"
-            # width="100%" lets the chart follow the annotation panel width;
+            # width="50%" keeps the chart compact in the annotation;
             # the link opens the full-size artifact.
-            markdown += f'\n\n<a href="{url}"><img src="{url}" ' f'alt="{name}" width="100%"></a>'
+            markdown += f'\n\n<a href="{url}"><img src="{url}" ' f'alt="{name}" width="50%"></a>'
         if overall is None:
             verdicts = [r.result_verdict() for r in results]
             overall = "fail" if "fail" in verdicts else ("inconclusive" if "inconclusive" in verdicts else "pass")
@@ -621,7 +625,7 @@ class AnnotationReporter(Reporter):
                 continue
             rel = os.path.relpath(artifact).replace("\\", "/")
             url = f"artifact://{rel}"
-            markdown += f'\n\n<a href="{url}"><img src="{url}" ' f'alt="{name}" width="100%"></a>'
+            markdown += f'\n\n<a href="{url}"><img src="{url}" ' f'alt="{name}" width="50%"></a>'
         scopes = ["build", "job"] if self.scope == "both" else [self.scope]
         for scope in scopes:
             _run_agent(
@@ -870,7 +874,7 @@ def run_guarded_training(
     """
     import vime.utils.external_utils.command_utils as U
 
-    out_dir = os.environ.get("PERF_OUT_DIR", os.path.join(os.getcwd(), "perf_output"))
+    out_dir = os.environ.get("PERF_OUT_DIR", DEFAULT_PERF_OUT_DIR)
     os.makedirs(out_dir, exist_ok=True)
     log_path = os.path.join(out_dir, f"perf_{case}.log")
     json_path = os.path.join(out_dir, f"perf_{case}.json")
