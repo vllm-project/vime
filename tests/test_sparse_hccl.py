@@ -458,6 +458,7 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
     monkeypatch.setattr(updater_module.ray, "get", lambda refs: refs)
     monkeypatch.setattr(updater_module.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr(updater_module.dist, "broadcast_object_list", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(
         updater_module.SparseHCCLTrainerWeightTransferEngine,
         "trainer_init",
