@@ -34,11 +34,13 @@ The gate offers:
 
 | Hardware | Prebuilt image | Image built from the current commit |
 | --- | --- | --- |
-| A3 | `quay.io/ascend/vime:ascend-a3` | `vime-ci-npu:<commit>` |
-| A5 | `quay.io/ascend/vime:ascend-a5` | `vime-ci-npu:<commit>-a5` |
+| A3 | `swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime:ascend-a3` | `vime-ci-npu:<commit>` |
+| A5 | `swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime:ascend-a5` | `vime-ci-npu:<commit>-a5` |
 
-Prebuilt tags are resolved to fixed digests once per hardware variant per build,
-so matching jobs use the same image. The required prebuilt tags must exist.
+The CPU upload agent uses `docker buildx imagetools inspect --raw` to resolve each
+required SWR tag once per build. Configure its Docker client with pull-only
+access to the mirrored repository. NPU jobs pull the resulting digest using the
+cluster's `swr-secret`. A missing tag or failed lookup stops the upload.
 
 Image builds share [`pipeline-npu-image.yaml`](./pipeline-npu-image.yaml).
 The build steps are `image-build-npu` (A3) and `image-build-npu-a5` (A5),
