@@ -59,6 +59,22 @@ export WANDB_API_KEY=your_wandb_api_key
 ./examples/geo3k_vlm/run_geo3k_qwen35.sh
 ```
 
+### Qwen3-VL on Ascend
+
+Use the NPU environment described in the [platform guide](../../docs/en/platform_support/npu_tutorial.md).
+From the repository root, run:
+
+```bash
+DATA_ROOT=/root bash examples/geo3k_vlm/run_geo3k_vlm_npu.sh
+```
+
+The script downloads Qwen3-VL-8B-Instruct and Geo3K below `DATA_ROOT` and uses
+eight NPUs with colocated training and rollout, TP=4, PP=1 and CP=1.
+`MODEL_ROOT` and `DATASET_PATH` can point to existing downloads;
+`VIME_SCRIPT_NUM_ROLLOUT=2` selects a short run. The native provider requires
+THD packed sequences and does not support MTP. This example is single-turn GRPO;
+the multi-turn GRPO/PPO examples are not part of this migration.
+
 ### Configuration
 
 | Environment Variable | Default | Description |
