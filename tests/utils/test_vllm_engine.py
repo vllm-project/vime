@@ -605,6 +605,7 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
 
 @pytest.mark.unit
 def test_compute_server_args_selects_sparse_hccl_receiver(vllm_args, monkeypatch):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
     monkeypatch.setenv("VIME_ACCELERATOR", "npu")
     vllm_args.update_weight_mode = "delta"
     vllm_args.update_weight_transport = "sparse_hccl"

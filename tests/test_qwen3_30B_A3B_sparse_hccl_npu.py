@@ -128,9 +128,12 @@ def execute(*, offload_train=False):
         "SPARSE_HCCL_BASELINE_TOKENS": os.environ.get("SPARSE_HCCL_BASELINE_TOKENS", "64"),
         "PYTHONPATH": os.pathsep.join([str(U.repo_base_dir), "/root/Megatron-LM", os.environ.get("PYTHONPATH", "")]),
     }
-    if os.environ.get("VIME_SCRIPT_EXTERNAL_RAY") != "1" and subprocess.run(
-        ["ray", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
-    ).returncode:
+    if (
+        os.environ.get("VIME_SCRIPT_EXTERNAL_RAY") != "1"
+        and subprocess.run(
+            ["ray", "status"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30
+        ).returncode
+    ):
         U.exec_command(
             "VIME_ACCELERATOR=npu RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1 "
             """ray start --head --num-gpus 0 --resources '{"NPU": 6}' --disable-usage-stats"""

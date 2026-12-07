@@ -6,9 +6,15 @@ from argparse import Namespace
 import pytest
 
 from vime.backends.megatron_utils.update_weight import create_weight_updater
+from vime.utils import accelerator
 
 
 NUM_GPUS = 0
+
+
+@pytest.fixture(autouse=True)
+def isolate_accelerator_selection(monkeypatch):
+    monkeypatch.setattr(accelerator, "_ACCELERATOR", None)
 
 
 class _FakeUpdater:
