@@ -1239,6 +1239,12 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help="Reuse precomputed multimodal encoder embeddings from vLLM AuxOutput objects and skip vision encoder recomputation during training.",
             )
             parser.add_argument(
+                "--aux-mm-embeds-skip-cpu-processor",
+                action="store_true",
+                default=False,
+                help="When --use-aux-mm-embeds is enabled, skip redundant CPU HF multimodal pixel_values preprocessing during rollout.",
+            )
+            parser.add_argument(
                 "--aux-object-store",
                 type=str,
                 default="mooncake",

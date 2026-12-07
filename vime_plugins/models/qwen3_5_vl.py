@@ -10,6 +10,7 @@ from megatron.core.transformer.module import MegatronModule
 from transformers import AutoConfig
 
 from vime.utils import accelerator
+from vime.utils.mm_embeds import inject_precomputed_mm_embeds
 
 from .qwen3_5 import get_qwen3_5_spec
 from .qwen3_5_vl_utils import build_packed_mrope_position_ids, gather_packed_input_ids, get_packed_cp_local_indices
@@ -154,7 +155,9 @@ class Qwen3_5VLModel(MegatronModule):
 
         self.model = torch.nn.Module()
         self.model.visual = (
-            _load_vision_model(hf_config, config.params_dtype, config.use_cpu_initialization) if pre_process else None
+            _load_vision_model(hf_config, config.params_dtype, config.use_cpu_initialization)
+            if (pre_process and not getattr(args, "use_aux_mm_embeds", False))
+            else None
         )
         self.share_embeddings_and_output_weights = self.language_model.share_embeddings_and_output_weights
 
@@ -178,6 +181,8 @@ class Qwen3_5VLModel(MegatronModule):
         pixel_values_videos: torch.Tensor | None,
         image_grid_thw: torch.Tensor | None,
         video_grid_thw: torch.Tensor | None,
+        mm_embeds: torch.Tensor | list[torch.Tensor] | None = None,
+        mm_embeds_videos: torch.Tensor | list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
         embeddings = self.language_model.embedding(input_ids=input_ids, position_ids=None).clone()
         embeddings_bsh = embeddings.transpose(0, 1).contiguous()
@@ -188,35 +193,56 @@ class Qwen3_5VLModel(MegatronModule):
             input_ids.device,
         )
 
-        for values, grids, token_id in (
-            (pixel_values, image_grid_thw, self.image_token_id),
-            (pixel_values_videos, video_grid_thw, self.video_token_id),
-        ):
-            if values is None:
-                continue
-            if grids is None:
-                raise ValueError("Qwen3.5-VL pixel values require matching grid_thw")
-            vision_output = self.model.visual(values.to(dtype=self.model.visual.dtype), grid_thw=grids)
-            vision_embeddings = vision_output.pooler_output.to(device=embeddings.device, dtype=embeddings.dtype)
-            full_vision_positions = (full_input_ids[0] == token_id).nonzero(as_tuple=False).flatten()
-            if full_vision_positions.numel() != vision_embeddings.shape[0]:
-                raise ValueError(
-                    f"Qwen3.5-VL token/features mismatch: {full_vision_positions.numel()} tokens, "
-                    f"{vision_embeddings.shape[0]} features"
-                )
-
-            feature_indices = torch.full(
-                (full_input_ids.shape[1],),
-                -1,
-                dtype=torch.long,
-                device=input_ids.device,
+        if mm_embeds is not None and mm_embeds_videos is None and pixel_values_videos is None:
+            all_mm_tids = tuple(
+                tid
+                for tid in (self.image_token_id, self.video_token_id, getattr(self, "audio_token_id", None))
+                if tid is not None
             )
-            feature_indices[full_vision_positions] = torch.arange(vision_embeddings.shape[0], device=input_ids.device)
-            local_feature_indices = feature_indices[local_indices]
-            local_vision_mask = local_feature_indices >= 0
-            if not torch.equal(local_vision_mask, input_ids[0] == token_id):
-                raise ValueError("Qwen3.5-VL CP token layout does not match its full packed sequence")
-            embeddings_bsh[0, local_vision_mask] = vision_embeddings[local_feature_indices[local_vision_mask]]
+            embeddings_bsh = inject_precomputed_mm_embeds(
+                embeddings_bsh,
+                input_ids,
+                full_input_ids,
+                token_ids=all_mm_tids,
+                mm_embeds=mm_embeds,
+                local_indices=local_indices,
+                layout="bsh",
+            )
+        else:
+            for pre_embeds, values, grids, token_id in (
+                (mm_embeds, pixel_values, image_grid_thw, self.image_token_id),
+                (mm_embeds_videos, pixel_values_videos, video_grid_thw, self.video_token_id),
+            ):
+                if pre_embeds is not None:
+                    embeddings_bsh = inject_precomputed_mm_embeds(
+                        embeddings_bsh,
+                        input_ids,
+                        full_input_ids,
+                        token_ids=token_id,
+                        mm_embeds=pre_embeds,
+                        local_indices=local_indices,
+                        layout="bsh",
+                    )
+                    continue
+                if values is None:
+                    continue
+                if grids is None:
+                    raise ValueError("Qwen3.5-VL pixel values require matching grid_thw")
+                if self.model.visual is None:
+                    raise RuntimeError(
+                        "Qwen3.5-VL visual encoder is disabled (--use-aux-mm-embeds), "
+                        "but raw pixel_values were passed without precomputed mm_embeds."
+                    )
+                vision_output = self.model.visual(values.to(dtype=self.model.visual.dtype), grid_thw=grids)
+                embeddings_bsh = inject_precomputed_mm_embeds(
+                    embeddings_bsh,
+                    input_ids,
+                    full_input_ids,
+                    token_ids=token_id,
+                    mm_embeds=vision_output.pooler_output,
+                    local_indices=local_indices,
+                    layout="bsh",
+                )
 
         embeddings = embeddings_bsh.transpose(0, 1).contiguous()
         if self.config.sequence_parallel:
@@ -235,6 +261,8 @@ class Qwen3_5VLModel(MegatronModule):
         pixel_values_videos: torch.Tensor | None = None,
         image_grid_thw: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        mm_embeds: torch.Tensor | list[torch.Tensor] | None = None,
+        mm_embeds_videos: torch.Tensor | list[torch.Tensor] | None = None,
         **kwargs,
     ) -> torch.Tensor:
         if packed_seq_params is None:
@@ -254,6 +282,8 @@ class Qwen3_5VLModel(MegatronModule):
                 pixel_values_videos,
                 image_grid_thw,
                 video_grid_thw,
+                mm_embeds=mm_embeds,
+                mm_embeds_videos=mm_embeds_videos,
             )
 
         if position_ids is None:

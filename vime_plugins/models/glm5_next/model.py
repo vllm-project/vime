@@ -5,6 +5,7 @@ from megatron.core.models.gpt import GPTModel
 from megatron.core.tensor_parallel.mappings import gather_from_sequence_parallel_region
 from megatron.core.transformer.module import MegatronModule
 
+from vime.utils.mm_embeds import inject_precomputed_mm_embeds
 from vime.utils.model_config import load_hf_config
 
 from .glm5_next import get_glm5_next_spec
@@ -18,6 +19,7 @@ class Glm5NextModel(MegatronModule):
         self.post_process = post_process
         self.image_token_id = hf_config.image_token_id
         self.video_token_id = hf_config.video_token_id
+        self.audio_token_id = getattr(hf_config, "audio_token_id", None)
         self.language_model = GPTModel(
             config=config,
             transformer_layer_spec=spec,
@@ -31,13 +33,15 @@ class Glm5NextModel(MegatronModule):
             vp_stage=vp_stage,
         )
         self.model = torch.nn.Module()
-        if pre_process:
+        if pre_process and not getattr(args, "use_aux_mm_embeds", False):
             hf_config.vision_config._attn_implementation = "sdpa"
             self.model.visual = Glm5NextVisionModel(hf_config.vision_config).to(dtype=config.params_dtype)
             for parameter in self.model.visual.parameters():
                 parameter.tensor_model_parallel = False
                 parameter.partition_dim = -1
                 parameter.partition_stride = 1
+        elif pre_process:
+            self.model.visual = None
         self.share_embeddings_and_output_weights = False
 
     @property
@@ -71,51 +75,68 @@ class Glm5NextModel(MegatronModule):
         decoder_input = None
         if self.pre_process:
             decoder_input = self.language_model.embedding(input_ids=input_ids, position_ids=None)
-            has_mm = any(
-                x is not None
-                for x in (mm_embeds, mm_embeds_videos, pixel_values, pixel_values_videos)
-            )
+            has_mm = any(x is not None for x in (mm_embeds, mm_embeds_videos, pixel_values, pixel_values_videos))
             if has_mm:
                 cp_group = self.language_model.pg_collection.cp
                 full_input_ids = input_ids
                 local_start = 0
                 if cp_group is not None and cp_group.size() > 1:
-                    full_input_ids = gather_from_sequence_parallel_region(
-                        input_ids.t().contiguous(), group=cp_group
-                    ).t()
+                    full_input_ids = gather_from_sequence_parallel_region(input_ids.t().contiguous(), group=cp_group).t()
                     local_start = cp_group.rank() * input_ids.numel()
-            for pre_embeds, values, grids, token in (
-                (mm_embeds, pixel_values, image_grid_thw, self.image_token_id),
-                (mm_embeds_videos, pixel_values_videos, video_grid_thw, self.video_token_id),
-            ):
-                if pre_embeds is not None:
-                    features = (
-                        torch.cat(pre_embeds, dim=0)
-                        if isinstance(pre_embeds, (list, tuple))
-                        else pre_embeds
+
+                # Unified multi-modality precomputed mm_embeds (e.g. mixed image + video + audio
+                # prompt-ordered from vLLM AuxOutput) when no separate video embeddings/pixels exist.
+                if mm_embeds is not None and mm_embeds_videos is None and pixel_values_videos is None:
+                    all_mm_tids = tuple(
+                        tid
+                        for tid in (
+                            self.image_token_id,
+                            self.video_token_id,
+                            getattr(self, "audio_token_id", None),
+                        )
+                        if tid is not None
                     )
-                    if features.ndim == 3:
-                        features = features.reshape(-1, features.shape[-1])
-                elif values is not None:
-                    if grids is None:
-                        raise ValueError("GLM5-next pixel values require grid_thw")
-                    features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
+                    decoder_input = inject_precomputed_mm_embeds(
+                        decoder_input,
+                        input_ids,
+                        full_input_ids,
+                        token_ids=all_mm_tids,
+                        mm_embeds=mm_embeds,
+                        local_start=local_start,
+                        layout="sbh",
+                    )
                 else:
-                    continue
-                mask = input_ids.transpose(0, 1) == token
-                full_mask = full_input_ids[0] == token
-                if full_mask.sum().item() != features.shape[0]:
-                    raise ValueError(
-                        f"GLM5-next image token/features mismatch: {full_mask.sum().item()} vs {features.shape[0]}"
-                    )
-                # Features cover the complete packed stream. Select only the
-                # image/video positions owned by this CP rank, in local order.
-                feature_indices = full_mask.long().cumsum(0) - 1
-                local_features = feature_indices[local_start : local_start + input_ids.numel()][mask[:, 0]]
-                decoder_input = decoder_input.clone()
-                decoder_input[mask] = features[local_features].to(
-                    device=decoder_input.device, dtype=decoder_input.dtype
-                )
+                    for pre_embeds, values, grids, token in (
+                        (mm_embeds, pixel_values, image_grid_thw, self.image_token_id),
+                        (mm_embeds_videos, pixel_values_videos, video_grid_thw, self.video_token_id),
+                    ):
+                        if pre_embeds is not None:
+                            decoder_input = inject_precomputed_mm_embeds(
+                                decoder_input,
+                                input_ids,
+                                full_input_ids,
+                                token_ids=token,
+                                mm_embeds=pre_embeds,
+                                local_start=local_start,
+                                layout="sbh",
+                            )
+                            continue
+                        if values is None:
+                            continue
+                        if grids is None:
+                            raise ValueError("GLM5-next pixel values require grid_thw")
+                        if self.model.visual is None:
+                            raise RuntimeError("GLM5-next visual encoder is disabled (--use-aux-mm-embeds), but raw pixel_values were passed without precomputed mm_embeds.")
+                        features = self.model.visual(values.to(decoder_input.dtype), grid_thw=grids).pooler_output
+                        decoder_input = inject_precomputed_mm_embeds(
+                            decoder_input,
+                            input_ids,
+                            full_input_ids,
+                            token_ids=token,
+                            mm_embeds=features,
+                            local_start=local_start,
+                            layout="sbh",
+                        )
         return self.language_model(
             input_ids=input_ids,
             position_ids=None,
@@ -133,8 +154,6 @@ def get_glm5_next_model_provider(args, config, vp_stage):
     spec = get_glm5_next_spec(args, config, vp_stage)
 
     def model_provider(pre_process=True, post_process=True, vp_stage=None):
-        return Glm5NextModel(
-            config, spec, hf_config, args, pre_process=pre_process, post_process=post_process, vp_stage=vp_stage
-        )
+        return Glm5NextModel(config, spec, hf_config, args, pre_process=pre_process, post_process=post_process, vp_stage=vp_stage)
 
     return model_provider

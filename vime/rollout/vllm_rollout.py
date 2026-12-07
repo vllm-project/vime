@@ -60,9 +60,13 @@ def _coerce_flat_int_token_ids(ids: Any) -> list[int]:
     return [int(x)]
 
 
-def _prepare_prompt_ids(sample: Sample, tokenizer, processor: Any) -> list[int]:
+def _prepare_prompt_ids(
+    sample: Sample, tokenizer, processor: Any, *, skip_mm_cpu_processor: bool = False
+) -> list[int]:
     raw_multimodal_inputs = sample.multimodal_inputs or {}
     has_multimodal_inputs = any(value is not None for value in raw_multimodal_inputs.values())
+    if has_multimodal_inputs and skip_mm_cpu_processor:
+        return list(sample.tokens) if sample.tokens else []
     reuse_existing_input_ids = bool(sample.tokens) and (
         sample.multimodal_train_inputs is not None or not has_multimodal_inputs
     )
@@ -343,7 +347,13 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         sample.status == Sample.Status.PENDING or sample.status == Sample.Status.ABORTED
     ), f"Sample status is {sample.status}"
 
-    prompt_ids = _prepare_prompt_ids(sample, state.tokenizer, state.processor)
+    skip_mm_cpu = bool(
+        getattr(args, "use_aux_mm_embeds", False)
+        and getattr(args, "aux_mm_embeds_skip_cpu_processor", False)
+    )
+    prompt_ids = _prepare_prompt_ids(
+        sample, state.tokenizer, state.processor, skip_mm_cpu_processor=skip_mm_cpu
+    )
 
     sampling_params["max_new_tokens"] -= sample.response_length
 
@@ -399,6 +409,8 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         if canonical_token_ids:
             _align_mm_feature_placeholders_to_tokens(generate_body, canonical_token_ids)
             generate_body["token_ids"] = canonical_token_ids
+        elif not sample.tokens:
+            sample.tokens = _coerce_flat_int_token_ids(generate_body.get("token_ids"))
         generate_body["sampling_params"] = inference_sampling_params
         gen_url = f"{base}/inference/v1/generate"
         with trace_span(sample, "vllm_mm_generate", attrs={"max_tokens": sampling_params["max_new_tokens"]}):
@@ -436,11 +448,13 @@ async def generate(args: Namespace, sample: Sample, sampling_params: dict[str, A
         if getattr(args, "use_aux_mm_embeds", False) and not getattr(sample, "_defer_aux_mm_attach", False):
             from vime.utils.mm_embeds import attach_aux_mm_embeds
 
-            attach_aux_mm_embeds(
+            await asyncio.to_thread(
+                attach_aux_mm_embeds,
                 sample,
                 meta_info["aux_objects"],
                 object_store=getattr(args, "aux_object_store", "mooncake"),
                 object_store_extra_config=getattr(args, "aux_object_store_extra_config", None),
+                fallback_on_error=True,
             )
 
     sample.append_response_tokens(
@@ -696,14 +710,16 @@ async def generate_and_rm_group(
     for idx, result in zip(tasks, results, strict=True):
         group[idx] = result
 
-    if use_aux_mm and not state.aborted:
+    if use_aux_mm:
         from vime.utils.mm_embeds import attach_and_release_group_mm_embeds
 
-        attach_and_release_group_mm_embeds(
+        await asyncio.to_thread(
+            attach_and_release_group_mm_embeds,
             group,
             object_store=getattr(args, "aux_object_store", "mooncake"),
             object_store_extra_config=getattr(args, "aux_object_store_extra_config", None),
             release_after_load=getattr(args, "aux_mm_embeds_release_after_load", True),
+            fallback_on_error=True,
         )
 
     # for the rm that need the whole group, we will do the rm here
