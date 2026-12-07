@@ -7,6 +7,7 @@ This module provides:
 - Memory management utilities
 """
 
+import ast
 import asyncio
 import gc
 import os
@@ -148,17 +149,23 @@ class PythonSandbox:
         ]
 
         for pattern in dangerous_patterns:
-            if re.search(pattern, code, re.IGNORECASE):
+            if re.search(r"\b" + pattern, code, re.IGNORECASE):
                 return False, f"Code contains dangerous pattern: {pattern}"
 
-        # Check imported modules
-        import_pattern = r"import\s+(\w+)"
-        from_pattern = r"from\s+(\w+)"
+        try:
+            tree = ast.parse(code)
+        except SyntaxError as exc:
+            return False, f"Invalid Python syntax: {exc}"
 
-        imports = re.findall(import_pattern, code)
-        froms = re.findall(from_pattern, code)
+        all_imports = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                all_imports.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    return False, "Relative imports are not allowed"
+                all_imports.add(node.module.split(".")[0])
 
-        all_imports = set(imports + froms)
         for imp in all_imports:
             if imp not in self.allowed_modules:
                 return False, f"Import of '{imp}' is not allowed"

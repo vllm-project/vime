@@ -106,3 +106,19 @@ def test_missing_model_logprobs_are_not_replaced_with_zeros(example, monkeypatch
     install_turns(module, monkeypatch, missing_logprobs=True)
     with pytest.raises(ValueError, match="logprob"):
         run(module, args)
+
+
+@pytest.mark.parametrize("example", [("retool", "generate_with_retool")], indirect=True)
+@pytest.mark.parametrize(
+    "code, allowed",
+    [
+        ("# perpendicular from E to BC\nprint(100)", True),
+        ("from math import sqrt\nprint(sqrt(4))", True),
+        ("def can_split_to_desired_property():\n    return True\nprint(can_split_to_desired_property())", True),
+        ("property(lambda self: 1)", False),
+        ("import math, os", False),
+    ],
+)
+def test_retool_checks_python_code(example, code, allowed):
+    module, _ = example
+    assert module.tool_registry.python_sandbox._check_code_safety(code)[0] is allowed
