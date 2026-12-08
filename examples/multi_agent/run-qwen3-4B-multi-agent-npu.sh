@@ -1,5 +1,17 @@
 #!/bin/bash
 
+# for rerun the task
+pkill -9 -f '[v]llm serve|VLL[M]::'
+pkill -9 -f VLLM
+sleep 3
+ray stop --force
+pkill -9 ray
+pkill -9 python
+sleep 3
+pkill -9 ray
+pkill -9 python
+pkill -9 redis
+
 set -eo pipefail
 
 export PYTHONUNBUFFERED=1
