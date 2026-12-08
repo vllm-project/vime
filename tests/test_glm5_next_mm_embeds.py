@@ -489,3 +489,111 @@ def test_skip_cpu_processor_avoids_hf_processor_call():
     ids = _prepare_prompt_ids(sample_mm, _DummyTokenizer(), _ExplodingProcessor(), skip_mm_cpu_processor=True)
     assert ids == []
     assert sample_mm.multimodal_train_inputs is None
+
+
+def test_vime_cp_on_demand_hidden_states_and_routed_experts():
+    import numpy as np
+    from vllm.distributed.aux_output_connector.object_store import (
+        AuxObjectWriter,
+        AuxRowsMisaligned,
+    )
+    from vime.utils.aux_cp import (
+        load_cp_aux_hidden_states_batch,
+        load_cp_aux_routed_experts_batch,
+    )
+
+    class _CountingStore:
+        def __init__(self) -> None:
+            self.objects: dict[str, bytes] = {}
+            self.fetched: list[str] = []
+
+        def put_batch(self, keys, values) -> None:
+            for k, v in zip(keys, values, strict=True):
+                self.objects[k] = bytes(v)
+
+        def get(self, key: str) -> bytes | None:
+            self.fetched.append(key)
+            return self.objects.get(key)
+
+        def get_batch(self, keys):
+            self.fetched.extend(keys)
+            return [self.objects.get(k) for k in keys]
+
+        def remove(self, keys) -> None:
+            for k in keys:
+                self.objects.pop(k, None)
+
+        def remove_prefix(self, prefix: str) -> None:
+            for k in [key for key in self.objects if key.startswith(prefix)]:
+                del self.objects[k]
+
+        def close(self) -> None:
+            pass
+
+    store = _CountingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    seq_len, obs, hidden = 32, 4, 8
+    rng = np.random.default_rng(7)
+    hs = rng.integers(-500, 500, size=(seq_len, hidden), dtype=np.int16)
+    re_arr = rng.integers(0, 16, size=(seq_len, 2, 2), dtype=np.uint8)
+    tids = np.arange(100, 100 + seq_len, dtype=np.int32)
+    spans = [("job/g/mm-0", 0, 4)]  # mixed with an mm-* entry that must be filtered out
+    batch = []
+    for bi in range(seq_len // obs):
+        st, en = bi * obs, (bi + 1) * obs
+        k = f"job/g/b{bi}"
+        batch.append(
+            (
+                k,
+                {"hidden_states": hs[st:en], "routed_experts": re_arr[st:en], "token_ids": tids[st:en]},
+                {"start": str(st), "hidden_states_dtype": "bfloat16"},
+            )
+        )
+        spans.append((k, st, en))
+    writer.put(batch)
+    with writer._cond:
+        while writer._pending or writer._in_flight:
+            writer._cond.wait(0.01)
+    writer.close()
+
+    # CP=4 Zigzag rank 0 -> [0, 4) & [28, 32) -> strictly 2/8 objects fetched!
+    res_hs = load_cp_aux_hidden_states_batch(
+        [spans],
+        seq_lens=[seq_len],
+        cp_rank=0,
+        cp_size=4,
+        zigzag=True,
+        expected_token_ids_list=[tids],
+        store=store,
+    )
+    assert set(store.fetched) == {"job/g/b0", "job/g/b7"}
+    exp_hs = np.concatenate([hs[0:4], hs[28:32]], axis=0)
+    np.testing.assert_array_equal(res_hs[0][0].view(torch.int16).numpy(), exp_hs)
+
+    # CP=4 Contiguous rank 2 -> [16, 24) -> strictly 2/8 objects fetched for R3!
+    store.fetched.clear()
+    res_r3 = load_cp_aux_routed_experts_batch(
+        [spans],
+        seq_lens=[seq_len],
+        cp_rank=2,
+        cp_size=4,
+        zigzag=False,
+        expected_token_ids_list=[tids],
+        store=store,
+    )
+    assert set(store.fetched) == {"job/g/b4", "job/g/b5"}
+    np.testing.assert_array_equal(res_r3[0][0].numpy(), re_arr[16:24])
+
+    # Misaligned token ID triggers AuxRowsMisaligned
+    bad_tids = tids.copy()
+    bad_tids[0] = 999999
+    with pytest.raises(AuxRowsMisaligned):
+        load_cp_aux_hidden_states_batch(
+            [spans],
+            seq_lens=[seq_len],
+            cp_rank=0,
+            cp_size=4,
+            zigzag=True,
+            expected_token_ids_list=[bad_tids],
+            store=store,
+        )
