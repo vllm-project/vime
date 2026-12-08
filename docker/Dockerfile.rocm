@@ -1,3 +1,4 @@
+<<<<<<< ours
 # vime on AMD ROCm (gfx950): base ships inference (ROCm/torch/triton/aiter/fa/vLLM), this adds training.
 # Build: DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm -t vllm/vime-rocm:latest .
 
@@ -187,3 +188,148 @@ ENTRYPOINT []
 # sleep infinity (not /bin/bash): `docker run -d` has no TTY so bash exits on EOF,
 # killing the detached container. CI overrides this with --entrypoint bash.
 CMD ["sleep", "infinity"]
+=======
+# slime (THUDM) + SGLang v0.5.21 + Megatron-LM dev (ae76c60e) on ROCm, FROM the locked rocm/primus:v26.5.
+#
+# Mirrors slime docker/Dockerfile (the CUDA baseline): same SGLang tag, Megatron commit and
+# sgl-router fork wheel. slime is cloned from THUDM/slime main at build time, and the
+# docker/patch/v0.5.21 patches are applied from that clone rather than from the build context.
+# ROCm differences: torch, triton, aiter, flash-attn and Transformer Engine come from the base image
+# unchanged; sgl-kernel is built from SGLang's AOT sources with setup_rocm.py; torch_memory_saver is
+# built for HIP.
+FROM rocm/primus:v26.5
+
+ARG VLLM_TAG=v0.5.21
+ARG VLLM_COMMIT=e00930c5489053f26d86b179cee0d087f846acbb
+ARG MEGATRON_COMMIT=ae76c60e6c35d913867d6dd7bad0f30b128b54e7
+ARG TMS_COMMIT=118b09b3bc7b0cf386745db1eac2601d4aa7e681
+ARG GPU_TARGET=gfx942
+ARG BUILD_JOBS=64
+
+ENV PIP_CONSTRAINT=/opt/vime/constraints.txt \
+    PIP_NO_CACHE_DIR=1 \
+    MAX_JOBS=${BUILD_JOBS}
+
+WORKDIR /root
+
+# ---- Freeze the image's compiled ROCm stack so no later resolve can replace it --------------------
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+RUN mkdir -p /opt/slime && \
+    pip list --format=freeze | \
+      grep -iE '^(torch|torchvision|torchaudio|triton|apex|flash_attn|transformer_engine[a-z0-9_]*|amd-aiter)==' \
+      > /opt/vime/constraints.txt && \
+    cat /opt/vime/constraints.txt && \
+    grep -q '^torch==' /opt/vime/constraints.txt && \
+    git config --global --add safe.directory '*'
+
+# ---- amdsmi: the pip-ROCm image ships the module under _rocm_sdk_*/share, not on sys.path ----------
+RUN SP="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
+    if ! python -c 'import amdsmi' 2>/dev/null; then \
+      SRC="$(ls -d "$SP"/_rocm_sdk_*/share/amd_smi/amdsmi | head -1)" && \
+      ln -sfn "$SRC" "$SP/amdsmi"; \
+    fi && \
+    python -c 'import amdsmi; print("amdsmi", amdsmi.__file__)'
+
+# ---- slime source (latest main; docker/patch/${PATCH_VERSION} carries the SGLang + Megatron patch stack)
+# A cached layer keeps the commit from the last build. Pass --no-cache to pick up a newer main.
+ARG PATCH_VERSION=v0.5.21
+RUN git clone --depth 1 https://github.com/THUDM/vime.git /root/slime && \
+    git -C /root/slime log -1 --oneline
+
+# ---- SGLang v0.5.21 + slime's SGLang patch stack --------------------------------------------------
+RUN git clone --depth 1 --branch "${VLLM_TAG}" https://github.com/sgl-project/vllm.git /sgl-workspace/vllm && \
+    cd /sgl-workspace/vllm && \
+    test "$(git rev-parse "refs/tags/${VLLM_TAG}^{commit}")" = "${VLLM_COMMIT}" && \
+    test "$(git rev-parse HEAD)" = "${VLLM_COMMIT}" && \
+    for p in vllm vllm-top_p vllm-release_hicache vllm-pull_weights vllm-deterministic; do \
+      f="/root/vime/docker/patch/${PATCH_VERSION}/${p}.patch" && \
+      echo "applying $f" && patch -p1 --forward --batch < "$f"; \
+    done
+
+# sgl-kernel replacement, as in SGLang's own docker/rocm.Dockerfile: build the AOT kernels with
+# setup_rocm.py. AMDGPU_TARGET follows GPU_TARGET (gfx942 by default, the MI300 series).
+RUN cd /sgl-workspace/vllm/python/vllm/kernels/aot && \
+    cp pyproject.toml /tmp/aot_pyproject.toml.orig && \
+    cp pyproject_rocm.toml pyproject.toml && \
+    AMDGPU_TARGET="${GPU_TARGET}" PYTORCH_ROCM_ARCH="${GPU_TARGET}" python setup_rocm.py install && \
+    cp /tmp/aot_pyproject.toml.orig pyproject.toml && \
+    python -c 'import sgl_kernel; print("sgl_kernel", sgl_kernel.__file__)'
+
+# SGLang itself. runtime_common instead of srt_hip*: srt_hip_rocm724 pins torch==2.11.0, and srt_hip
+# adds petit_kernel and wave-lang on top of an unpinned torch; torch has to stay the base image's
+# build. The rust extension only serves multimodal processors and needs cargo.
+RUN cd /sgl-workspace/vllm && \
+    cp python/pyproject.toml /tmp/sgl_pyproject.toml.orig && \
+    cp python/pyproject_other.toml python/pyproject.toml && \
+    pip install IPython orjson python-multipart pybind11 && \
+    VLLM_BUILD_RUST_EXTS=none SETUPTOOLS_SCM_PRETEND_VERSION=0.5.21 \
+      pip install -e "python[runtime_common,tracing]" && \
+    cp /tmp/sgl_pyproject.toml.orig python/pyproject.toml
+
+# ---- torch_memory_saver (official repo; commit contains the ROCm VMM fixes of cd68da97) -------------
+RUN git init -q /root/torch_memory_saver && cd /root/torch_memory_saver && \
+    git remote add origin https://github.com/fzyzcjy/torch_memory_saver.git && \
+    git fetch -q --depth 1 origin "${TMS_COMMIT}" && git checkout -q FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${TMS_COMMIT}" && \
+    export HIPCC_COMPILE_FLAGS_APPEND="--offload-arch=${GPU_TARGET} -D__HIP_PLATFORM_AMD__" \
+           CFLAGS="-D__HIP_PLATFORM_AMD__" CXXFLAGS="-D__HIP_PLATFORM_AMD__" \
+           PYTORCH_ROCM_ARCH="${GPU_TARGET}" && \
+    (pip uninstall -y torch_memory_saver torch-memory-saver || true) && \
+    pip install --no-deps --no-build-isolation . && \
+    cd /root && rm -rf /root/torch_memory_saver
+
+# ---- Megatron-LM at slime's CUDA-side commit + slime's Megatron patches ----------------------------
+RUN git init -q /root/Megatron-LM && cd /root/Megatron-LM && \
+    git remote add origin https://github.com/NVIDIA/Megatron-LM.git && \
+    git fetch -q --depth 1 origin "${MEGATRON_COMMIT}" && git checkout -q FETCH_HEAD && \
+    test "$(git rev-parse HEAD)" = "${MEGATRON_COMMIT}" && \
+    for p in megatron megatron-vllm-aligned; do \
+      f="/root/vime/docker/patch/${PATCH_VERSION}/${p}.patch" && \
+      echo "applying $f" && patch -p1 --forward --batch < "$f"; \
+    done && \
+    pip install -e .
+
+# Megatron dev reads cached checkpoint metadata (slime sets ckpt_assume_constant_structure) and runs
+# async checkpointing through nvidia-resiliency-ext, which sits in its `dev` extra and is therefore not
+# pulled in by `pip install -e .`. Same pin as slime's docker/Dockerfile.
+RUN pip install --no-deps nvidia-resiliency-ext==0.7.0 && \
+    python -c 'import nvidia_resiliency_ext.checkpointing.async_ckpt.core'
+
+# ---- slime ------------------------------------------------------------------------------------------
+RUN cd /root/slime && pip install -r requirements.txt
+
+# slime's docker/Dockerfile replaces only the router with its fork wheel (pure manylinux, no CUDA).
+RUN pip install --no-deps --force-reinstall \
+      "https://github.com/zhuzilin/sgl-router/releases/download/v0.3.2-9daabcd/vllm_router-0.3.2-cp38-abi3-manylinux_2_28_x86_64.whl#sha256=c26d31b9decd4bef04c5c2bf72470e7660c2802b9599b885eb7c1dfbfbd9a4b5" && \
+    python -c "import vllm_router; assert 'slime' in vllm_router.__version__, vllm_router.__version__" && \
+    pip install -e /root/slime --no-deps
+
+# ---- Runtime environment (findings of this port) -----------------------------------------------------
+# LD_LIBRARY_PATH: the image lists _rocm_sdk_devel first, so a process that LD_PRELOADs
+#   torch_memory_saver (every SGLang colocate scheduler) loads a second libLLVM and aborts with
+#   "Option 'spirv-expand-step' registered more than once"; a bare `import transformer_engine` does
+#   the same. Pin the copy torch itself loads, plus _rocm_sdk_libraries (libhipblaslt for TE).
+# GPU_ARCHS: the image bakes `native`, which aiter resolves through /opt/rocm/llvm/bin/amdgpu-arch;
+#   that binary does not exist on this pip-ROCm image, so JIT ops built for gfx906 and failed.
+# RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES: slime addresses engines by absolute GPU id and its own
+#   NOSET list lacks HIP; slime's scripts/run-qwen3-4B-amd.sh sets this to 1 ("Must set to 1").
+ENV LD_LIBRARY_PATH=/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib:/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/llvm/lib:/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/host-math/lib:/opt/venv/lib/python3.12/site-packages/_rocm_sdk_core/lib/rocm_sysdeps/lib:/opt/venv/lib/python3.12/site-packages/_rocm_sdk_libraries/lib:/opt/openmpi/lib \
+    GPU_ARCHS=${GPU_TARGET} \
+    RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1 \
+    CUDA_DEVICE_MAX_CONNECTIONS=1 \
+    PYTHONPATH=/root/Megatron-LM:/root/slime
+
+# Primus exports NVTE_FLASH_ATTN=0 and NVTE_FUSED_ATTN=1; NVTE_UNFUSED_ATTN is cleared too in
+# case anything sets it. Transformer Engine reads all three with int(os.getenv(name, "1")), so
+# the variables have to be absent for that default to apply. An empty ENV value is not absent
+# and makes int("") raise. Drop them here so every process started by `docker run` inherits the
+# cleared environment.
+RUN printf '%s\n' \
+      '#!/bin/bash' \
+      'unset NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN' \
+      'exec "$@"' \
+      > /opt/vime/entrypoint.sh && chmod +x /opt/vime/entrypoint.sh
+ENTRYPOINT ["/opt/vime/entrypoint.sh"]
+
+WORKDIR /root/slime
+>>>>>>> theirs
