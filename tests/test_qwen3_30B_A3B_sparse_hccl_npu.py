@@ -23,18 +23,47 @@ import pytest
 
 TEST_ROOT = os.environ.get("HF_HOME") or "/root"
 MODEL_DIR = os.environ.get("MODEL_PATH", f"{TEST_ROOT}/models/Qwen3-30B-A3B")
+MODEL_REPO = "Qwen/Qwen3-30B-A3B"
+TOKENIZER_FILES = ("tokenizer_config.json", "tokenizer.json", "vocab.json", "merges.txt")
 DATASET_DIR = f"{TEST_ROOT}/datasets/dapo-math-17k"
 PROMPT_DATA = os.environ.get("PROMPT_DATA_PATH", f"{DATASET_DIR}/dapo-math-17k.jsonl")
 RESULT_DIR = os.environ.get("SPARSE_HCCL_RESULT_DIR", f"{TEST_ROOT}/sparse-hccl-e2e-{time.time_ns()}")
 BASELINE_PROMPT = os.environ.get("SPARSE_HCCL_BASELINE_PROMPT", "What is 17 + 25? Give the answer in one sentence.")
 
 
+def _baseline_prompt_ids(model_dir):
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True, local_files_only=True)
+    return tokenizer.apply_chat_template(
+        [{"role": "user", "content": BASELINE_PROMPT}],
+        tokenize=True,
+        return_dict=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+
+
 def prepare():
     import vime.utils.external_utils.command_utils as U
 
     U.exec_command(f"mkdir -p {shlex.quote(f'{TEST_ROOT}/models')} {shlex.quote(f'{TEST_ROOT}/datasets')}")
+    managed_model = not os.environ.get("MODEL_PATH")
+    model_dir = shlex.quote(MODEL_DIR)
     if not Path(MODEL_DIR, "config.json").is_file():
-        U.exec_command(f"hf download Qwen/Qwen3-30B-A3B --local-dir {shlex.quote(MODEL_DIR)}")
+        if not managed_model:
+            raise FileNotFoundError(f"MODEL_PATH has no config.json: {MODEL_DIR}")
+        U.exec_command(f"hf download {MODEL_REPO} --local-dir {model_dir}")
+    try:
+        _baseline_prompt_ids(MODEL_DIR)
+    except (OSError, ValueError) as exc:
+        if not managed_model:
+            exc.add_note(f"Check the tokenizer files in MODEL_PATH: {MODEL_DIR}")
+            raise
+        print(f"Refreshing the Qwen3 tokenizer in {MODEL_DIR} after local loading failed: {exc}", flush=True)
+        files = " ".join(TOKENIZER_FILES)
+        U.exec_command(f"hf download {MODEL_REPO} {files} --local-dir {model_dir} --force-download")
+        _baseline_prompt_ids(MODEL_DIR)
     if not Path(PROMPT_DATA).is_file():
         U.exec_command(
             f"hf download --repo-type dataset zhuzilin/dapo-math-17k --local-dir {shlex.quote(DATASET_DIR)}"
@@ -210,7 +239,6 @@ def _compare(actual, expected):
 def run_e2e(args):
     import ray
     import torch.distributed as dist
-    from transformers import AutoTokenizer
 
     from vime.backends.megatron_utils.actor import MegatronTrainRayActor
     from vime.backends.megatron_utils.hf_checkpoint_saver import (
@@ -354,14 +382,7 @@ def run_e2e(args):
     checkpoint = output / "updated-checkpoint"
     if checkpoint.exists() or (output / "comparison.json").exists():
         raise FileExistsError(f"Use a fresh SPARSE_HCCL_RESULT_DIR: {output}")
-    tokenizer = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
-    prompt_ids = tokenizer.apply_chat_template(
-        [{"role": "user", "content": BASELINE_PROMPT}],
-        tokenize=True,
-        return_dict=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
+    prompt_ids = _baseline_prompt_ids(args.hf_checkpoint)
     sampling = {
         "temperature": 0.0,
         "top_p": 1.0,
@@ -484,6 +505,55 @@ def test_exact_inference_comparison():
     ]:
         candidate = {**reference, field: changed}
         assert not _compare(candidate, reference)["passed"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("override", [False, True])
+def test_prepare_handles_partial_tokenizer_cache(monkeypatch, tmp_path, override):
+    from vime.utils.external_utils import command_utils
+
+    model_dir = tmp_path / "model with spaces"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}")
+    (model_dir / "vocab.json").touch()
+    prompt_data = tmp_path / "prompts.jsonl"
+    prompt_data.touch()
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "TEST_ROOT", str(tmp_path))
+    monkeypatch.setattr(module, "MODEL_DIR", str(model_dir))
+    monkeypatch.setattr(module, "PROMPT_DATA", str(prompt_data))
+    if override:
+        monkeypatch.setenv("MODEL_PATH", str(model_dir))
+    else:
+        monkeypatch.delenv("MODEL_PATH", raising=False)
+
+    downloads = []
+    reads = []
+
+    def load_tokenizer(path):
+        reads.append(path)
+        if not (model_dir / "tokenizer.json").exists():
+            raise ValueError("incomplete tokenizer cache")
+        return [1, 2]
+
+    def exec_command(command):
+        args = shlex.split(command)
+        if args[:2] == ["hf", "download"]:
+            downloads.append(args[2:])
+            for filename in TOKENIZER_FILES:
+                (model_dir / filename).touch()
+
+    monkeypatch.setattr(module, "_baseline_prompt_ids", load_tokenizer)
+    monkeypatch.setattr(command_utils, "exec_command", exec_command)
+    if override:
+        with pytest.raises(ValueError, match="incomplete tokenizer cache"):
+            prepare()
+        assert not downloads
+        assert reads == [str(model_dir)]
+    else:
+        prepare()
+        assert downloads == [[MODEL_REPO, *TOKENIZER_FILES, "--local-dir", str(model_dir), "--force-download"]]
+        assert reads == [str(model_dir)] * 2
 
 
 @pytest.mark.unit
