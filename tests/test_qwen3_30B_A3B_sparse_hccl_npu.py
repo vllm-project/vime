@@ -44,16 +44,40 @@ def _baseline_prompt_ids(model_dir):
     )
 
 
+def _check_checkpoint_files(checkpoint: Path, *, managed_model: bool):
+    if not (checkpoint / "config.json").is_file():
+        raise FileNotFoundError(f"Missing config.json in {checkpoint}")
+    index = checkpoint / "model.safetensors.index.json"
+    if (
+        not managed_model
+        and not index.exists()
+        and list(checkpoint.glob("*.safetensors")) == [checkpoint / "model.safetensors"]
+    ):
+        shards = {"model.safetensors"}
+    else:
+        weight_map = json.loads(index.read_text(encoding="utf-8")).get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Missing or empty weight_map in {index}")
+        shards = set(weight_map.values())
+
+    missing = []
+    for name in sorted(shards):
+        path = checkpoint / name
+        if not path.is_file() or path.stat().st_size == 0:
+            missing.append(name)
+    if missing:
+        raise FileNotFoundError(f"Missing or empty checkpoint files in {checkpoint}: {', '.join(missing)}")
+
+
 def prepare():
     import vime.utils.external_utils.command_utils as U
 
     U.exec_command(f"mkdir -p {shlex.quote(f'{TEST_ROOT}/models')} {shlex.quote(f'{TEST_ROOT}/datasets')}")
     managed_model = not os.environ.get("MODEL_PATH")
     model_dir = shlex.quote(MODEL_DIR)
-    if not Path(MODEL_DIR, "config.json").is_file():
-        if not managed_model:
-            raise FileNotFoundError(f"MODEL_PATH has no config.json: {MODEL_DIR}")
+    if managed_model:
         U.exec_command(f"hf download {MODEL_REPO} --local-dir {model_dir}")
+    _check_checkpoint_files(Path(MODEL_DIR), managed_model=managed_model)
     try:
         _baseline_prompt_ids(MODEL_DIR)
     except (OSError, ValueError) as exc:
@@ -507,25 +531,32 @@ def test_exact_inference_comparison():
         assert not _compare(candidate, reference)["passed"]
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize("override", [False, True])
-def test_prepare_handles_partial_tokenizer_cache(monkeypatch, tmp_path, override):
-    from vime.utils.external_utils import command_utils
-
+@pytest.fixture
+def checkpoint_dir(monkeypatch, tmp_path):
     model_dir = tmp_path / "model with spaces"
     model_dir.mkdir()
     (model_dir / "config.json").write_text("{}")
-    (model_dir / "vocab.json").touch()
     prompt_data = tmp_path / "prompts.jsonl"
     prompt_data.touch()
     module = sys.modules[__name__]
     monkeypatch.setattr(module, "TEST_ROOT", str(tmp_path))
     monkeypatch.setattr(module, "MODEL_DIR", str(model_dir))
     monkeypatch.setattr(module, "PROMPT_DATA", str(prompt_data))
+    monkeypatch.delenv("MODEL_PATH", raising=False)
+    return model_dir
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("override", [False, True])
+def test_prepare_handles_partial_tokenizer_cache(monkeypatch, checkpoint_dir, override):
+    from vime.utils.external_utils import command_utils
+
+    model_dir = checkpoint_dir
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+    (model_dir / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "model.safetensors"}}))
+    (model_dir / "vocab.json").touch()
     if override:
         monkeypatch.setenv("MODEL_PATH", str(model_dir))
-    else:
-        monkeypatch.delenv("MODEL_PATH", raising=False)
 
     downloads = []
     reads = []
@@ -540,10 +571,11 @@ def test_prepare_handles_partial_tokenizer_cache(monkeypatch, tmp_path, override
         args = shlex.split(command)
         if args[:2] == ["hf", "download"]:
             downloads.append(args[2:])
-            for filename in TOKENIZER_FILES:
-                (model_dir / filename).touch()
+            if "--force-download" in args:
+                for filename in TOKENIZER_FILES:
+                    (model_dir / filename).touch()
 
-    monkeypatch.setattr(module, "_baseline_prompt_ids", load_tokenizer)
+    monkeypatch.setattr(sys.modules[__name__], "_baseline_prompt_ids", load_tokenizer)
     monkeypatch.setattr(command_utils, "exec_command", exec_command)
     if override:
         with pytest.raises(ValueError, match="incomplete tokenizer cache"):
@@ -552,8 +584,60 @@ def test_prepare_handles_partial_tokenizer_cache(monkeypatch, tmp_path, override
         assert reads == [str(model_dir)]
     else:
         prepare()
-        assert downloads == [[MODEL_REPO, *TOKENIZER_FILES, "--local-dir", str(model_dir), "--force-download"]]
+        assert downloads == [
+            [MODEL_REPO, "--local-dir", str(model_dir)],
+            [MODEL_REPO, *TOKENIZER_FILES, "--local-dir", str(model_dir), "--force-download"],
+        ]
         assert reads == [str(model_dir)] * 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("override,download_completes", [(False, True), (False, False), (True, False)])
+def test_prepare_checks_indexed_shards(monkeypatch, checkpoint_dir, override, download_completes):
+    from vime.utils.external_utils import command_utils
+
+    names = [f"model-{i:05d}-of-00016.safetensors" for i in range(1, 17)]
+    index = {"weight_map": {f"weight_{i}": name for i, name in enumerate(names)}}
+    (checkpoint_dir / "model.safetensors.index.json").write_text(json.dumps(index))
+    for name in names[:7]:
+        (checkpoint_dir / name).write_bytes(b"cached")
+    (checkpoint_dir / names[7]).touch()
+    if override:
+        monkeypatch.setenv("MODEL_PATH", str(checkpoint_dir))
+    downloads = []
+
+    def exec_command(command):
+        args = shlex.split(command)
+        if args[:2] == ["hf", "download"]:
+            downloads.append(args)
+            if download_completes:
+                for name in names[7:]:
+                    (checkpoint_dir / name).write_bytes(b"downloaded")
+
+    reads = []
+    monkeypatch.setattr(command_utils, "exec_command", exec_command)
+    monkeypatch.setattr(sys.modules[__name__], "_baseline_prompt_ids", reads.append)
+    if download_completes:
+        prepare()
+        assert reads == [str(checkpoint_dir)]
+    else:
+        with pytest.raises(FileNotFoundError) as exc:
+            prepare()
+        assert ", ".join(names[7:]) in str(exc.value)
+        assert not reads
+    assert downloads == ([] if override else [["hf", "download", MODEL_REPO, "--local-dir", str(checkpoint_dir)]])
+
+
+@pytest.mark.unit
+def test_unindexed_checkpoint_requires_local_single_file(checkpoint_dir):
+    shard = checkpoint_dir / "model-00001-of-00016.safetensors"
+    shard.write_bytes(b"cached")
+    with pytest.raises(FileNotFoundError, match=r"model\.safetensors\.index\.json"):
+        _check_checkpoint_files(checkpoint_dir, managed_model=False)
+    shard.rename(checkpoint_dir / "model.safetensors")
+    _check_checkpoint_files(checkpoint_dir, managed_model=False)
+    with pytest.raises(FileNotFoundError, match=r"model\.safetensors\.index\.json"):
+        _check_checkpoint_files(checkpoint_dir, managed_model=True)
 
 
 @pytest.mark.unit
