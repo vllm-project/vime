@@ -29,6 +29,7 @@ import yaml
 
 IMAGE_REGISTRY = "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry"
 IMAGE_NAME = "vime-ci-npu"
+PREBUILT_MIRROR = "swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/vime/vime"
 VIME_IMAGE_TAG = os.environ.get("BUILDKITE_COMMIT", "latest")
 BUILDKITE_SOURCE = os.environ.get("BUILDKITE_SOURCE", "")
 
@@ -150,7 +151,7 @@ def resolve_digest(default_image: str) -> str:
             continue
         digest = entry.get("manifest_digest")
         if isinstance(digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-            return f"{image}@{digest}"
+            return digest
     raise SystemExit(f"Quay returned no valid manifest digest for {default_image}")
 
 
@@ -261,7 +262,8 @@ def generate_steps(values: list[str], *, include_builds: bool) -> list[dict]:
             if include_builds:
                 steps.append(build_image_step(variant, hardware))
         else:
-            images[variant] = resolve_digest(hardware.default_image)
+            digest = resolve_digest(hardware.default_image)
+            images[variant] = f"{PREBUILT_MIRROR}@{digest}"
 
     for suite, case in cases:
         variant = case.preset.variant
