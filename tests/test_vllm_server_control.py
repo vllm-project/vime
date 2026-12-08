@@ -1,10 +1,7 @@
 import asyncio
 import json
-<<<<<<< ours
 import sys
-=======
 import time
->>>>>>> theirs
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -18,235 +15,6 @@ from vime.utils import http_utils
 NUM_GPUS = 0
 
 
-<<<<<<< ours
-=======
-@pytest.mark.parametrize("shutdown", ["exits", "fails", "actor_died"])
-def test_colocated_engine_retirement_waits_for_gpu_release(monkeypatch, shutdown):
-    from ray.exceptions import ActorDiedError
-
-    from vime.backends.vllm_utils import engine_group
-
-    engine = SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "shutdown"))
-    group = engine_group.ServerGroup(
-        args=SimpleNamespace(num_gpus_per_node=1),
-        pg=None,
-        all_engines=[engine],
-        num_gpus_per_engine=1,
-        num_new_engines=0,
-        worker_type="encoder",
-        needs_offload=True,
-    )
-    events = []
-
-    def wait(refs, *, num_returns, timeout):
-        assert refs == ["shutdown"] and num_returns == 1 and timeout == 0.1
-        events.append("wait for shutdown")
-        return refs, []
-
-    def get(ref, *, timeout):
-        assert ref == "shutdown" and timeout == 0
-        if shutdown == "fails":
-            raise TimeoutError("server still holds GPUs")
-        if shutdown == "actor_died":
-            # The dead actor's server exits with it, so retirement completes.
-            raise ActorDiedError()
-
-    monkeypatch.setattr(engine_group.ray, "wait", wait)
-    monkeypatch.setattr(engine_group.ray, "get", get)
-    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: events.append("kill actor"))
-    if shutdown == "fails":
-        with pytest.raises(TimeoutError, match="server still holds GPUs"):
-            group.retire_engine(0, timeout=0.1)
-    else:
-        group.retire_engine(0, timeout=0.1)
-    # The handle is killed either way, so the slot is left for recover().
-    assert group.all_engines == [None]
-    assert events == ["wait for shutdown", "kill actor"]
-
-
-def test_health_monitor_retires_failed_colocated_engines_and_keeps_running(monkeypatch):
-    """A dead engine actor is retired, and a failed retire neither skips others nor stops monitoring."""
-    from ray.exceptions import ActorDiedError, GetTimeoutError
-
-    from vime.backends.vllm_utils import engine_group
-    from vime.utils import health_monitor
-
-    def engine(name):
-        return SimpleNamespace(
-            health_generate=SimpleNamespace(remote=lambda timeout: ("health", name)),
-            shutdown=SimpleNamespace(remote=lambda: ("shutdown", name)),
-        )
-
-    def get(ref, *, timeout):
-        for kind, name in ref if isinstance(ref, list) else [ref]:
-            if kind == "health":
-                raise RuntimeError(f"{name} engine failed its health check")
-            if name.startswith("wedged"):
-                raise GetTimeoutError("shutdown did not finish")
-            raise ActorDiedError()
-
-    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
-    monkeypatch.setattr(engine_group.ray, "get", get)
-    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
-    group = engine_group.ServerGroup(
-        args=SimpleNamespace(num_gpus_per_node=1),
-        pg=None,
-        all_engines=[engine("wedged"), engine("dead")],
-        num_gpus_per_engine=1,
-        num_new_engines=0,
-        worker_type="encoder",
-        needs_offload=True,
-    )
-    args = SimpleNamespace(
-        rollout_health_check_interval=0.01,
-        rollout_health_check_timeout=0.1,
-        rollout_health_check_first_wait=0,
-    )
-    monitor = health_monitor.RolloutHealthMonitor(group, args)
-
-    # The wedged engine's timed-out shutdown still stops the handoff, after
-    # both failed engines leave their slots for recover().
-    with pytest.raises(GetTimeoutError):
-        monitor.check_once()
-    assert group.all_engines == [None, None]
-
-    group.all_engines[0] = engine("wedged-again")
-    monitor.start()
-    monitor.resume()
-    try:
-        deadline = time.monotonic() + 5
-        while group.all_engines[0] is not None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.1)
-        assert group.all_engines == [None, None]
-        assert monitor._thread.is_alive()
-    finally:
-        monitor.stop()
-
-
-def test_boundary_check_stops_handoff_after_unconfirmed_background_retire(monkeypatch):
-    """A wedged engine retired by the monitor thread still makes the next boundary check raise."""
-    from ray.exceptions import GetTimeoutError
-
-    from vime.backends.vllm_utils import engine_group
-    from vime.utils import health_monitor
-
-    engine = SimpleNamespace(
-        health_generate=SimpleNamespace(remote=lambda timeout: "health"),
-        shutdown=SimpleNamespace(remote=lambda: "shutdown"),
-    )
-
-    def get(ref, *, timeout):
-        if ref == "health":
-            raise RuntimeError("engine failed its health check")
-        raise GetTimeoutError("shutdown did not finish")
-
-    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
-    monkeypatch.setattr(engine_group.ray, "get", get)
-    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
-    group = engine_group.ServerGroup(
-        args=SimpleNamespace(num_gpus_per_node=1),
-        pg=None,
-        all_engines=[engine],
-        num_gpus_per_engine=1,
-        num_new_engines=0,
-        worker_type="encoder",
-        needs_offload=True,
-    )
-    args = SimpleNamespace(
-        rollout_health_check_interval=0.01,
-        rollout_health_check_timeout=0.1,
-        rollout_health_check_first_wait=0,
-    )
-    monitor = health_monitor.RolloutHealthMonitor(group, args)
-    monitor.start()
-    monitor.resume()
-    try:
-        deadline = time.monotonic() + 5
-        while group.all_engines[0] is not None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert group.all_engines == [None]
-        monitor.pause()
-        # The slot is empty, but the server exit was never confirmed: the handoff must stop once.
-        with pytest.raises(GetTimeoutError):
-            monitor.check_once()
-        monitor.check_once()
-    finally:
-        monitor.stop()
-
-
-def test_boundary_check_clears_pending_background_error_when_check_raises(monkeypatch):
-    """A boundary check that raises on another engine does not leave an earlier background error stale."""
-    from ray.exceptions import GetTimeoutError
-
-    from vime.backends.vllm_utils import engine_group
-    from vime.utils import health_monitor
-
-    engine = SimpleNamespace(
-        health_generate=SimpleNamespace(remote=lambda timeout: "health"),
-        shutdown=SimpleNamespace(remote=lambda: "shutdown"),
-    )
-
-    def get(ref, *, timeout):
-        if ref == "health":
-            raise RuntimeError("engine failed its health check")
-        raise GetTimeoutError("boundary shutdown did not finish")
-
-    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
-    monkeypatch.setattr(engine_group.ray, "get", get)
-    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
-    group = engine_group.ServerGroup(
-        args=SimpleNamespace(num_gpus_per_node=1),
-        pg=None,
-        all_engines=[engine],
-        num_gpus_per_engine=1,
-        num_new_engines=0,
-        worker_type="encoder",
-        needs_offload=True,
-    )
-    args = SimpleNamespace(
-        rollout_health_check_interval=0.01,
-        rollout_health_check_timeout=0.1,
-        rollout_health_check_first_wait=0,
-    )
-    monitor = health_monitor.RolloutHealthMonitor(group, args)
-    monitor._retire_error = GetTimeoutError("earlier background timeout")
-    with pytest.raises(GetTimeoutError, match="boundary shutdown did not finish"):
-        monitor.check_once()
-    assert group.all_engines == [None]
-    # Earlier background error was consumed with this boundary; a later check passes.
-    monitor.check_once()
-
-
-@pytest.mark.parametrize("failure", ["connection", "timeout", "status"])
-def test_rollout_boundary_prunes_failed_router_workers(monkeypatch, failure):
-    calls = []
-
-    async def respond(request):
-        calls.append((request.method, str(request.url)))
-        if request.url.path == "/workers":
-            return httpx.Response(
-                200, json={"workers": [{"id": "good", "url": "http://good"}, {"id": "bad", "url": "http://bad"}]}
-            )
-        if request.method == "DELETE":
-            return httpx.Response(200)
-        if request.url.host == "bad":
-            if failure == "connection":
-                raise httpx.ConnectError("server stopped", request=request)
-            if failure == "timeout":
-                raise httpx.ReadTimeout("server stuck", request=request)
-            return httpx.Response(503)
-        return httpx.Response(200)
-
-    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(server_control.httpx, "AsyncClient", lambda **kwargs: client)
-    workers = asyncio.run(server_control.get_live_router_workers("http://router", timeout=0.1))
-    assert workers == [{"id": "good", "url": "http://good"}]
-    assert ("DELETE", "http://router/workers/bad") in calls
-    assert ("DELETE", "http://router/workers/good") not in calls
-
-
->>>>>>> theirs
 def _router_response(status_code, payload):
     response = requests.Response()
     response.status_code = status_code
@@ -460,8 +228,10 @@ def test_abort_dp_worker_uses_ipv6_base_endpoint(monkeypatch, suffix):
     assert calls == [f"{base_url}/pause?mode=abort&clear_cache=false"]
 
 
-@pytest.mark.parametrize("shutdown_fails", [False, True])
-def test_colocated_engine_retirement_waits_for_gpu_release(monkeypatch, shutdown_fails):
+@pytest.mark.parametrize("shutdown", ["exits", "fails", "actor_died"])
+def test_colocated_engine_retirement_waits_for_gpu_release(monkeypatch, shutdown):
+    from ray.exceptions import ActorDiedError
+
     from vime.backends.vllm_utils import engine_group
 
     engine = SimpleNamespace(shutdown=SimpleNamespace(remote=lambda: "shutdown"))
@@ -476,22 +246,184 @@ def test_colocated_engine_retirement_waits_for_gpu_release(monkeypatch, shutdown
     )
     events = []
 
-    def get(refs, *, timeout):
-        assert refs == ["shutdown"] and timeout == 0.1
+    def wait(refs, *, num_returns, timeout):
+        assert refs == ["shutdown"] and num_returns == 1 and timeout == 0.1
         events.append("wait for shutdown")
-        if shutdown_fails:
-            raise TimeoutError("server still holds GPUs")
+        return refs, []
 
+    def get(ref, *, timeout):
+        assert ref == "shutdown" and timeout == 0
+        if shutdown == "fails":
+            raise TimeoutError("server still holds GPUs")
+        if shutdown == "actor_died":
+            # The dead actor's server exits with it, so retirement completes.
+            raise ActorDiedError()
+
+    monkeypatch.setattr(engine_group.ray, "wait", wait)
     monkeypatch.setattr(engine_group.ray, "get", get)
     monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: events.append("kill actor"))
-    if shutdown_fails:
+    if shutdown == "fails":
         with pytest.raises(TimeoutError, match="server still holds GPUs"):
             group.retire_engine(0, timeout=0.1)
-        assert group.all_engines == [engine]
     else:
         group.retire_engine(0, timeout=0.1)
-        assert group.all_engines == [None]
+    # The handle is killed either way, so the slot is left for recover().
+    assert group.all_engines == [None]
     assert events == ["wait for shutdown", "kill actor"]
+
+
+def test_health_monitor_retires_failed_colocated_engines_and_keeps_running(monkeypatch):
+    """A dead engine actor is retired, and a failed retire neither skips others nor stops monitoring."""
+    from ray.exceptions import ActorDiedError, GetTimeoutError
+
+    from vime.backends.vllm_utils import engine_group
+    from vime.utils import health_monitor
+
+    def engine(name):
+        return SimpleNamespace(
+            health_generate=SimpleNamespace(remote=lambda timeout: ("health", name)),
+            shutdown=SimpleNamespace(remote=lambda: ("shutdown", name)),
+        )
+
+    def get(ref, *, timeout):
+        for kind, name in ref if isinstance(ref, list) else [ref]:
+            if kind == "health":
+                raise RuntimeError(f"{name} engine failed its health check")
+            if name.startswith("wedged"):
+                raise GetTimeoutError("shutdown did not finish")
+            raise ActorDiedError()
+
+    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
+    monkeypatch.setattr(engine_group.ray, "get", get)
+    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
+    group = engine_group.ServerGroup(
+        args=SimpleNamespace(num_gpus_per_node=1),
+        pg=None,
+        all_engines=[engine("wedged"), engine("dead")],
+        num_gpus_per_engine=1,
+        num_new_engines=0,
+        worker_type="encoder",
+        needs_offload=True,
+    )
+    args = SimpleNamespace(
+        rollout_health_check_interval=0.01,
+        rollout_health_check_timeout=0.1,
+        rollout_health_check_first_wait=0,
+    )
+    monitor = health_monitor.RolloutHealthMonitor(group, args)
+
+    # The wedged engine's timed-out shutdown still stops the handoff, after
+    # both failed engines leave their slots for recover().
+    with pytest.raises(GetTimeoutError):
+        monitor.check_once()
+    assert group.all_engines == [None, None]
+
+    group.all_engines[0] = engine("wedged-again")
+    monitor.start()
+    monitor.resume()
+    try:
+        deadline = time.monotonic() + 5
+        while group.all_engines[0] is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.1)
+        assert group.all_engines == [None, None]
+        assert monitor._thread.is_alive()
+    finally:
+        monitor.stop()
+
+
+def test_boundary_check_stops_handoff_after_unconfirmed_background_retire(monkeypatch):
+    """A wedged engine retired by the monitor thread still makes the next boundary check raise."""
+    from ray.exceptions import GetTimeoutError
+
+    from vime.backends.vllm_utils import engine_group
+    from vime.utils import health_monitor
+
+    engine = SimpleNamespace(
+        health_generate=SimpleNamespace(remote=lambda timeout: "health"),
+        shutdown=SimpleNamespace(remote=lambda: "shutdown"),
+    )
+
+    def get(ref, *, timeout):
+        if ref == "health":
+            raise RuntimeError("engine failed its health check")
+        raise GetTimeoutError("shutdown did not finish")
+
+    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
+    monkeypatch.setattr(engine_group.ray, "get", get)
+    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
+    group = engine_group.ServerGroup(
+        args=SimpleNamespace(num_gpus_per_node=1),
+        pg=None,
+        all_engines=[engine],
+        num_gpus_per_engine=1,
+        num_new_engines=0,
+        worker_type="encoder",
+        needs_offload=True,
+    )
+    args = SimpleNamespace(
+        rollout_health_check_interval=0.01,
+        rollout_health_check_timeout=0.1,
+        rollout_health_check_first_wait=0,
+    )
+    monitor = health_monitor.RolloutHealthMonitor(group, args)
+    monitor.start()
+    monitor.resume()
+    try:
+        deadline = time.monotonic() + 5
+        while group.all_engines[0] is not None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert group.all_engines == [None]
+        monitor.pause()
+        # The slot is empty, but the server exit was never confirmed: the handoff must stop once.
+        with pytest.raises(GetTimeoutError):
+            monitor.check_once()
+        monitor.check_once()
+    finally:
+        monitor.stop()
+
+
+def test_boundary_check_clears_pending_background_error_when_check_raises(monkeypatch):
+    """A boundary check that raises on another engine does not leave an earlier background error stale."""
+    from ray.exceptions import GetTimeoutError
+
+    from vime.backends.vllm_utils import engine_group
+    from vime.utils import health_monitor
+
+    engine = SimpleNamespace(
+        health_generate=SimpleNamespace(remote=lambda timeout: "health"),
+        shutdown=SimpleNamespace(remote=lambda: "shutdown"),
+    )
+
+    def get(ref, *, timeout):
+        if ref == "health":
+            raise RuntimeError("engine failed its health check")
+        raise GetTimeoutError("boundary shutdown did not finish")
+
+    monkeypatch.setattr(engine_group.ray, "wait", lambda refs, **kw: (refs, []))
+    monkeypatch.setattr(engine_group.ray, "get", get)
+    monkeypatch.setattr(engine_group.ray, "kill", lambda actor, **kw: None)
+    group = engine_group.ServerGroup(
+        args=SimpleNamespace(num_gpus_per_node=1),
+        pg=None,
+        all_engines=[engine],
+        num_gpus_per_engine=1,
+        num_new_engines=0,
+        worker_type="encoder",
+        needs_offload=True,
+    )
+    args = SimpleNamespace(
+        rollout_health_check_interval=0.01,
+        rollout_health_check_timeout=0.1,
+        rollout_health_check_first_wait=0,
+    )
+    monitor = health_monitor.RolloutHealthMonitor(group, args)
+    monitor._retire_error = GetTimeoutError("earlier background timeout")
+    with pytest.raises(GetTimeoutError, match="boundary shutdown did not finish"):
+        monitor.check_once()
+    assert group.all_engines == [None]
+    # Earlier background error was consumed with this boundary; a later check passes.
+    monitor.check_once()
 
 
 @pytest.mark.parametrize("failure", ["connection", "timeout", "status"])
