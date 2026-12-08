@@ -549,6 +549,15 @@ def device_uuid() -> str:
     return _backend().device_uuid()
 
 
+def weight_checker_worker_qualname() -> str | None:
+    """Select a serving worker without requiring an accelerator in the launcher."""
+    backend = _describing_backend()
+    # A CPU-only launcher uses CUDA defaults when no other backend was requested.
+    if backend is Accelerator:
+        backend = CUDAAccelerator
+    return backend.weight_checker_worker
+
+
 def device_env_qualname() -> str | None:
     return _describing_backend().device_env_qualname()
 

@@ -4,6 +4,7 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
+import requests
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -186,6 +187,19 @@ def test_get_server_info_flattens_vllm_config(monkeypatch):
     assert server_info["weight_transfer_config"] == {"backend": "nccl"}
     assert server_info["disaggregation_mode"] == "prefill"
     assert server_info["disaggregation_bootstrap_port"] == 12090
+
+
+@pytest.mark.parametrize("body", [b"null", b"[]", b"not JSON"])
+def test_get_server_info_rejects_invalid_json_object(monkeypatch, body):
+    response = requests.Response()
+    response.status_code = 200
+    response._content = body
+    monkeypatch.setattr("vime.backends.vllm_utils.external.requests.get", lambda *args, **kwargs: response)
+
+    with pytest.raises(
+        ValueError, match=r"Invalid /server_info response from http://host1:10090: expected a JSON object"
+    ):
+        get_server_info("http://host1:10090")
 
 
 @pytest.mark.parametrize("multi", [False, True])

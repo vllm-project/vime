@@ -78,6 +78,7 @@ class Preset(NamedTuple):
 A3_4 = Preset("a3", "npu-4")
 A3_8 = Preset("a3", "npu-8")
 A3_16 = Preset("a3", "npu-16")
+A5_4 = Preset("a5", "npu-4")
 A5_8 = Preset("a5", "npu-8")
 
 
@@ -99,6 +100,11 @@ SUITES = {
         Case("test_glm4.7_30B_A3B_npu.py", A3_16),
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
         Case("test_qwen3.5_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
+        Case(
+            "test_qwen3_moe_ep2_weight_checker.py",
+            A5_4,
+            env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2", "VIME_ACCELERATOR": "npu"},
+        ),
     ],
     "nightly": [],
 }

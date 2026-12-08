@@ -11,6 +11,11 @@ from .torch_accelerator import TorchAccelerator
 
 class CUDAAccelerator(TorchAccelerator):
     name = "cuda"
+    weight_checker_worker = (
+        "vime.backends.vllm_utils.cuda_weight_checker_worker.CudaWeightCheckerWorker"
+        if torch.version.hip is None
+        else None
+    )
     device_type = "cuda"
     communication_backend_name = "nccl"
 
