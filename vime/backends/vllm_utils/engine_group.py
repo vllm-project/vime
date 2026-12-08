@@ -12,15 +12,12 @@ from vime.backends.vllm_utils.server_control import unregister_worker
 from vime.backends.vllm_utils.vllm_config import ServerGroupConfig
 from vime.ray import resources
 from vime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
-<<<<<<< ours
 from vime.utils import device_env
+from vime.utils.cleanup import Cleanup
 
 GPU_MEMORY_TYPE_KV_CACHE = "kv_cache"
 GPU_MEMORY_TYPE_WEIGHTS = "weights"
 GPU_MEMORY_TYPE_CUDA_GRAPH = "cuda_graph"
-=======
-from vime.utils.cleanup import Cleanup
->>>>>>> theirs
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +155,7 @@ class ServerGroup:
                         try:
                             ray.get(shutdown, timeout=0)
                         except ray.exceptions.ActorDiedError as error:
-                            # The server exits with its dead actor (parent-death signal).
+                            # The server exits with its dead actor (stop_when_parent_exits).
                             logger.warning("Engine actor died before shutdown; its server exits with it: %s", error)
                 else:
                     ray.wait(shutdowns, num_returns=len(shutdowns), timeout=timeout)

@@ -221,6 +221,11 @@ steps:
             tests/test_layerwise_alignment.py \
             tests/test_model_provider_freeze.py \
             tests/test_policy_loss.py \
+            tests/test_mismatch_metrics_loss.py \
+            tests/test_http_post_retry.py \
+            tests/utils/test_megatron_server_startup.py \
+            tests/utils/test_megatron_server_update.py \
+            tests/utils/test_megatron_server_ledger.py \
             tests/test_pipeline_rl.py \
             tests/test_ppo_kl_metric.py \
             tests/test_published_payload_retry.py \
