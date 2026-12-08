@@ -47,6 +47,7 @@ def is_npu_available() -> bool:
 
 class NPUAccelerator(TorchAccelerator):
     name = "npu"
+    weight_checker_worker = "vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker"
     device_type = "npu"
     communication_backend_name = "hccl"
 

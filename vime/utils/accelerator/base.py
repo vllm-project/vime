@@ -20,6 +20,7 @@ class Accelerator(abc.ABC):
     name: str
     device_type: str
     communication_backend_name: str
+    weight_checker_worker: str | None = None
 
     @abc.abstractmethod
     def is_available(self) -> bool:
