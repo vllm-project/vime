@@ -163,6 +163,16 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
         {"name": "VIME_TEST_USE_FP8_ROLLOUT", "value": vime_flags.get("USE_FP8_ROLLOUT", "0")},
         {"name": "VIME_TEST_ENABLE_EVAL", "value": vime_flags.get("ENABLE_EVAL", "1")},
         {"name": "NCCL_NVLS_ENABLE", "value": env.get("NCCL_NVLS_ENABLE", "0")},
+        {
+            "name": "HF_TOKEN",
+            "valueFrom": {
+                "secretKeyRef": {
+                    "name": "hf-readonly-token",
+                    "key": "token",
+                    "optional": True,
+                }
+            },
+        },
     ]
     # anything else in env is passed to the pod verbatim (e.g. allocator knobs)
     pod_env += [{"name": k, "value": v} for k, v in env.items() if k not in vime_flags and k != "NCCL_NVLS_ENABLE"]
@@ -205,6 +215,7 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
                     "podSpec": {
                         "runtimeClassName": "nvidia",
                         "hostNetwork": False,
+                        "dnsPolicy": "ClusterFirst",
                         "automountServiceAccountToken": False,
                         "serviceAccountName": "h100-job",
                         "securityContext": {"seccompProfile": {"type": "RuntimeDefault"}},
@@ -226,30 +237,16 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
                         "nodeSelector": {"vllm.ai/ci-pool": "h100-isolated"},
                         "volumes": [
                             {"name": "devshm", "emptyDir": {"medium": "Memory"}},
-                            {"name": "hf-cache", "emptyDir": {}},
+                            {"name": "hf-cache", "emptyDir": {"medium": "Memory"}},
                         ],
                     }
                 }
             }
         ],
     }
-    if test_file in {
-        "test_glm4.7_30B_A3B_pd_mooncake.py",
-        "test_qwen3.6_35B_A3B_pd_mooncake.py",
-        "test_mooncake_memory_reregister.py",
-        "test_qwen3_4B_external_pd.py",
-        "test_qwen2.5_vl_3B_ep_disaggregation.py",
-    } or (test_file == "test_qwen2.5_0.5B_training_recovery.py" and "--pd" in extra_args.split()):
-        pod = step["plugins"][0]["kubernetes"]["podSpec"]
-        pod["hostNetwork"] = True
-        pod["dnsPolicy"] = "ClusterFirstWithHostNet"
-        pod["volumes"].append({"name": "rdma", "hostPath": {"path": "/dev/infiniband", "type": "Directory"}})
-        pod["containers"][0]["volumeMounts"].append({"name": "rdma", "mountPath": "/dev/infiniband"})
     if test_file == "test_mooncake_memory_reregister.py":
-        pod["volumes"].append({"name": "host-sys", "hostPath": {"path": "/sys", "type": "Directory"}})
-        pod["containers"][0]["volumeMounts"].append({"name": "host-sys", "mountPath": "/host-sys", "readOnly": True})
         step["command"] = (
-            "ls -l /dev/infiniband /sys/class/infiniband /host-sys/class/infiniband || true\n"
+            "ls -l /dev/infiniband /sys/class/infiniband || true\n"
             "grep -E '^(Cap|Seccomp|NoNewPrivs)' /proc/self/status\n" + step["command"]
         )
     if test_file == "test_nemotron35_super_vl_proxy_e2e.py":
