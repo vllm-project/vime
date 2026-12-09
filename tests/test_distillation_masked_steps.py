@@ -39,7 +39,10 @@ def test_real_step_keeps_scheduler_count_separate_from_loss_normalizer(monkeypat
         get_args=lambda: args,
         get_forward_backward_func=lambda: lambda **kw: [],
         _wrap_forward_step_with_microbatch_pbar=lambda fn, pbar: fn,
-        train_metric_utils=SimpleNamespace(reduce_train_step_metrics=reduce),
+        train_metric_utils=SimpleNamespace(
+            reduce_train_step_metrics=reduce,
+            collect_aux_output_metrics=lambda: {},
+        ),
         mpu=SimpleNamespace(
             is_pipeline_last_stage=lambda **kw: True,
             get_context_parallel_world_size=lambda: 8,
