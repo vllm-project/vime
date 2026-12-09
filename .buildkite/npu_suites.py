@@ -101,9 +101,18 @@ SUITES = {
         # 35B convert plus the first rollout does not fit in the default 180 minutes.
         Case("test_qwen3.5_35B_A3B_npu.py", A3_16, timeout_in_minutes=360),
         Case(
-            "test_qwen3_moe_ep2_weight_checker.py",
+            "test_qwen3_moe_weight_checker.py",
             A5_4,
             env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2", "VIME_ACCELERATOR": "npu"},
+        ),
+    ],
+    "full-weight-checker": [
+        Case(
+            "test_qwen3_moe_weight_checker.py",
+            A5_8,
+            extra_args="--full-model",
+            env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7", "VIME_ACCELERATOR": "npu"},
+            timeout_in_minutes=360,
         ),
     ],
     "nightly": [],

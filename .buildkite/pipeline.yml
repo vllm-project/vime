@@ -299,6 +299,8 @@ steps:
             value: vllm-config
           - label: "run-ci-megatron — up to 8 GPU"
             value: megatron
+          - label: "run-ci-full-weight-checker — 8 GPU, Qwen3-30B-A3B"
+            value: full-weight-checker
           - label: "run-ci-vime-customized — 1–8 GPU, 5 tests"
             value: vime-customized
           - label: "run-ci-precision — 8 GPU, 1 test"
