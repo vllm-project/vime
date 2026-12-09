@@ -40,9 +40,8 @@ async def local_search(
         search_url: URL of the local retrieval server (e.g., "http://127.0.0.1:8000/retrieve")
         query: Search query string
         top_k: Number of results to retrieve
-        timeout: Request timeout in seconds (default: 60)
-        proxy: Proxy URL if needed (not used for local retrieval, kept for API compatibility)
-        snippet_only: If True, only return snippet (kept for API compatibility with google_search)
+        timeout: Request timeout in seconds (default: 1200)
+        proxy: Optional proxy URL
 
     Returns:
         List of dictionaries with format: [{"document": {"contents": '"<title>"\n<text>'}}]
@@ -58,40 +57,16 @@ async def local_search(
     # Send async request to local retrieval server
     timeout_obj = aiohttp.ClientTimeout(total=timeout)
     session_kwargs = {}
-    # Note: proxy parameter is kept for API compatibility but typically not needed for local server
     if proxy:
         session_kwargs["proxy"] = proxy
 
-    try:
-        async with aiohttp.ClientSession(**session_kwargs) as session:
-            async with session.post(search_url, json=payload, timeout=timeout_obj) as resp:
-                resp.raise_for_status()
-                result = await resp.json()
-    except Exception as e:
-        print(f"Error calling local search engine at {search_url}: {repr(e)}")
-        return []
+    async with aiohttp.ClientSession(**session_kwargs) as session:
+        async with session.post(search_url, json=payload, timeout=timeout_obj) as resp:
+            resp.raise_for_status()
+            result = await resp.json()
 
-    # Parse retrieval results
-    # Format from retrieval_server.py: {"result": [[{"document": {"id": "...", "contents": "..."}}]]}
-    retrieval_results = result.get("result", [[]])[0]
-    # Format to match google_search_server.py output
-    # Google format: [{"document": {"contents": '"<title>"\n<context>'}}]
-    contexts = []
-
-    for item in retrieval_results:
-        # Extract contents from retrieval result
-        # retrieval_server returns: {"document": {"id": "...", "contents": '"Title"\nText...'}}
-        if isinstance(item, dict):
-            # Access the document dict first, then get contents
-            content = item.get("contents", "")
-
-            if content:
-                # The contents are already in the correct format: '"Title"\nText content...'
-                # Just pass through as-is to match google_search format
-                contexts.append({"document": {"contents": content}})
-            else:
-                # Empty content case - provide default values
-                contexts.append({"document": {"contents": '"No title."\nNo snippet available.'}})
-
-    # If no results found, return empty list (consistent with google_search_server.py)
-    return contexts
+    # return_scores=False returns plain corpus documents for each query.
+    retrieval_results = result["result"]
+    if len(retrieval_results) != 1:
+        raise ValueError("Expected retrieval results for exactly one query")
+    return [{"document": {"contents": item["contents"]}} for item in retrieval_results[0]]

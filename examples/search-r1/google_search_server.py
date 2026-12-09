@@ -53,7 +53,7 @@ async def fetch(session: aiohttp.ClientSession, url: str, semaphore: asyncio.Sem
         try:
             async with session.get(url, headers=headers) as response:
                 raw = await response.read()
-                detected = chardet.detect(raw)
+                detected = await asyncio.to_thread(chardet.detect, raw)
                 encoding = detected["encoding"] or "utf-8"
                 return raw.decode(encoding, errors="ignore")
         except (aiohttp.ClientError, asyncio.TimeoutError):

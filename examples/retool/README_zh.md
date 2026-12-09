@@ -9,6 +9,8 @@ Retool 示例提供了：
 - 与语言模型生成的集成
 - 工具使用的奖励计算
 
+执行器仅提供有限的代码检查和子进程资源限制；这些检查可以被绕过，不能隔离恶意代码。执行不可信代码需要独立的操作系统级沙箱，privileged NPU 容器不能视为安全沙箱。
+
 ## 文件说明
 - `generate_with_retool.py`：主生成函数，支持工具调用
 - `tool_sandbox.py`：工具执行与安全管理
@@ -99,6 +101,9 @@ bash examples/retool/retool_qwen3_4b_sft.sh
 ```
 
 ### 5. RL
+
+ReTool 自行渲染工具模板，需要未格式化的输入。启动脚本不启用 `--apply-chat-template`；若全局已启用该选项，在评估数据集配置中设置 `apply_chat_template: false`。输入支持纯文本或 user/assistant 消息列表，可包含一条开头的 system 消息。
+
 ```bash
 cd /root/vime
 MODEL_PATH=/path/to/retool-sft/hf \

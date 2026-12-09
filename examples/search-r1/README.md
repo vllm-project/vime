@@ -200,6 +200,8 @@ from the correctness reward. Set it to `0` to disable this component.
 - Set `"search_backend": "local"`
 - Configure `"local"` section with your local retrieval server URL
 - Start your local search server before running the training script
+- The server defaults to port `8000`; use `--port` to change it and update `search_url` accordingly.
+- Retrieval errors stop the rollout instead of being treated as empty search results.
 
 ```bash
 # Set paths

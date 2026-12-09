@@ -65,7 +65,6 @@ ROLLOUT_ARGS=(
    --prompt-data "${DATASET_PATH}/dapo-math-17k.jsonl"
    --input-key prompt
    --label-key label
-   --apply-chat-template
    --rollout-shuffle
    --reward-key score
    --num-rollout 200

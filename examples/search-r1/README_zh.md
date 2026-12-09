@@ -196,6 +196,8 @@ SEARCH_R1_CONFIGS = {
 - 设置 `"search_backend": "local"`
 - 在 `"local"` 部分配置本地检索服务器 URL
 - 在运行训练脚本之前启动本地搜索服务器
+- 服务默认使用 `8000` 端口；可通过 `--port` 修改，并同步更新 `search_url`。
+- 检索服务报错会中止 rollout，不再被当成正常的空搜索结果。
 
 ```bash
 # 设置路径

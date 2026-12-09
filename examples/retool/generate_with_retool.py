@@ -57,34 +57,40 @@ When you have the final answer, write it as: Answer: \boxed{your_answer}
 
 
 def format_conversation_with_tools(
-    prompt: str, tools: list[dict[str, Any]] = None, system_prompt: str = None, messages: list[dict[str, Any]] = None
+    prompt: str | list[dict[str, str]],
+    tools: list[dict[str, Any]] = None,
+    system_prompt: str = None,
+    messages: list[dict[str, str]] = None,
 ) -> str:
-    """Format conversation using Jinja2 template with tool support"""
-    template = Template(TOOL_TEMPLATE)
-
-    # Prepare messages
-    messages_to_render = []
-
-    # Always add system message - use provided one or default
-    if system_prompt:
-        system_content = system_prompt
+    """Render unformatted text or role-preserving messages once."""
+    if isinstance(prompt, str):
+        if "<|im_start|>" in prompt or "<|im_end|>" in prompt:
+            raise ValueError("ReTool expects unformatted prompts; disable --apply-chat-template")
+        conversation = [{"role": "user", "content": prompt}] if prompt else []
+    elif isinstance(prompt, list):
+        conversation = list(prompt)
     else:
-        system_content = "You are a helpful assistant that solves " "mathematical problems step by step."
-
-    messages_to_render.append({"role": "system", "content": system_content})
-
-    # Add user message if provided
-    if prompt:
-        messages_to_render.append({"role": "user", "content": prompt})
-
-    # Add assistant responses from previous turns if provided
+        raise TypeError("ReTool prompt must be text or a list of messages")
     if messages:
-        messages_to_render.extend(messages)
+        conversation.extend(messages)
 
-    # Render template
-    formatted_text = template.render(messages=messages_to_render, tools=tools or [])
+    for index, message in enumerate(conversation):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            raise ValueError("ReTool messages must contain text content")
+        if message.get("role") not in {"user", "assistant"} and not (index == 0 and message.get("role") == "system"):
+            raise ValueError("ReTool supports an optional leading system message, followed by user/assistant messages")
+    if conversation and conversation[0]["role"] == "system":
+        original_system = conversation.pop(0)["content"]
+        if system_prompt is None:
+            system_prompt = original_system
 
-    return formatted_text
+    system_content = (
+        system_prompt
+        if system_prompt is not None
+        else "You are a helpful assistant that solves mathematical problems step by step."
+    )
+    messages_to_render = [{"role": "system", "content": system_content}, *conversation]
+    return Template(TOOL_TEMPLATE).render(messages=messages_to_render, tools=tools or [])
 
 
 def postprocess_predictions(prediction: str):
@@ -104,12 +110,9 @@ def postprocess_predictions(prediction: str):
         try:
             import json
 
-            # Clean up the JSON string by removing newlines and extra
-            # whitespace
             json_str = tool_call_match.group(1)
-            # Replace newlines in string values with \n
-            json_str = json_str.replace("\n", "\\n")
-            tool_call_data = json.loads(json_str)
+            # Accept raw newlines in generated code without changing JSON formatting.
+            tool_call_data = json.loads(json_str, strict=False)
             tool_name = tool_call_data.get("name")
             arguments = tool_call_data.get("arguments", {})
 
@@ -174,7 +177,7 @@ async def execute_predictions(prediction: str) -> tuple[str, bool]:
 # resulting in invalid actions and reward=-1 every time.  The model now
 # completes its answer naturally; execute_predictions detects the
 # Answer: \boxed{...} pattern and sets done=True, ending the turn cleanly.
-_STOP_TAGS = ["</code>"]
+_STOP_TAGS = ["</code>", "</tool_call>"]
 
 
 async def generate(args, sample: Sample, sampling_params) -> Sample:
@@ -183,13 +186,7 @@ async def generate(args, sample: Sample, sampling_params) -> Sample:
     state = GenerateState(args)
     url = f"http://{args.vllm_router_ip}:{args.vllm_router_port}/inference/v1/generate"
 
-    raw_prompt = sample.prompt
-    if isinstance(raw_prompt, list):
-        raw_prompt = "".join(message.get("content", "") for message in raw_prompt)
-    if "<|im_start|>" in raw_prompt:
-        raw_prompt = re.sub(r"<\|im_start\|>(?:system|user|assistant)\n?", "", raw_prompt)
-        raw_prompt = raw_prompt.replace("<|im_end|>", "").strip()
-    sample.prompt = format_conversation_with_tools(prompt=raw_prompt, tools=tool_registry.get_tool_specs())
+    sample.prompt = format_conversation_with_tools(prompt=sample.prompt, tools=tool_registry.get_tool_specs())
     sample.tokens = state.tokenizer(sample.prompt, add_special_tokens=False)["input_ids"]
     sample.response = ""
     sample.response_length = 0
@@ -280,14 +277,6 @@ async def reward_func(args, sample, **kwargs):
     if sample.status == Sample.Status.TRUNCATED:
         return {"score": 0.0, "acc": False, "pred": ""}
 
-    # Build complete solution string.
-    # sample.prompt may be a list of message dicts; flatten to plain text.
-    if isinstance(sample.prompt, list):
-        prompt_str = "".join(m.get("content", "") for m in sample.prompt)
-    else:
-        prompt_str = sample.prompt
-    solution_str = prompt_str + sample.response
-
     # Get ground truth answer - label is a string, not a dict
     ground_truth = sample.label if sample.label is not None else ""
 
@@ -295,7 +284,7 @@ async def reward_func(args, sample, **kwargs):
     num_turns = getattr(sample, "tool_call_count", 0)
 
     # use \\boxed{...} answer
-    result = math_dapo_compute_score(solution_str, ground_truth, strict_box_verify=True)
+    result = math_dapo_compute_score(sample.response, ground_truth, strict_box_verify=True)
 
     # Reward shaping:
     #   Correct + no tools    → 1.0  (pure reasoning, best)

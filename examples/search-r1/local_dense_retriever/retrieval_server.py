@@ -18,9 +18,9 @@
 import argparse
 import json
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 import datasets
-import faiss
 import numpy as np
 import torch
 import uvicorn
@@ -217,6 +217,8 @@ class BM25Retriever(BaseRetriever):
 
 class DenseRetriever(BaseRetriever):
     def __init__(self, config):
+        import faiss
+
         super().__init__(config)
         self.index = faiss.read_index(self.index_path)
         if config.faiss_gpu:
@@ -337,6 +339,9 @@ class QueryRequest(BaseModel):
 
 
 app = FastAPI()
+# GPU FAISS resources must be created and used on a single calling thread.
+# CPU retrieval continues to use FastAPI's normal request threadpool.
+retrieval_executor = None
 
 
 @app.post("/retrieve")
@@ -368,26 +373,21 @@ def retrieve_endpoint(request: QueryRequest):
         request.topk = config.retrieval_topk  # fallback to default
 
     # Perform batch retrieval
-    tmp = retriever.batch_search(query_list=request.queries, num=request.topk, return_score=request.return_scores)
+    search_kwargs = dict(query_list=request.queries, num=request.topk, return_score=request.return_scores)
+    if retrieval_executor is None:
+        tmp = retriever.batch_search(**search_kwargs)
+    else:
+        tmp = retrieval_executor.submit(retriever.batch_search, **search_kwargs).result()
 
-    scores = []
-    try:
-        results, scores = tmp
-    except ValueError:
-        results = tmp
-
-    # Format response
-    resp = []
-    for i, single_result in enumerate(results):
-        if scores:
-            # If scores are returned, combine them with results
-            combined = []
-            for doc, score in zip(single_result, scores[i], strict=True):
-                combined.append({"document": doc, "score": score})
-            resp.append(combined)
-        else:
-            resp.append(single_result)
-    return {"result": resp}
+    if not request.return_scores:
+        return {"result": tmp}
+    results, scores = tmp
+    return {
+        "result": [
+            [{"document": doc, "score": score} for doc, score in zip(docs, query_scores, strict=True)]
+            for docs, query_scores in zip(results, scores, strict=True)
+        ]
+    }
 
 
 if __name__ == "__main__":
@@ -410,6 +410,7 @@ if __name__ == "__main__":
         "--retriever_model", type=str, default="intfloat/e5-base-v2", help="Path of the retriever model."
     )
     parser.add_argument("--faiss_gpu", action="store_true", help="Use GPU for computation")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP port for the retrieval server")
 
     args = parser.parse_args()
 
@@ -428,8 +429,13 @@ if __name__ == "__main__":
         retrieval_batch_size=512,
     )
 
-    # 2) Instantiate a global retriever so it is loaded once and reused.
-    retriever = get_retriever(config)
-
-    # 3) Launch the server. By default, it listens on http://127.0.0.1:8000
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    retrieval_executor = ThreadPoolExecutor(max_workers=1) if args.faiss_gpu else None
+    try:
+        if retrieval_executor is None:
+            retriever = get_retriever(config)
+        else:
+            retriever = retrieval_executor.submit(get_retriever, config).result()
+        uvicorn.run(app, host="0.0.0.0", port=args.port)
+    finally:
+        if retrieval_executor is not None:
+            retrieval_executor.shutdown()

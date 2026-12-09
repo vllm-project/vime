@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import random
 import re
 import string
 
@@ -144,11 +143,15 @@ def extract_information_blocks(text: str) -> list[str]:
     return [match.strip() for match in matches]
 
 
-def is_retrieval_correct(text: str, golden_answers: list[str]) -> bool:
+def is_retrieval_correct(text: str, golden_answers: list[str] | str) -> bool:
+    if isinstance(golden_answers, str):
+        golden_answers = [golden_answers]
+    normalized_answers = [normalize_answer(answer) for answer in golden_answers]
     seqs = extract_information_blocks(text)
     for seq in seqs:
-        for golden_answer in golden_answers:
-            if normalize_answer(golden_answer) in normalize_answer(seq):
+        normalized_seq = normalize_answer(seq)
+        for answer in normalized_answers:
+            if answer and answer in normalized_seq:
                 return True
     return False
 
@@ -181,14 +184,6 @@ def compute_score_em(
     if is_valid_format:
         retrieval_correct = is_retrieval_correct(solution_str, ground_truth["target"])
     answer = extract_solution(solution_str=solution_str)
-    do_print = random.randint(1, 64) == 1
-
-    if do_print:
-        print("--------------------------------")
-        print(f"Golden answers: {ground_truth['target']}")
-        print(f"Extracted answer: {answer}")
-        print(f"Solution string: {solution_str}")
-
     if answer is None:
         if is_valid_format:
             if retrieval_correct:

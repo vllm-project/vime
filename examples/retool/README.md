@@ -9,6 +9,8 @@ The retool example provides:
 - Integration with language model generation
 - Reward calculation for tool usage
 
+The interpreter provides limited code checks and subprocess resource limits. These checks can be bypassed and do not isolate malicious code. Run untrusted code in a separate OS sandbox; a privileged NPU container is not a security sandbox.
+
 ## Files
 - `generate_with_retool.py`: Main generation function with tool support
 - `tool_sandbox.py`: Tool execution and safety management
@@ -95,6 +97,9 @@ DATASET_PATH=/path/to/ReTool-SFT OUTPUT_DIR=/path/to/retool-sft \
 bash examples/retool/retool_qwen3_4b_sft.sh
 ```
 ### 5. RL
+
+ReTool renders its tool template and expects unformatted inputs. The launcher leaves `--apply-chat-template` disabled. For dataset-specific evaluation, set `apply_chat_template: false` if the global setting is enabled. Prompts can be plain text or user/assistant messages with an optional leading system message.
+
 ```
 cd /root/vime
 MODEL_PATH=/path/to/retool-sft/hf \

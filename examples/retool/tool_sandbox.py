@@ -1,8 +1,8 @@
 """
-Tool sandbox module for safe code execution and tool management.
+Python subprocess execution with code checks and resource limits.
 
 This module provides:
-- PythonSandbox: Safe Python code execution environment
+- PythonSandbox: Python code execution with checks and resource limits
 - ToolRegistry: Tool registration and execution management
 - Memory management utilities
 """
@@ -10,14 +10,34 @@ This module provides:
 import ast
 import asyncio
 import gc
+import logging
 import os
 import re
-import subprocess
+import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any
 
 import psutil
+
+logger = logging.getLogger(__name__)
+
+# Restrict builtin capabilities at execution time, without reserving these names
+# as ordinary variables or function parameters in generated code.
+_BLOCKED_BUILTINS = {
+    "eval",
+    "exec",
+    "open",
+    "input",
+    "compile",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+}
+_BLOCKED_MODULES = {"sys", "os", "subprocess", "shutil", "glob", "pathlib", "resource"}
 
 # Configuration for tool execution
 TOOL_CONFIGS = {
@@ -68,7 +88,7 @@ def aggressive_cleanup_memory():
 
             ctypes.CDLL(libc_path).malloc_trim(0)
             break
-        except OSError:
+        except (OSError, AttributeError):
             continue
 
 
@@ -98,6 +118,10 @@ class PythonSandbox:
     def __init__(self, timeout: int = 10, memory_limit: str = "100MB"):
         self.timeout = timeout
         self.memory_limit = memory_limit
+        match = re.fullmatch(r"([1-9]\d*)\s*(B|KB|MB|GB)", memory_limit.strip(), re.IGNORECASE)
+        if match is None:
+            raise ValueError("memory_limit must be a positive size such as '100MB' or '4GB'")
+        self.memory_limit_bytes = int(match[1]) * 1024 ** ("B", "KB", "MB", "GB").index(match[2].upper())
         self.allowed_modules = {
             "math",
             "random",
@@ -112,46 +136,7 @@ class PythonSandbox:
         }
 
     def _check_code_safety(self, code: str) -> tuple[bool, str]:
-        """Check code safety by scanning for dangerous patterns"""
-        # Check for dangerous operations
-        dangerous_patterns = [
-            r"import\s+os",
-            r"import\s+sys",
-            r"import\s+subprocess",
-            r"import\s+shutil",
-            r"import\s+glob",
-            r"import\s+pathlib",
-            r"__import__",
-            r"eval\s*\(",
-            r"exec\s*\(",
-            r"open\s*\(",
-            r"file\s*\(",
-            r"input\s*\(",
-            r"raw_input\s*\(",
-            r"compile\s*\(",
-            r"execfile\s*\(",
-            r"getattr\s*\(",
-            r"setattr\s*\(",
-            r"delattr\s*\(",
-            r"hasattr\s*\(",
-            r"globals\s*\(",
-            r"locals\s*\(",
-            r"vars\s*\(",
-            r"dir\s*\(",
-            r"type\s*\(",
-            r"isinstance\s*\(",
-            r"issubclass\s*\(",
-            r"super\s*\(",
-            r"property\s*\(",
-            r"staticmethod\s*\(",
-            r"classmethod\s*\(",
-            r"__\w+__",  # double underscore methods
-        ]
-
-        for pattern in dangerous_patterns:
-            if re.search(r"\b" + pattern, code, re.IGNORECASE):
-                return False, f"Code contains dangerous pattern: {pattern}"
-
+        """Validate imports and reject private runtime access."""
         try:
             tree = ast.parse(code)
         except SyntaxError as exc:
@@ -159,6 +144,15 @@ class PythonSandbox:
 
         all_imports = set()
         for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                if node.id.startswith("__"):
+                    return False, f"Reference to '{node.id}' is not allowed"
+            elif isinstance(node, ast.Attribute):
+                if node.attr.lstrip("_") in _BLOCKED_MODULES or node.attr.startswith("__"):
+                    return False, f"Access to '{node.attr}' is not allowed"
+            elif isinstance(node, ast.alias):
+                if node.name in _BLOCKED_BUILTINS or node.name in _BLOCKED_MODULES or node.name.startswith("_"):
+                    return False, f"Import of '{node.name}' is not allowed"
             if isinstance(node, ast.Import):
                 all_imports.update(alias.name.split(".")[0] for alias in node.names)
             elif isinstance(node, ast.ImportFrom):
@@ -170,7 +164,7 @@ class PythonSandbox:
             if imp not in self.allowed_modules:
                 return False, f"Import of '{imp}' is not allowed"
 
-        return True, "Code is safe"
+        return True, "Code passed checks"
 
     @contextmanager
     def _create_safe_environment(self):
@@ -214,99 +208,60 @@ class PythonSandbox:
         if not is_safe:
             return f"Error: {message}"
 
-        # Add necessary wrapper code with memory limits
-        # Properly indent the user code within the try block
-        # Handle indentation properly by adding 4 spaces to each line
-        indented_code = "\n".join("    " + line for line in code.split("\n"))
-
-        wrapped_code = f"""import sys
-import traceback
-from io import StringIO
-import resource
-
-# Set memory limit (4GB)
-try:
-    resource.setrlimit(resource.RLIMIT_AS, (4 * 1024 * 1024 * 1024, -1))
-except Exception:
-    pass
-
-# Redirect stdout and stderr
-old_stdout = sys.stdout
-old_stderr = sys.stderr
-stdout_capture = StringIO()
-stderr_capture = StringIO()
-sys.stdout = stdout_capture
-sys.stderr = stderr_capture
-
-try:
-    # User code
-{indented_code}
-
-    # Get output
-    stdout_output = stdout_capture.getvalue()
-    stderr_output = stderr_capture.getvalue()
-
-    # Restore standard output
-    sys.stdout = old_stdout
-    sys.stderr = old_stderr
-
-    # Return result
-    result = ""
-    if stdout_output:
-        result += f"Output:\\n{{stdout_output}}"
-    if stderr_output:
-        result += f"\\nErrors:\\n{{stderr_output}}"
-
-    print(result)
-
-except Exception as e:
-    # Restore standard output
-    sys.stdout = old_stdout
-    sys.stderr = old_stderr
-
-    # Return error information
-    error_msg = f"Error: {{str(e)}}\\nTraceback:\\n{{traceback.format_exc()}}"
-    print(error_msg)"""
+        # Keep wrapper imports out of the generated code's global namespace.
+        wrapped_code = (
+            "import builtins\nimport resource\n"
+            f"resource.setrlimit(resource.RLIMIT_AS, ({self.memory_limit_bytes}, {self.memory_limit_bytes}))\n"
+            f"allowed_builtins = {{name: value for name, value in vars(builtins).items() if name not in {sorted(_BLOCKED_BUILTINS)!r}}}\n"
+            f"exec(compile({code!r}, '<tool>', 'exec'), {{'__builtins__': allowed_builtins}})\n"
+        )
 
         with self._create_safe_environment() as (script_path, env, temp_dir):
             # Write code to file
             with open(script_path, "w") as f:
                 f.write(wrapped_code)
 
+            process = None
             try:
-                # Use subprocess to run code
-                process = subprocess.Popen(
-                    ["python3", script_path],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                process = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-u",
+                    script_path,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                     env=env,
                     cwd=temp_dir,
-                    text=True,
                 )
 
-                # Set timeout
                 try:
-                    stdout, stderr = process.communicate(timeout=self.timeout)
+                    stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self.timeout)
+                    stdout = stdout.decode(errors="replace").strip()
+                    stderr = stderr.decode(errors="replace").strip()
 
                     if process.returncode == 0:
-                        result = stdout.strip()
+                        result = f"Output:\n{stdout}" if stdout else ""
+                        if stderr:
+                            result += f"\nErrors:\n{stderr}"
                     else:
                         result = f"Error: Process exited with code {process.returncode}\n{stderr}"
 
-                except subprocess.TimeoutExpired:
-                    process.kill()
+                except asyncio.TimeoutError:
                     result = f"Error: Code execution timed out after {self.timeout} seconds"
-
-                # Explicitly release subprocess resources to reduce RSS
-                del process
 
             except Exception as e:
                 result = f"Error: Failed to execute code: {str(e)}"
+            finally:
+                if process is not None:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+                    await process.communicate()
 
             # Check memory usage after execution and cleanup if needed
             cleanup_message = check_and_cleanup_memory()
             if cleanup_message:
-                print(f"Memory cleanup: {cleanup_message}")
+                logger.debug("Memory cleanup: %s", cleanup_message)
 
             return result
 
@@ -330,7 +285,7 @@ class ToolRegistry:
                 "type": "function",
                 "function": {
                     "name": "code_interpreter",
-                    "description": "A tool for executing Python code in a safe sandbox environment.",
+                    "description": "Execute Python code in a subprocess with code checks and resource limits.",
                     "parameters": {
                         "type": "object",
                         "properties": {"code": {"type": "string", "description": "The Python code to execute"}},
