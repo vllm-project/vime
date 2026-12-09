@@ -226,6 +226,14 @@ RUN set -eux; \
     HOOK="$(python3 -c 'import glob, os, torch_memory_saver; print(glob.glob(os.path.join(os.path.dirname(os.path.dirname(torch_memory_saver.__file__)), "torch_memory_saver_hook_mode_preload*.so"))[0])')"; \
     LD_PRELOAD="${HOOK}" TMS_INIT_ENABLE=1 python3 -c 'import torch; print("hook + torch ok:", torch.__version__)'
 
+# Register z3_solver's lib directory with ldconfig so tilelang/tvm (imported by
+# mamba_ssm via megatron.training) resolves libz3.so.4.15 at runtime.
+RUN set -eux; \
+    Z3_LIB="$(find /opt/venv -name 'libz3.so.*' -print -quit || true)"; \
+    if [ -n "${Z3_LIB}" ]; then \
+        dirname "${Z3_LIB}" > /etc/ld.so.conf.d/vime-z3.conf && ldconfig; \
+    fi
+
 # Primus exports NVTE_FLASH_ATTN=0 and NVTE_FUSED_ATTN=1; Transformer Engine reads
 # them via int(os.getenv(name, "1")), so clear them in the container entrypoint.
 RUN printf '%s\n' \
