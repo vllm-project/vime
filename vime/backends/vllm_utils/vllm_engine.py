@@ -88,6 +88,10 @@ def _build_subprocess_env(server_args_dict: dict[str, Any]) -> dict[str, str]:
     )
     env.setdefault("VLLM_SERVER_DEV_MODE", "1")
     env["VLLM_USE_V2_MODEL_RUNNER"] = "1"
+    host_ip_for_vllm = (server_args_dict.get("host") or get_host_info()[1]).strip("[]")
+    if host_ip_for_vllm and not host_ip_for_vllm.startswith("127."):
+        env["VLLM_HOST_IP"] = host_ip_for_vllm
+        env["VIME_HOST_IP"] = host_ip_for_vllm
     if getattr(args, "vllm_enable_deterministic_inference", False):
         env["VLLM_BATCH_INVARIANT"] = "1"
     if getattr(args, "colocate", False):
@@ -789,7 +793,8 @@ def _compute_server_args(
             **ec_transfer_override,
         }
 
-    if args.use_rollout_routing_replay:
+    aux_override = (vllm_overrides or {}).get("aux_output_config") or {}
+    if args.use_rollout_routing_replay and aux_override.get("enable_return_routed_experts", True):
         kwargs["enable_return_routed_experts"] = True
     if getattr(args, "rollout_top_p", 1.0) != 1.0:
         kwargs["return_sampling_mask"] = True

@@ -135,7 +135,13 @@ def start_rollout_servers(args, pg) -> tuple[dict[str, Any], list[Any]]:
             server_groups = []
             init_handles = []
             for group_config in model_config.server_groups:
-                group = placement.create(group_config, router_ip, router_port)
+                group = placement.create(
+                    group_config,
+                    router_ip,
+                    router_port,
+                    model_name=model_config.name,
+                    update_weights=bool(model_config.update_weights),
+                )
                 handles, port_cursors = group.start_engines(port_cursors)
                 init_handles.extend(handles)
                 server_groups.append(group)

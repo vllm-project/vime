@@ -1,4 +1,5 @@
 import logging
+import time
 
 import ray
 
@@ -44,18 +45,25 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 critic_model.clear_memory()
 
     # train loop.
+    step_logger = logging.getLogger(__name__)
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         if args.eval_interval is not None and rollout_id == 0 and not args.skip_eval_before_train:
             ray.get(rollout_manager.eval.remote(rollout_id))
 
+        t_step_start = time.perf_counter()
+        t0 = time.perf_counter()
         rollout_data_ref = ray.get(rollout_manager.generate.remote(rollout_id))
+        t_generate = time.perf_counter() - t0
 
+        t0 = time.perf_counter()
         if args.offload_rollout:
             ray.get(rollout_manager.offload.remote())
+        t_offload_rollout = time.perf_counter() - t0
 
         if release_train:
             actor_model.create()
 
+        t0 = time.perf_counter()
         actor_trains = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
         if args.use_critic:
             value_refs = critic_model.async_train(rollout_id, rollout_data_ref)
@@ -65,10 +73,13 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 ray.get(value_refs)
         else:
             ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+        t_learner = time.perf_counter() - t0
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
+        t0 = time.perf_counter()
         ray.get(rollout_manager.training_completed.remote(rollout_id))
+        t_release = time.perf_counter() - t0
 
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         if release_train or should_run_periodic_action(
@@ -83,17 +94,37 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 actor_trains=actor_trains,
             )
 
+        t0 = time.perf_counter()
         offload_train(actor_trains)
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
+        t_onload_weights = time.perf_counter() - t0
+
+        t0 = time.perf_counter()
         actor_model.update_weights()
+        t_weight_sync = time.perf_counter() - t0
+
         # Final evaluation uses the synchronized engines directly. Keep training
         # producers paused when no later rollout will consume their new work.
+        t0 = time.perf_counter()
         if rollout_id + 1 < args.num_rollout:
             ray.get(rollout_manager.resume_rollout_admission.remote(was_paused))
 
         if args.offload_rollout:
             ray.get(rollout_manager.onload_kv.remote())
+        t_onload_kv = time.perf_counter() - t0
+        t_step_total = time.perf_counter() - t_step_start
+        step_logger.info(
+            "BENCH_STEP rollout=%s step_s=%.4f t_generate=%.4f t_learner=%.4f t_weight_sync=%.4f "
+            "t_release=%.4f t_lifecycle=%.4f",
+            rollout_id,
+            t_step_total,
+            t_generate,
+            t_learner,
+            t_weight_sync,
+            t_release,
+            t_offload_rollout + t_onload_weights + t_onload_kv,
+        )
 
         if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
             ray.get(rollout_manager.eval.remote(rollout_id))

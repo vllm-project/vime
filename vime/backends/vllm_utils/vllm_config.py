@@ -156,6 +156,7 @@ class VllmConfig:
     """
 
     models: list[ModelConfig]
+    distillation: object | None = None
 
     @staticmethod
     def from_yaml(path: str) -> "VllmConfig":
@@ -180,7 +181,13 @@ class VllmConfig:
                     update_weights=m.get("update_weights"),
                 )
             )
-        return VllmConfig(models=models)
+        distillation = None
+        if "distillation" in data and data["distillation"] is not None:
+            from vime.rollout.distillation import DistillationConfig
+
+            distillation = DistillationConfig(**data["distillation"])
+            distillation.explicit_fields = frozenset(data["distillation"])
+        return VllmConfig(models=models, distillation=distillation)
 
     @staticmethod
     def from_prefill_num_servers(args) -> "VllmConfig":

@@ -33,7 +33,20 @@ RAY_DEFAULT_ENV_VARS = {
 
 
 def add_default_ray_env_vars(env_vars: dict[str, str] | None = None) -> dict[str, str]:
-    return RAY_DEFAULT_ENV_VARS | (env_vars or {})
+    inherited = {
+        key: os.environ[key]
+        for key in (
+            "MC_METADATA_HTTP_TOKEN",
+            "MOONCAKE_AUX_CONFIG_PATH",
+            "RAY_AUTH_TOKEN",
+            "GLOO_SOCKET_IFNAME",
+            "NCCL_SOCKET_IFNAME",
+            "TP_SOCKET_IFNAME",
+            "AUX_MONOLITHIC_BASELINE",
+        )
+        if os.environ.get(key)
+    }
+    return RAY_DEFAULT_ENV_VARS | inherited | (env_vars or {})
 
 
 def ray_noset_visible_devices(env_vars=os.environ):

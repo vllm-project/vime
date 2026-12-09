@@ -439,6 +439,12 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--rollout-ignore-eos",
+                action="store_true",
+                default=False,
+                help="Whether to ignore EOS during rollout generation so every sample generates max_new_tokens.",
+            )
+            parser.add_argument(
                 "--rollout-stop",
                 type=str,
                 nargs="+",
@@ -1284,6 +1290,18 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             any estimator (GRPO, PPO, etc.) by adding a KL penalty to advantages.
             """
             parser.add_argument(
+                "--opd-teacher-parallelism",
+                choices=["sequential", "auto"],
+                default=None,
+                help="Teacher scheduling override for the distillation block in --vllm-config.",
+            )
+            parser.add_argument(
+                "--opd-rollout-schedule",
+                choices=["batch", "pipeline"],
+                default=None,
+                help="Batch scoring or overlap with accepted student samples on disjoint GPUs.",
+            )
+            parser.add_argument(
                 "--use-opd",
                 action="store_true",
                 default=False,
@@ -2057,10 +2075,12 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
 
 def vime_validate_args(args):
+    from vime.rollout.distillation import configure_distillation
     from vime.utils.ppo_utils import get_pg_loss_type
     from vime.utils.score_centering import validate_score_centering_args
 
     args = copy.deepcopy(args)
+    configure_distillation(args)
     if getattr(args, "rollout_cleanup_timeout", 60) <= 0:
         raise ValueError("--rollout-cleanup-timeout must be positive")
     get_pg_loss_type(args)

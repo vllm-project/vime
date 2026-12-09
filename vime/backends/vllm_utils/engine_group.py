@@ -454,6 +454,8 @@ class ServerGroupPlacement:
         router_port: int | None,
         *,
         overrides_extra: dict | None = None,
+        model_name: str | None = None,
+        update_weights: bool = True,
     ) -> ServerGroup:
         gpus_per_engine = group_config.num_gpus_per_engine
         assert gpus_per_engine is not None, "ModelConfig.resolve() must set num_gpus_per_engine before deployment"
@@ -468,6 +470,23 @@ class ServerGroupPlacement:
                 overrides.setdefault(key, value)
         if self.args.offload_rollout and not needs_offload:
             overrides.setdefault("enable_sleep_mode", False)
+        distill_cfg = getattr(self.args, "distillation", None)
+        if (
+            distill_cfg is not None
+            and not update_weights
+            and model_name in (getattr(self.args, "opd_teacher_model_names", None) or [])
+            and group_config.worker_type not in ("encoder", "placeholder")
+            and distill_cfg.uses_aux_objects
+        ):
+            overrides.setdefault("enable_prefix_caching", True)
+            overrides.setdefault("prefix_caching_hash_algo", "sha256")
+            aux_cfg = dict(overrides.get("aux_output_config") or {})
+            aux_cfg["enable_return_hidden_states"] = True
+            aux_cfg.setdefault("enable_return_routed_experts", False)
+            aux_cfg.setdefault("object_key_prefix", distill_cfg.key_prefixes[model_name])
+            aux_cfg.setdefault("object_store", distill_cfg.object_store)
+            aux_cfg.setdefault("object_store_extra_config", distill_cfg.resolved_store_extra_config())
+            overrides["aux_output_config"] = aux_cfg
         logger.info(
             f"Engine group '{group_config.worker_type}' gpu_offset={self.gpu_offset} "
             f"(abs={group_abs_start}): needs_offload={needs_offload}"

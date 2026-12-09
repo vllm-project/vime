@@ -144,6 +144,11 @@ class RolloutManager:
             ).remote()
         )
         self.rollout_id = -1
+        self.teacher_scorer = None
+        if getattr(self.args, "distillation", None):
+            from vime.rollout.distillation import TeacherScorer
+
+            self.teacher_scorer = TeacherScorer(self.args)
         if self.recovery is not None:
             self.recovery.source_state = self._source_state()
             self.recovery.persist()
@@ -182,6 +187,8 @@ class RolloutManager:
         # The driver disposes serving separately, even when a custom source
         # fails here. Managers close only resources they own, never borrowed ones.
         with Cleanup(getattr(self.args, "rollout_cleanup_timeout", 60) if timeout is None else timeout) as cleanup:
+            if self.teacher_scorer is not None:
+                cleanup.run("release pending teacher outputs", self.teacher_scorer.release_all)
             if close := getattr(self.data_source, "close", None):
                 cleanup.run("close rollout data source", close)
             if self.recovery is not None:
@@ -241,6 +248,8 @@ class RolloutManager:
         # workers keep their original rollout configuration; recovery keeps its
         # own storage configuration and checkpoint boundary.
         self.batch_builder.args = self.args
+        if self.teacher_scorer is not None:
+            self.teacher_scorer.args = self.args
         self.rollout_engine_lock = deployment.engine_lock
         self.training_weight_version = weight_version
         return resume
@@ -371,7 +380,22 @@ class RolloutManager:
             if self.args.rollout_data_transport == "straw":
                 self.batch_builder.raw_ref = batch.raw
         else:
-            data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+            pipeline = self.teacher_scorer is not None and self.args.distillation.schedule == "pipeline"
+            try:
+                if pipeline:
+                    self.args.opd_sample_ready = self.teacher_scorer.start_pipeline(rollout_id)
+                data, metrics = self._get_rollout_data(rollout_id=rollout_id)
+                if self.teacher_scorer is not None:
+                    if pipeline:
+                        self.teacher_scorer.finish_pipeline(rollout_id, data)
+                    else:
+                        self.teacher_scorer.score(rollout_id, data)
+            except BaseException:
+                if self.teacher_scorer is not None:
+                    self.teacher_scorer.abort_pipeline(rollout_id)
+                raise
+            finally:
+                self.args.opd_sample_ready = None
             save_debug_rollout_data(
                 self.args.save_debug_rollout_data,
                 data,
@@ -395,6 +419,8 @@ class RolloutManager:
         )
         if self.args.debug_rollout_only:
             # if debug rollout only, we don't convert samples to train data and directly return
+            if self.teacher_scorer is not None:
+                self.teacher_scorer.release(rollout_id)
             return
         cached = self.batch_builder.begin(
             data, replay=self.recovery is not None and rollout_id in self.recovery.batches
@@ -446,8 +472,15 @@ class RolloutManager:
                 if not was_paused:
                     consumer.resume()
 
+    def release_teacher_outputs(self, rollout_id):
+        return self.teacher_scorer.release(rollout_id) if self.teacher_scorer is not None else 0
+
     def training_completed(self, rollout_id):
-        self.batch_builder.training_completed(rollout_id)
+        try:
+            self.batch_builder.training_completed(rollout_id)
+        finally:
+            if self.teacher_scorer is not None:
+                self.teacher_scorer.release(rollout_id)
 
     def load(self, rollout_id=None):
         from vime.data.checkpoint import SourceRestore

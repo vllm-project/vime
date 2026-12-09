@@ -42,40 +42,40 @@ def is_port_available(port):
 def get_host_info():
     hostname = socket.gethostname()
 
-    if env_overwrite_local_ip := os.getenv(VIME_HOST_IP_ENV, None):
+    if env_overwrite_local_ip := (os.getenv(VIME_HOST_IP_ENV) or os.getenv("VLLM_HOST_IP")):
         return hostname, env_overwrite_local_ip
 
     def _is_loopback(ip):
         return ip.startswith("127.") or ip == "::1"
 
-    def _resolve_ip(family, test_target_ip):
-        """
-        Attempt to get the local LAN IP for the specific family (IPv4/IPv6).
-        Strategy: UDP Probe (Preferred) -> Hostname Resolution (Fallback) -> None
-        """
+    try:
+        import ray
 
-        # Strategy 1: UDP Connect Probe (Most accurate, relies on routing table)
-        # Useful when the machine has a default gateway or internet access.
+        if ray.is_initialized():
+            ray_ip = ray.util.get_node_ip_address()
+            if ray_ip and not _is_loopback(ray_ip):
+                return hostname, ray_ip
+    except Exception:
+        pass
+
+    def _resolve_ip(family, test_target_ip):
+        """Attempt to get the local cluster LAN IP for the specific family (IPv4/IPv6).
+
+        Prefer /etc/hosts hostname resolution on multi-homed cluster nodes before WAN UDP probe.
+        """
         try:
-            with socket.socket(family, socket.SOCK_DGRAM) as s:
-                # The IP doesn't need to be reachable, but the routing table must exist.
-                s.connect((test_target_ip, 80))
-                ip = s.getsockname()[0]
+            infos = socket.getaddrinfo(hostname, None, family=family, type=socket.SOCK_STREAM)
+            for info in infos:
+                ip = info[4][0]
                 if not _is_loopback(ip):
                     return ip
         except Exception:
-            pass  # Route unreachable or network error, move to next strategy.
+            pass
 
-        # Strategy 2: Hostname Resolution (Fallback for offline clusters)
-        # Useful for offline environments where UDP connect fails but /etc/hosts is configured.
         try:
-            # getaddrinfo allows specifying the family (AF_INET or AF_INET6)
-            # Result format: [(family, type, proto, canonname, sockaddr), ...]
-            infos = socket.getaddrinfo(hostname, None, family=family, type=socket.SOCK_STREAM)
-
-            for info in infos:
-                ip = info[4][0]  # The first element of sockaddr is the IP
-                # Must filter out loopback addresses to avoid "127.0.0.1" issues
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((test_target_ip, 80))
+                ip = s.getsockname()[0]
                 if not _is_loopback(ip):
                     return ip
         except Exception:

@@ -173,6 +173,7 @@ class GenerateState(metaclass=SingletonMeta):
             stop=args.rollout_stop,
             stop_token_ids=args.rollout_stop_token_ids,
             skip_special_tokens=args.rollout_skip_special_tokens,
+            ignore_eos=getattr(args, "rollout_ignore_eos", False),
             no_stop_trim=True,
             spaces_between_special_tokens=False,
         )
@@ -249,6 +250,8 @@ def _build_inference_sampling_params(sampling_params: dict[str, Any], logprobs: 
         sp["skip_special_tokens"] = bool(sampling_params["skip_special_tokens"])
     if sampling_params.get("spaces_between_special_tokens") is not None:
         sp["spaces_between_special_tokens"] = bool(sampling_params["spaces_between_special_tokens"])
+    if sampling_params.get("ignore_eos"):
+        sp["ignore_eos"] = True
     return sp
 
 
@@ -883,6 +886,8 @@ async def generate_rollout_async(
                 if args.rollout_data_transport == "straw" and not keep_all_samples:
                     group = await publish_rollout_async(group, args, rollout_id, group=True, controller=controller)
                 data.append(group)
+                if (ready_callback := getattr(args, "opd_sample_ready", None)) is not None:
+                    await ready_callback(group)
                 pbar.update(args.n_samples_per_prompt)
 
     pbar.close()

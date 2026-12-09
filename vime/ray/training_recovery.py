@@ -128,6 +128,7 @@ def retained_rollout_configuration(args):
         "vllm_router_ip",
         "vllm_router_port",
         "vllm_model_routers",
+        "opd_sample_ready",
         "distributed_init_method",
         "master_addr",
         "master_port",
