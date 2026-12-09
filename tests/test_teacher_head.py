@@ -170,3 +170,14 @@ def test_hidden_prefetch_validates_execution_even_without_head_prefetch(override
     validate_teacher_head_options(SimpleNamespace(**(args | dict(allgather_cp=True))))
     with pytest.raises(ValueError):
         validate_teacher_head_options(SimpleNamespace(**(args | override)))
+
+
+def test_find_lm_head_supports_head_weight(tmp_path):
+    from vime.backends.megatron_utils.teacher_head import find_lm_head
+
+    ckpt = tmp_path / "dsv41"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text('{"tie_word_embeddings": false}')
+    save_file({"head.weight": torch.zeros(5, 3, dtype=torch.bfloat16)}, str(ckpt / "model.safetensors"))
+    path, name = find_lm_head(ckpt)
+    assert path == ckpt / "model.safetensors" and name == "head.weight"

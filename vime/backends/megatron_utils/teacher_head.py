@@ -24,11 +24,13 @@ def find_lm_head(checkpoint, output_weight_name=None):
             (
                 "lm_head.weight",
                 "language_model.lm_head.weight",
+                "head.weight",
                 "model.embed_tokens.weight",
                 "language_model.model.embed_tokens.weight",
+                "embed.weight",
             )
             if tied
-            else ("lm_head.weight", "language_model.lm_head.weight")
+            else ("lm_head.weight", "language_model.lm_head.weight", "head.weight")
         )
     )
     index = root / "model.safetensors.index.json"
