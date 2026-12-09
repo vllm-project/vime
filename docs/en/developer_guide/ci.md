@@ -26,6 +26,7 @@ After the CPU steps pass, the Buildkite build exposes a block step named
 - `short`
 - `vllm-config`
 - `megatron`
+- `full-weight-checker` (48-layer Qwen3-30B-A3B on eight GPUs)
 - `vime-customized`
 - `precision`
 - `ckpt`

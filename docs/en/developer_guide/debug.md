@@ -109,7 +109,9 @@ Use the CUDA environment from `docker/Dockerfile` or follow the [Ascend NPU setu
 - CUDA: `vime.backends.vllm_utils.cuda_weight_checker_worker.CudaWeightCheckerWorker`
 - Ascend: `vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker`
 
-Run `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_ep2_weight_checker.py` on three CUDA GPUs, or set `VIME_ACCELERATOR=npu` for Ascend. The shared test runs the worker protocol check and uses two Megatron EP ranks and one rollout device to verify the first weight update and one training step, both with the checker enabled and with default startup.
+Run `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py` on three CUDA GPUs, or set `VIME_ACCELERATOR=npu` for Ascend. The shared test runs the worker protocol check and uses two Megatron EP ranks and one rollout device. It covers the first weight update and one training step with the checker enabled and with default startup. It also changes one serving checkpoint weight to verify that a mismatch is reported before generation or training starts.
+
+For the full 48-layer Qwen3-30B-A3B test, set `VIME_TEST_WEIGHT_CHECKER_MODEL` to a local unquantized checkpoint directory and run `python -m pytest -s tests/test_qwen3_moe_weight_checker.py::test_full_layer_first_weight_update` with the same accelerator setting. This test uses eight devices, four for Megatron training and four for a single vLLM rollout engine. It checks rank coverage, successful weight verification, and the first training step.
 
 Use `--weight-checker-timeout 1800` for a longer per-phase and HTTP timeout on large models. The default is 300 seconds. The phase wait includes Ray scheduling and result delivery, so a request using the full HTTP budget may exceed the phase deadline. A comparison mismatch, invalid response, missing rank, changed engine, or timeout fails startup and keeps rollout admission paused. A timed-out remote operation can still be running, so recovery must establish a stable serving state and install complete weights before generation resumes.
 

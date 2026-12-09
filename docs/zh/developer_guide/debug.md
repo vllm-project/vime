@@ -107,7 +107,9 @@ CUDA 环境使用 `docker/Dockerfile`，Ascend 环境请参阅 [Ascend NPU 环�
 - CUDA 使用 `vime.backends.vllm_utils.cuda_weight_checker_worker.CudaWeightCheckerWorker`。
 - Ascend 使用 `vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker`。
 
-在三张 CUDA GPU 上运行 `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_ep2_weight_checker.py`，Ascend 使用 `VIME_ACCELERATOR=npu`。共享用例先检查 worker 协议，再以两卡 Megatron EP2 训练和一卡 rollout 分别验证开启校验及默认启动时的首次供权和一个训练步。
+在三张 CUDA GPU 上运行 `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py`，Ascend 使用 `VIME_ACCELERATOR=npu`。共享用例先检查 worker 协议，再以两卡 Megatron EP2 训练和一卡 rollout 分别验证开启校验及默认启动时的首次供权和一个训练步。另有一个用例修改推理存档中的一项权重，检查发现差异后会报告对应参数，并阻止生成和训练。
+
+验证完整 48 层 Qwen3-30B-A3B 时，将 `VIME_TEST_WEIGHT_CHECKER_MODEL` 设为本地未量化权重目录，使用同样的设备设置运行 `python -m pytest -s tests/test_qwen3_moe_weight_checker.py::test_full_layer_first_weight_update`。该用例使用四张卡训练和四张卡启动一个 rollout 引擎，验证四个推理 rank 的权重校验覆盖及首个训练步。
 
 大模型可使用 `--weight-checker-timeout 1800` 延长单个检查阶段及 HTTP 请求的超时，默认值为 300 秒。阶段的等待时间包含 Ray 调度和结果返回，请求耗尽其 HTTP 预算时整个阶段可能已超时。比较不一致、响应异常、rank 缺失、引擎变化或超时会使启动失败，并保持 rollout admission 暂停。超时后远端操作可能仍在执行，恢复流程需要先建立稳定的 serving 状态，再完整安装权重并恢复生成。
 

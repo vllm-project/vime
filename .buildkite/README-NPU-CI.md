@@ -19,6 +19,7 @@ PR builds run in this order:
 The gate offers:
 
 - **`smk`** — runs the smoke suite, including Qwen3-4B on A3 and A5.
+- **`full-weight-checker`** — verifies the first full weight update and training step for the 48-layer Qwen3-30B-A3B on eight A5 NPUs.
 - **`image-build`** — includes `smk` and builds the current commit for each
   required hardware variant.
 - **`nightly`** — selects the nightly suite (currently empty).
