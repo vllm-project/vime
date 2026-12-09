@@ -82,7 +82,7 @@ class Qwen3VLModel(MegatronModule):
     def _inject_vision_embeddings(self, input_ids, pixel_values, pixel_values_videos, image_grid_thw, video_grid_thw):
         embeddings = self.language_model.embedding(input_ids=input_ids, position_ids=None).transpose(0, 1).clone()
         visual_mask = torch.zeros_like(input_ids, dtype=torch.bool)
-        positions, deepstack = [], []
+        masks, deepstack = [], []
         for values, grids, token_id in (
             (pixel_values, image_grid_thw, self.image_token_id),
             (pixel_values_videos, video_grid_thw, self.video_token_id),
@@ -103,16 +103,28 @@ class Qwen3VLModel(MegatronModule):
                 raise ValueError("Qwen3-VL token/features count mismatch")
             embeddings[mask] = features.to(embeddings)
             visual_mask |= mask
-            positions.append(mask.flatten().nonzero(as_tuple=False).flatten())
+            masks.append(mask)
             deepstack.append(layer_features)
 
         deepstack_features = None
         if deepstack:
-            # Images and videos are encoded separately but can interleave in a sample.
-            order = torch.cat(positions).argsort()
-            deepstack_features = [
-                torch.cat(features)[order].to(embeddings) for features in zip(*deepstack, strict=True)
-            ]
+            if len(deepstack) == 1:
+                deepstack_features = [features.to(embeddings) for features in deepstack[0]]
+            else:
+                # Images and videos are encoded separately but can interleave in a sample.
+                positions = [mask.flatten().nonzero(as_tuple=False).flatten() for mask in masks]
+                order = torch.cat(positions).argsort()
+                deepstack_features = [
+                    torch.cat(features)[order].to(embeddings) for features in zip(*deepstack, strict=True)
+                ]
+        elif torch.is_grad_enabled():
+            # Text-only microbatches must mark every trainable vision parameter
+            # ready for Megatron's overlapped DP reduction, including the last
+            # microbatch of a gradient-accumulation step.
+            zero = sum(
+                parameter.reshape(-1)[0] * 0 for parameter in self.model.visual.parameters() if parameter.requires_grad
+            )
+            embeddings = embeddings + zero
         embeddings = embeddings.transpose(0, 1).contiguous()
         if self.config.sequence_parallel:
             embeddings = tensor_parallel.scatter_to_sequence_parallel_region(embeddings).contiguous()

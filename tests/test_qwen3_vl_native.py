@@ -146,6 +146,50 @@ def test_missing_vision_is_not_silently_treated_as_text(native):
         )
 
 
+@pytest.mark.parametrize("token_id", [10, 20])
+def test_vision_rejects_broadcasting_one_feature_to_multiple_tokens(native, token_id):
+    image = torch.ones(1, 2)
+    grid = torch.tensor([[1, 2, 2]])
+    with pytest.raises(ValueError, match="count mismatch"):
+        native.Qwen3VLModel._inject_vision_embeddings(
+            _injection_model(native),
+            torch.tensor([[token_id, token_id]]),
+            image if token_id == 10 else None,
+            image if token_id == 20 else None,
+            grid if token_id == 10 else None,
+            grid if token_id == 20 else None,
+        )
+
+
+def test_text_only_marks_trainable_vision_gradients_ready(native, hf_config):
+    config = SimpleNamespace(use_cpu_initialization=True, params_dtype=torch.float32, recompute_granularity=None)
+    vision = native._load_vision_model(hf_config, config)
+    # Frozen parameters must stay outside autograd; all remaining parameters
+    # must report zero gradients even though the vision forward is skipped.
+    next(vision.parameters()).requires_grad_(False)
+    model = _injection_model(native)
+    model.model.visual = vision
+    ready = set()
+    handles = [
+        parameter.register_hook(lambda grad, name=name: ready.add(name))
+        for name, parameter in vision.named_parameters()
+        if parameter.requires_grad
+    ]
+    embeddings, mask, deepstack = native.Qwen3VLModel._inject_vision_embeddings(
+        model, torch.tensor([[1, 2, 3]]), None, None, None, None
+    )
+    assert mask is None and deepstack is None
+    embeddings.sum().backward()
+    assert ready == {name for name, parameter in vision.named_parameters() if parameter.requires_grad}
+    for parameter in vision.parameters():
+        if parameter.requires_grad:
+            assert parameter.grad is not None and torch.count_nonzero(parameter.grad) == 0
+        else:
+            assert parameter.grad is None
+    for handle in handles:
+        handle.remove()
+
+
 def _vision_tp_worker(rank, rendezvous):
     from datetime import timedelta
     from unittest.mock import patch
