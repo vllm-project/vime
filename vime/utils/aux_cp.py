@@ -29,10 +29,11 @@ def load_cp_aux_batch(
     aux_objects_list: Sequence[Sequence[Sequence[Any] | tuple[str, int, int]] | None],
     *,
     field: str,
-    seq_lens: Sequence[int],
-    cp_rank: int,
-    cp_size: int,
+    seq_lens: Sequence[int] | None = None,
+    cp_rank: int = 0,
+    cp_size: int = 1,
     zigzag: bool = True,
+    token_ranges_list: Sequence[Sequence[tuple[int, int]]] | None = None,
     start_positions: Sequence[int] | None = None,
     expected_token_ids_list: Sequence[np.ndarray | torch.Tensor | Sequence[int]] | None = None,
     store: Any | None = None,
@@ -45,8 +46,6 @@ def load_cp_aux_batch(
     n = len(aux_objects_list)
     if n == 0:
         return []
-    if len(seq_lens) != n:
-        raise ValueError(f"seq_lens length ({len(seq_lens)}) != aux_objects_list length ({n})")
     starts = [int(s) for s in start_positions] if start_positions is not None else [0] * n
     if len(starts) != n:
         raise ValueError(f"start_positions length ({len(starts)}) != {n}")
@@ -59,21 +58,36 @@ def load_cp_aux_batch(
     )
 
     spans_list = [extract_token_aux_objects(ao) for ao in aux_objects_list]
-    ranges_list = [
-        [(s0 + a, s0 + b) for a, b in cp_token_ranges(int(sl), cp_rank, cp_size, zigzag=zigzag)]
-        for sl, s0 in zip(seq_lens, starts, strict=True)
-    ]
+    if token_ranges_list is not None:
+        if len(token_ranges_list) != n:
+            raise ValueError(f"token_ranges_list length ({len(token_ranges_list)}) != {n}")
+        ranges_list = [[(int(a), int(b)) for a, b in r] for r in token_ranges_list]
+    else:
+        if seq_lens is None or len(seq_lens) != n:
+            raise ValueError(
+                f"seq_lens length ({None if seq_lens is None else len(seq_lens)}) != aux_objects_list length ({n})"
+            )
+        ranges_list = [
+            [(s0 + a, s0 + b) for a, b in cp_token_ranges(int(sl), cp_rank, cp_size, zigzag=zigzag)]
+            for sl, s0 in zip(seq_lens, starts, strict=True)
+        ]
     resolved = store if store is not None else get_process_aux_object_store(object_store, object_store_extra_config)
     if field == "hidden_states":
-        results = read_aux_hidden_states_batch(resolved, spans_list, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list)
+        results = read_aux_hidden_states_batch(
+            resolved, spans_list, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list
+        )
     else:
-        raw = read_aux_spans_batch(resolved, spans_list, field=field, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list)
+        raw = read_aux_spans_batch(
+            resolved, spans_list, field=field, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list
+        )
         results = [(torch.from_numpy(np.ascontiguousarray(rows)), tids, pos) for rows, tids, pos, _ in raw]
 
     if expected_token_ids_list is not None:
         if len(expected_token_ids_list) != n:
             raise ValueError(f"expected_token_ids_list length ({len(expected_token_ids_list)}) != {n}")
-        for (_rows, row_tids, row_pos), global_ranges, s0, expected in zip(results, ranges_list, starts, expected_token_ids_list, strict=True):
+        for (_rows, row_tids, row_pos), global_ranges, s0, expected in zip(
+            results, ranges_list, starts, expected_token_ids_list, strict=True
+        ):
             full_tids = np.asarray(expected, dtype=np.int32).reshape(-1)
             exp_tids = np.concatenate([full_tids[a - s0 : b - s0] for a, b in global_ranges])
             exp_pos = np.concatenate([np.arange(a, b, dtype=np.int64) for a, b in global_ranges])

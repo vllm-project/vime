@@ -12,9 +12,7 @@ def test_excluded_response_has_no_remote_fetch_or_h2d():
     def resolver(payload):
         raise AssertionError("Excluded response must not fetch teacher states")
 
-    with TeacherHiddenPrefetch(
-        [[HiddenStateRequest(None, 10, ((0, 10),))]], "cpu", resolver=resolver
-    ) as step:
+    with TeacherHiddenPrefetch([[HiddenStateRequest(None, 10, ((0, 10),))]], "cpu", resolver=resolver) as step:
         assert step.begin(0) == [None]
         assert step.stats["fetched_bytes"] == step.stats["max_host_batch_bytes"] == 0
 
@@ -33,9 +31,7 @@ def test_prefetch_reads_only_one_batch_ahead_and_preserves_cp_row_order():
             second.set()
         return source + payload["id"]
 
-    with TeacherHiddenPrefetch(
-        [[_request(i)] for i in range(3)], "cpu", resolver=resolver
-    ) as step:
+    with TeacherHiddenPrefetch([[_request(i)] for i in range(3)], "cpu", resolver=resolver) as step:
         first = step.begin(0)[0]
         assert second.wait(2)
         assert loaded == [0, 1]
@@ -51,9 +47,7 @@ def test_empty_cp_partition_never_fetches_remote_object():
     def resolver(payload):
         raise AssertionError("Unneeded Mooncake fetch")
 
-    with TeacherHiddenPrefetch(
-        [[_request(0, ((0, 0), (0, 0)))]], "cpu", resolver=resolver
-    ) as step:
+    with TeacherHiddenPrefetch([[_request(0, ((0, 0), (0, 0)))]], "cpu", resolver=resolver) as step:
         tensor = step.begin(0)[0]
         assert tensor.shape == (0, 3)
         assert step.stats["fetched_bytes"] == 0

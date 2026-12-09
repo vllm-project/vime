@@ -34,9 +34,7 @@ def _init_group(rank, size, port):
 def _dense_reverse_kl(student_logits, teacher_logits, temperature):
     student_log_probs = F.log_softmax(student_logits / temperature, dim=-1)
     teacher_log_probs = F.log_softmax(teacher_logits / temperature, dim=-1)
-    return (
-        student_log_probs.exp() * (student_log_probs - teacher_log_probs)
-    ).sum(dim=-1) * temperature**2
+    return (student_log_probs.exp() * (student_log_probs - teacher_log_probs)).sum(dim=-1) * temperature**2
 
 
 def _dense_fused_linear_reverse_kl(
@@ -99,28 +97,16 @@ def test_sufficient_stats_merge_matches_dense_with_extreme_logits_and_empty_shar
         (torch.float32, 5e-5, 5e-5),
     ],
 )
-def test_torch_fused_linear_tp1_matches_dense_loss_and_weighted_gradients(
-    block_size, dtype, rtol, atol
-):
+def test_torch_fused_linear_tp1_matches_dense_loss_and_weighted_gradients(block_size, dtype, rtol, atol):
     generator = torch.Generator().manual_seed(1234)
     num_tokens, student_hidden_size, teacher_hidden_size = 7, 3, 5
     valid_vocab_size, padded_vocab_size = 7, 9
     temperature = 1.7
-    token_weights = torch.tensor(
-        [0.5, 0.0, 1.5, -0.25, 0.75, 2.0, 0.125], dtype=dtype
-    )
-    student_hidden = torch.randn(
-        num_tokens, student_hidden_size, generator=generator, dtype=dtype
-    )
-    teacher_hidden = torch.randn(
-        num_tokens, teacher_hidden_size, generator=generator, dtype=dtype
-    )
-    student_weight = torch.randn(
-        padded_vocab_size, student_hidden_size, generator=generator, dtype=dtype
-    )
-    teacher_weight = torch.randn(
-        padded_vocab_size, teacher_hidden_size, generator=generator, dtype=dtype
-    )
+    token_weights = torch.tensor([0.5, 0.0, 1.5, -0.25, 0.75, 2.0, 0.125], dtype=dtype)
+    student_hidden = torch.randn(num_tokens, student_hidden_size, generator=generator, dtype=dtype)
+    teacher_hidden = torch.randn(num_tokens, teacher_hidden_size, generator=generator, dtype=dtype)
+    student_weight = torch.randn(padded_vocab_size, student_hidden_size, generator=generator, dtype=dtype)
+    teacher_weight = torch.randn(padded_vocab_size, teacher_hidden_size, generator=generator, dtype=dtype)
     student_weight[valid_vocab_size:] = 1e4
     teacher_weight[valid_vocab_size:] = -1e4
 
@@ -153,12 +139,8 @@ def test_torch_fused_linear_tp1_matches_dense_loss_and_weighted_gradients(
     (expected * token_weights).sum().backward()
 
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
-    torch.testing.assert_close(
-        actual_hidden.grad, expected_hidden.grad, rtol=rtol, atol=atol
-    )
-    torch.testing.assert_close(
-        actual_weight.grad, expected_weight.grad, rtol=rtol, atol=atol
-    )
+    torch.testing.assert_close(actual_hidden.grad, expected_hidden.grad, rtol=rtol, atol=atol)
+    torch.testing.assert_close(actual_weight.grad, expected_weight.grad, rtol=rtol, atol=atol)
     torch.testing.assert_close(
         actual_weight.grad[valid_vocab_size:],
         torch.zeros_like(actual_weight.grad[valid_vocab_size:]),
@@ -207,13 +189,9 @@ def test_default_triton_implementation_rejects_cpu_tensors():
 
 def test_torch_fused_linear_tp1_passes_gradcheck():
     generator = torch.Generator().manual_seed(7)
-    student_hidden = torch.randn(
-        2, 2, generator=generator, dtype=torch.float64, requires_grad=True
-    )
+    student_hidden = torch.randn(2, 2, generator=generator, dtype=torch.float64, requires_grad=True)
     teacher_hidden = torch.randn(2, 3, generator=generator, dtype=torch.float64)
-    student_weight = torch.randn(
-        4, 2, generator=generator, dtype=torch.float64, requires_grad=True
-    )
+    student_weight = torch.randn(4, 2, generator=generator, dtype=torch.float64, requires_grad=True)
     teacher_weight = torch.randn(4, 3, generator=generator, dtype=torch.float64)
 
     def func(hidden, weight):
@@ -230,9 +208,7 @@ def test_torch_fused_linear_tp1_passes_gradcheck():
             implementation="torch",
         )
 
-    assert torch.autograd.gradcheck(
-        func, (student_hidden, student_weight), rtol=1e-5, atol=1e-6
-    )
+    assert torch.autograd.gradcheck(func, (student_hidden, student_weight), rtol=1e-5, atol=1e-6)
 
 
 def _torch_fused_linear_tp_worker(rank: int, world_size: int, master_port: int) -> None:
@@ -245,12 +221,8 @@ def _torch_fused_linear_tp_worker(rank: int, world_size: int, master_port: int) 
         valid_vocab_size, local_vocab_size = 5, 3
         temperature = 1.4
         token_weights = torch.tensor([0.25, 1.0, 0.0, 1.5, -0.5], dtype=torch.float64)
-        student_hidden_value = torch.randn(
-            num_tokens, student_hidden_size, generator=generator, dtype=torch.float64
-        )
-        teacher_hidden = torch.randn(
-            num_tokens, teacher_hidden_size, generator=generator, dtype=torch.float64
-        )
+        student_hidden_value = torch.randn(num_tokens, student_hidden_size, generator=generator, dtype=torch.float64)
+        teacher_hidden = torch.randn(num_tokens, teacher_hidden_size, generator=generator, dtype=torch.float64)
         full_student_weight = torch.randn(
             valid_vocab_size,
             student_hidden_size,
@@ -322,9 +294,7 @@ def _torch_fused_linear_tp_worker(rank: int, world_size: int, master_port: int) 
         summed_hidden_grad = local_student_hidden.grad.clone()
         dist.all_reduce(summed_hidden_grad)
         torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
-        torch.testing.assert_close(
-            summed_hidden_grad, expected_hidden.grad, rtol=1e-10, atol=1e-10
-        )
+        torch.testing.assert_close(summed_hidden_grad, expected_hidden.grad, rtol=1e-10, atol=1e-10)
         torch.testing.assert_close(
             local_student_weight.grad[:valid_local_vocab_size],
             expected_weight.grad[start:end],

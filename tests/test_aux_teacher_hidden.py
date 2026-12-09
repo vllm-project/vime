@@ -63,9 +63,7 @@ class InMemoryAuxStore:
 STORE_QUALNAME = f"{__name__}.InMemoryAuxStore"
 
 
-def _write_bf16_span(
-    writer, key: str, start: int, hidden_bf16: torch.Tensor, tokens: list[int]
-) -> None:
+def _write_bf16_span(writer, key: str, start: int, hidden_bf16: torch.Tensor, tokens: list[int]) -> None:
     writer.put(
         [
             (

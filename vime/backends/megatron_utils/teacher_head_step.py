@@ -79,17 +79,11 @@ def teacher_prefetch_step(args, model, data_iterator, num_microbatches):
             )
             iterator = data_iterator[0]
             data = iterator.rollout_data
-            indices = iterator.micro_batch_indices[
-                iterator.offset : iterator.offset + num_microbatches
-            ]
+            indices = iterator.micro_batch_indices[iterator.offset : iterator.offset + num_microbatches]
             if len(indices) != num_microbatches:
-                raise ValueError(
-                    "Teacher prefetch plan is shorter than the training step"
-                )
+                raise ValueError("Teacher prefetch plan is shorter than the training step")
             if config.head.get("prefetch"):
-                manager = get_teacher_head_manager(
-                    args, weight.device, weight.shape[0]
-                )
+                manager = get_teacher_head_manager(args, weight.device, weight.shape[0])
                 plans = [[data["teacher_names"][i] for i in mb] for mb in indices]
                 head_step = resources.enter_context(
                     manager.start_step(plans, config.head["max_teachers_per_microbatch"])
@@ -117,7 +111,5 @@ def teacher_prefetch_step(args, model, data_iterator, num_microbatches):
                             for i, ranges in zip(mb, mb_ranges, strict=True)
                         ]
                     )
-                hidden_step = resources.enter_context(
-                    TeacherHiddenPrefetch(plans, weight.device)
-                )
+                hidden_step = resources.enter_context(TeacherHiddenPrefetch(plans, weight.device))
         yield head_step, hidden_step

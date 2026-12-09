@@ -26,9 +26,7 @@ def _local_reverse_kl_stats(
         )
     local_vocab_size = student_scaled_logits.shape[1]
     if not 0 <= valid_local_vocab_size <= local_vocab_size:
-        raise ValueError(
-            f"valid_local_vocab_size must be in [0, {local_vocab_size}], got {valid_local_vocab_size}."
-        )
+        raise ValueError(f"valid_local_vocab_size must be in [0, {local_vocab_size}], got {valid_local_vocab_size}.")
     num_tokens = student_scaled_logits.shape[0]
     if valid_local_vocab_size == 0:
         minus_inf = student_scaled_logits.new_full((num_tokens,), -torch.inf)
@@ -54,9 +52,7 @@ def _merge_reverse_kl_stats(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Merge ``[tp, tokens, 5]`` local statistics into exact global KL."""
     if gathered_stats.ndim != 3 or gathered_stats.shape[-1] != 5:
-        raise ValueError(
-            f"Expected gathered stats with shape [tp, tokens, 5], got {gathered_stats.shape}."
-        )
+        raise ValueError(f"Expected gathered stats with shape [tp, tokens, 5], got {gathered_stats.shape}.")
     student_local_max = gathered_stats[..., 0]
     student_local_sum_exp = gathered_stats[..., 1]
     teacher_local_max = gathered_stats[..., 2]
@@ -79,11 +75,7 @@ def _merge_reverse_kl_stats(
     weighted_difference = (local_weighted_difference * student_rescale).sum(dim=0)
     student_expected_difference = weighted_difference / student_sum_exp
     reverse_kl = (
-        student_expected_difference
-        - student_max
-        - student_sum_exp.log()
-        + teacher_max
-        + teacher_sum_exp.log()
+        student_expected_difference - student_max - student_sum_exp.log() + teacher_max + teacher_sum_exp.log()
     )
     return (reverse_kl, student_max, student_sum_exp, student_expected_difference)
 
@@ -105,11 +97,7 @@ def _gather_reverse_kl_stats(local_stats: torch.Tensor, tp_group, tp_world_size:
 
 def _reverse_kl_accumulation_dtype(*tensors: torch.Tensor) -> torch.dtype:
     """Use FP32 for training dtypes while retaining FP64 for reference tests."""
-    return (
-        torch.float64
-        if any(tensor.dtype == torch.float64 for tensor in tensors)
-        else torch.float32
-    )
+    return torch.float64 if any(tensor.dtype == torch.float64 for tensor in tensors) else torch.float32
 
 
 def _student_weight_fp32_main_grad(student_weight: torch.Tensor) -> torch.Tensor | None:
@@ -127,9 +115,7 @@ def _student_weight_fp32_main_grad(student_weight: torch.Tensor) -> torch.Tensor
     return main_grad if is_compatible else None
 
 
-def _accumulate_wgrad_fp32(
-    hidden: torch.Tensor, grad_logits: torch.Tensor, main_grad: torch.Tensor
-) -> None:
+def _accumulate_wgrad_fp32(hidden: torch.Tensor, grad_logits: torch.Tensor, main_grad: torch.Tensor) -> None:
     """Run the same BF16/FP16-input, FP32-accumulating wgrad GEMM as MCore."""
     try:
         import fused_weight_gradient_mlp_cuda
@@ -137,9 +123,7 @@ def _accumulate_wgrad_fp32(
         raise RuntimeError(
             "FP32 full-vocabulary wgrad accumulation requires Megatron's fused_weight_gradient_mlp_cuda extension."
         ) from error
-    fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(
-        hidden.contiguous(), grad_logits.contiguous(), main_grad
-    )
+    fused_weight_gradient_mlp_cuda.wgrad_gemm_accum_fp32(hidden.contiguous(), grad_logits.contiguous(), main_grad)
 
 
 def _mcore_dummy_wgrad(student_weight: torch.Tensor) -> torch.Tensor:
@@ -148,32 +132,22 @@ def _mcore_dummy_wgrad(student_weight: torch.Tensor) -> torch.Tensor:
     try:
         from transformer_engine.pytorch.module.base import get_dummy_wgrad
     except (ImportError, ModuleNotFoundError):
-        return (
-            torch.zeros_like(student_weight)
-            if zero
-            else torch.empty_like(student_weight)
-        )
+        return torch.zeros_like(student_weight) if zero else torch.empty_like(student_weight)
     if zero:
         return get_dummy_wgrad(list(student_weight.shape), student_weight.dtype, zero=True)
     return get_dummy_wgrad(list(student_weight.shape), student_weight.dtype)
 
 
-def _resolve_full_vocab_implementation(
-    implementation: str, *tensors: torch.Tensor
-) -> tuple[bool, object | None]:
+def _resolve_full_vocab_implementation(implementation: str, *tensors: torch.Tensor) -> tuple[bool, object | None]:
     """Resolve the explicit Torch/Triton selection without importing Triton for Torch jobs."""
     if implementation not in ("torch", "triton"):
         raise ValueError(f"implementation must be torch or triton, got {implementation}.")
     if implementation == "torch":
         return (False, None)
     supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
-    tensors_supported = all(
-        tensor.is_cuda and tensor.dtype in supported_dtypes for tensor in tensors
-    )
+    tensors_supported = all(tensor.is_cuda and tensor.dtype in supported_dtypes for tensor in tensors)
     if not tensors_supported:
-        raise ValueError(
-            "The Triton full-vocabulary kernel requires CUDA FP16, BF16, or FP32 tensors."
-        )
+        raise ValueError("The Triton full-vocabulary kernel requires CUDA FP16, BF16, or FP32 tensors.")
     try:
         from .kernels import full_vocab_distillation as triton_kernels
     except (ImportError, ModuleNotFoundError) as error:
@@ -217,17 +191,11 @@ class _VocabParallelFusedLinearReverseKL(torch.autograd.Function):
             student_hidden, teacher_hidden, student_weight, teacher_weight
         )
         num_tokens = student_hidden.shape[0]
-        local_stats = torch.empty(
-            (num_tokens, 5), dtype=accumulation_dtype, device=student_hidden.device
-        )
+        local_stats = torch.empty((num_tokens, 5), dtype=accumulation_dtype, device=student_hidden.device)
         for start in range(0, num_tokens, block_size):
             end = min(start + block_size, num_tokens)
-            student_logits = F.linear(
-                student_hidden[start:end].to(dtype=student_weight.dtype), student_weight
-            )
-            teacher_logits = F.linear(
-                teacher_hidden[start:end].to(dtype=teacher_weight.dtype), teacher_weight
-            )
+            student_logits = F.linear(student_hidden[start:end].to(dtype=student_weight.dtype), student_weight)
+            teacher_logits = F.linear(teacher_hidden[start:end].to(dtype=teacher_weight.dtype), teacher_weight)
             if use_triton:
                 local_stats[start:end] = triton_kernels.local_reverse_kl_stats(
                     student_logits, teacher_logits, temperature, valid_local_vocab_size
@@ -238,16 +206,14 @@ class _VocabParallelFusedLinearReverseKL(torch.autograd.Function):
                     teacher_logits.to(dtype=accumulation_dtype) / temperature,
                     valid_local_vocab_size,
                 )
-        gathered_stats = _gather_reverse_kl_stats(
-            local_stats, tp_group, tp_world_size
-        ).contiguous()
+        gathered_stats = _gather_reverse_kl_stats(local_stats, tp_group, tp_world_size).contiguous()
         if use_triton:
             reverse_kl, student_max, student_sum_exp, student_expected_difference = (
                 triton_kernels.merge_reverse_kl_stats(gathered_stats)
             )
         else:
-            reverse_kl, student_max, student_sum_exp, student_expected_difference = (
-                _merge_reverse_kl_stats(gathered_stats)
+            reverse_kl, student_max, student_sum_exp, student_expected_difference = _merge_reverse_kl_stats(
+                gathered_stats
             )
         ctx.temperature = temperature
         ctx.head_lease = head_lease
@@ -292,26 +258,18 @@ class _VocabParallelFusedLinearReverseKL(torch.autograd.Function):
         use_triton = ctx.use_triton
         accumulation_dtype = student_max.dtype
         num_tokens = student_hidden.shape[0]
-        grad_student_hidden = (
-            torch.zeros_like(student_hidden) if ctx.needs_input_grad[0] else None
-        )
-        student_weight_main_grad = (
-            ctx.student_weight_main_grad if ctx.needs_input_grad[2] else None
-        )
+        grad_student_hidden = torch.zeros_like(student_hidden) if ctx.needs_input_grad[0] else None
+        student_weight_main_grad = ctx.student_weight_main_grad if ctx.needs_input_grad[2] else None
         if student_weight_main_grad is not None:
             student_weight.main_grad = student_weight_main_grad
             grad_student_weight = None
         else:
-            grad_student_weight = (
-                torch.zeros_like(student_weight) if ctx.needs_input_grad[2] else None
-            )
+            grad_student_weight = torch.zeros_like(student_weight) if ctx.needs_input_grad[2] else None
         for start in range(0, num_tokens, block_size):
             end = min(start + block_size, num_tokens)
             student_hidden_block = student_hidden[start:end].to(dtype=student_weight.dtype)
             student_logits = F.linear(student_hidden_block, student_weight)
-            teacher_logits = F.linear(
-                teacher_hidden[start:end].to(dtype=teacher_weight.dtype), teacher_weight
-            )
+            teacher_logits = F.linear(teacher_hidden[start:end].to(dtype=teacher_weight.dtype), teacher_weight)
             if use_triton:
                 from .kernels import full_vocab_distillation as triton_kernels
 
@@ -332,28 +290,20 @@ class _VocabParallelFusedLinearReverseKL(torch.autograd.Function):
                 if valid_local_vocab_size:
                     student_scaled = student_logits[:, :valid_local_vocab_size] / temperature
                     teacher_scaled = teacher_logits[:, :valid_local_vocab_size] / temperature
-                    student_prob = (
-                        student_scaled - student_max[start:end].unsqueeze(-1)
-                    ).exp() / student_sum_exp[start:end].unsqueeze(-1)
+                    student_prob = (student_scaled - student_max[start:end].unsqueeze(-1)).exp() / student_sum_exp[
+                        start:end
+                    ].unsqueeze(-1)
                     grad_logits[:, :valid_local_vocab_size] = (
                         temperature
                         * student_prob
-                        * (
-                            student_scaled
-                            - teacher_scaled
-                            - student_expected_difference[start:end].unsqueeze(-1)
-                        )
+                        * (student_scaled - teacher_scaled - student_expected_difference[start:end].unsqueeze(-1))
                         * grad_output[start:end].to(dtype=accumulation_dtype).unsqueeze(-1)
                     )
                 grad_logits = grad_logits.to(dtype=student_weight.dtype)
             if grad_student_hidden is not None:
-                grad_student_hidden[start:end] = (grad_logits @ student_weight).to(
-                    dtype=student_hidden.dtype
-                )
+                grad_student_hidden[start:end] = (grad_logits @ student_weight).to(dtype=student_hidden.dtype)
             if student_weight_main_grad is not None:
-                _accumulate_wgrad_fp32(
-                    student_hidden_block, grad_logits, student_weight_main_grad
-                )
+                _accumulate_wgrad_fp32(student_hidden_block, grad_logits, student_weight_main_grad)
             elif grad_student_weight is not None:
                 grad_student_weight.add_(grad_logits.transpose(0, 1) @ student_hidden_block)
         if student_weight_main_grad is not None:
@@ -397,13 +347,9 @@ def _vocab_parallel_fused_linear_reverse_kl(
 ) -> torch.Tensor:
     """Exact vocabulary-parallel fused-linear reverse KL."""
     if student_hidden.ndim != 2 or teacher_hidden.ndim != 2:
-        raise ValueError(
-            "Student and teacher hidden states must be two-dimensional [tokens, hidden]."
-        )
+        raise ValueError("Student and teacher hidden states must be two-dimensional [tokens, hidden].")
     if student_weight.ndim != 2 or teacher_weight.ndim != 2:
-        raise ValueError(
-            "Student and teacher weights must be two-dimensional [local_vocab, hidden]."
-        )
+        raise ValueError("Student and teacher weights must be two-dimensional [local_vocab, hidden].")
     if student_hidden.shape[0] != teacher_hidden.shape[0]:
         raise ValueError(
             f"Student/teacher token counts differ: {student_hidden.shape[0]} != {teacher_hidden.shape[0]}."

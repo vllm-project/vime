@@ -22,9 +22,7 @@ def make_store(tmp_path, **kwargs):
         save_file({"lm_head.weight": weight}, str(path / "model.safetensors"))
         checkpoints[name] = str(path)
     return (
-        TeacherHeadStore(
-            checkpoints, tp_rank=1, tp_size=2, local_vocab_size=3, vocab_size=5, **kwargs
-        ),
+        TeacherHeadStore(checkpoints, tp_rank=1, tp_size=2, local_vocab_size=3, vocab_size=5, **kwargs),
         weights,
     )
 

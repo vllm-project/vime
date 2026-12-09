@@ -52,6 +52,7 @@ def collect_aux_output_metrics() -> dict[str, float]:
         return {}
     return {f"aux/{k.removeprefix('aux_')}": float(v) for k, v in snap.items()}
 
+
 _NUMPY_DTYPES = {
     "float16": np.float16,
     "float32": np.float32,
@@ -87,7 +88,9 @@ def splice_aux_response_spans(
         spans.append((key, clipped_start, clipped_end))
         cursor = clipped_end
     if cursor != end_pos:
-        raise ValueError(f"Teacher aux_objects ended at {cursor}, expected {end_pos} (start_pos={start_pos}, response_length={response_length})")
+        raise ValueError(
+            f"Teacher aux_objects ended at {cursor}, expected {end_pos} (start_pos={start_pos}, response_length={response_length})"
+        )
     return spans
 
 
@@ -186,7 +189,9 @@ def resolve_hidden_states_batch(
     fetched_bytes = 0
     # Group AuxOutput requests by backing store so one vectorized RDMA MR batch
     # call services the entire microbatch and deduplicates shared prefix blocks.
-    store_groups: dict[tuple[str, str], list[tuple[int, dict, tuple[tuple[int, int], ...] | None, list[tuple[int, int]], int]]] = {}
+    store_groups: dict[
+        tuple[str, str], list[tuple[int, dict, tuple[tuple[int, int], ...] | None, list[tuple[int, int]], int]]
+    ] = {}
 
     for idx, (payload, row_ranges) in enumerate(requests):
         if "aux_objects" not in payload:
@@ -212,19 +217,21 @@ def resolve_hidden_states_batch(
             continue
         store_name = str(payload.get("object_store", "mooncake"))
         cfg_json = json.dumps(dict(payload.get("object_store_extra_config") or {}), sort_keys=True)
-        store_groups.setdefault((store_name, cfg_json), []).append((idx, payload, row_ranges, target_ranges, expected_rows))
+        store_groups.setdefault((store_name, cfg_json), []).append(
+            (idx, payload, row_ranges, target_ranges, expected_rows)
+        )
 
     if store_groups:
-        from vllm.distributed.aux_output_connector.object_store import (
-            read_aux_hidden_states_batch,
-            slice_aux_spans,
-            verify_aux_rows,
-        )
+        from vllm.distributed.aux_output_connector.object_store import slice_aux_spans
+
+        from vime.utils.aux_cp import load_cp_aux_hidden_states_batch
 
         for (store_name, cfg_json), group in store_groups.items():
             store = get_process_aux_object_store(store_name, json.loads(cfg_json))
             spans_list = [g[1]["aux_objects"] for g in group]
+            starts = [int(g[1]["start_pos"]) for g in group]
             token_ranges_list: list[list[tuple[int, int]]] = []
+            expected_tids_list = [g[1]["expected_token_ids"] for g in group]
             max_timeout = 0.0
             unique_fetched_spans: dict[str, int] = {}
             for _idx, payload, _orig_ranges, target_ranges, _exp_rows in group:
@@ -235,28 +242,31 @@ def resolve_hidden_states_batch(
                 elem_bytes = getattr(torch, payload["dtype"]).itemsize
                 hidden_dim = int(payload["shape"][1])
                 for key, s0, e0 in slice_aux_spans(payload["aux_objects"], global_ranges):
-                    unique_fetched_spans[key] = max(unique_fetched_spans.get(key, 0), (e0 - s0) * hidden_dim * elem_bytes)
+                    unique_fetched_spans[key] = max(
+                        unique_fetched_spans.get(key, 0), (e0 - s0) * hidden_dim * elem_bytes
+                    )
 
-            batch_out = read_aux_hidden_states_batch(
-                store,
+            batch_out = load_cp_aux_hidden_states_batch(
                 spans_list,
-                timeout_s=max_timeout,
                 token_ranges_list=token_ranges_list,
+                start_positions=starts,
+                expected_token_ids_list=expected_tids_list,
+                store=store,
+                timeout_s=max_timeout,
             )
             fetched_bytes += sum(unique_fetched_spans.values())
 
-            for (idx, payload, orig_ranges, target_ranges, expected_rows), (tensor, row_tids, row_pos) in zip(
+            for (idx, payload, orig_ranges, _target_ranges, expected_rows), (tensor, _row_tids, _row_pos) in zip(
                 group, batch_out, strict=True
             ):
-                start_pos = int(payload["start_pos"])
-                expected_all = payload["expected_token_ids"]
-                exp_tids = np.concatenate([expected_all[s:e] for s, e in target_ranges])
-                exp_pos = np.concatenate([np.arange(start_pos + s, start_pos + e, dtype=np.int64) for s, e in target_ranges])
-                verify_aux_rows(exp_tids, exp_pos, row_tids, row_pos)
                 expected_shape = (expected_rows, *tuple(payload["shape"])[1:])
                 if tuple(tensor.shape) != expected_shape:
-                    raise ValueError(f"Resolved teacher hidden-state shape {tuple(tensor.shape)} != expected {expected_shape}")
-                results[idx] = _slice_tensor_ranges(tensor, orig_ranges) if (monolithic and orig_ranges is not None) else tensor
+                    raise ValueError(
+                        f"Resolved teacher hidden-state shape {tuple(tensor.shape)} != expected {expected_shape}"
+                    )
+                results[idx] = (
+                    _slice_tensor_ranges(tensor, orig_ranges) if (monolithic and orig_ranges is not None) else tensor
+                )
 
     return [t for t in results if t is not None], fetched_bytes
 

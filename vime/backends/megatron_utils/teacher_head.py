@@ -16,9 +16,7 @@ def find_lm_head(checkpoint, output_weight_name=None):
     root = Path(checkpoint)
     config = json.loads((root / "config.json").read_text())
     text_config = config.get("text_config") or config
-    tied = bool(
-        text_config.get("tie_word_embeddings", config.get("tie_word_embeddings", False))
-    )
+    tied = bool(text_config.get("tie_word_embeddings", config.get("tie_word_embeddings", False)))
     candidates = (
         (output_weight_name,)
         if output_weight_name
@@ -46,9 +44,7 @@ def find_lm_head(checkpoint, output_weight_name=None):
         for name in candidates:
             if name in keys:
                 return single, name
-    raise FileNotFoundError(
-        f"Could not find teacher output weight {candidates!r} in checkpoint {checkpoint}"
-    )
+    raise FileNotFoundError(f"Could not find teacher output weight {candidates!r} in checkpoint {checkpoint}")
 
 
 @dataclass(frozen=True)
@@ -107,9 +103,7 @@ class TeacherHeadStore:
                 source = handle.get_slice(name)
                 shape, dtype = source.get_shape(), source.get_dtype()
             if len(shape) != 2 or shape[0] != vocab_size or dtype not in dtypes:
-                raise ValueError(
-                    f"Invalid teacher head shape/dtype/vocabulary for {teacher!r}: {shape}, {dtype}"
-                )
+                raise ValueError(f"Invalid teacher head shape/dtype/vocabulary for {teacher!r}: {shape}, {dtype}")
             if vocab_size > local_vocab_size * tp_size:
                 raise ValueError("Teacher vocabulary exceeds the padded TP vocabulary")
             self.specs[teacher] = HeadSpec(
@@ -124,9 +118,7 @@ class TeacherHeadStore:
         largest = max(spec.nbytes for spec in self.specs.values())
         self.budget = host_cache_bytes or minimum_slots * largest
         if self.budget < largest:
-            raise ValueError(
-                f"Teacher head host cache needs at least {largest} bytes for one local shard"
-            )
+            raise ValueError(f"Teacher head host cache needs at least {largest} bytes for one local shard")
         self.pin_memory = pin_memory
         self.entries = OrderedDict()
         self.bytes = 0
@@ -149,9 +141,7 @@ class TeacherHeadStore:
         if spec.valid_rows:
             with safe_open(spec.path, framework="pt", device="cpu") as handle:
                 tensor[: spec.valid_rows].copy_(
-                    handle.get_slice(spec.tensor_name)[
-                        spec.vocab_start : spec.vocab_start + spec.valid_rows
-                    ]
+                    handle.get_slice(spec.tensor_name)[spec.vocab_start : spec.vocab_start + spec.valid_rows]
                 )
         self.entries[teacher] = (tensor, None)
         self.bytes += spec.nbytes
@@ -210,9 +200,7 @@ class _HeadLease:
 
     def complete(self):
         if self.completed:
-            raise RuntimeError(
-                "Teacher head lease was reused; retained-graph backward is unsupported"
-            )
+            raise RuntimeError("Teacher head lease was reused; retained-graph backward is unsupported")
         self.completed = True
         self.batch.pending -= 1
         if self.batch.step.cuda:
@@ -248,9 +236,7 @@ class TeacherHeadBatch:
 
     def seal(self):
         if self.sealed:
-            raise RuntimeError(
-                "Teacher head loss was evaluated twice; loss recomputation is unsupported"
-            )
+            raise RuntimeError("Teacher head loss was evaluated twice; loss recomputation is unsupported")
         self.sealed = True
         self._release_if_finished()
 
@@ -274,14 +260,8 @@ class TeacherHeadStep:
         self.manager, self.device = manager, manager.device
         self.cuda = self.device.type == "cuda"
         self.plans = [list(dict.fromkeys(names)) for names in plans]
-        if (
-            slots not in (1, 2)
-            or not self.plans
-            or any(not names or len(names) > slots for names in self.plans)
-        ):
-            raise ValueError(
-                "Head prefetch requires nonempty microbatches with at most 1 or 2 teachers"
-            )
+        if slots not in (1, 2) or not self.plans or any(not names or len(names) > slots for names in self.plans):
+            raise ValueError("Head prefetch requires nonempty microbatches with at most 1 or 2 teachers")
         if any(name not in manager.store.specs for names in self.plans for name in names):
             raise ValueError("Head plan contains an unknown teacher")
         self.slots = slots
@@ -329,11 +309,7 @@ class TeacherHeadStep:
                 protected.add(slot)
                 spec = self.manager.store.specs[name]
                 tensor = bank["tensors"][slot]
-                if (
-                    tensor is None
-                    or tuple(tensor.shape) != spec.shape
-                    or tensor.dtype != spec.dtype
-                ):
+                if tensor is None or tuple(tensor.shape) != spec.shape or tensor.dtype != spec.dtype:
                     if tensor is not None and self.cuda:
                         tensor.record_stream(self.transfer)
                     tensor = torch.empty(spec.shape, dtype=spec.dtype, device=self.device)
@@ -379,9 +355,7 @@ class TeacherHeadStep:
         return batch
 
     def finish(self):
-        if self.next_index != len(self.plans) or any(
-            b["owner"] is not None for b in self.banks
-        ):
+        if self.next_index != len(self.plans) or any(b["owner"] is not None for b in self.banks):
             raise RuntimeError("Teacher head step ended before every backward completed")
 
     def close(self):

@@ -125,11 +125,7 @@ def _merge_global_reverse_kl_stats_kernel(
     weighted_difference = tl.sum(local_weighted_difference * student_rescale, axis=0)
     student_expected_difference = weighted_difference / student_sum_exp
     token_reverse_kl = (
-        student_expected_difference
-        - student_max
-        - tl.log(student_sum_exp)
-        + teacher_max
-        + tl.log(teacher_sum_exp)
+        student_expected_difference - student_max - tl.log(student_sum_exp) + teacher_max + tl.log(teacher_sum_exp)
     )
 
     tl.store(reverse_kl + token_index, token_reverse_kl)
@@ -204,13 +200,9 @@ def _validate_cuda_logits(student_logits: torch.Tensor, teacher_logits: torch.Te
     if student_logits.ndim != 2 or teacher_logits.ndim != 2:
         raise ValueError("Student and teacher logits must be two-dimensional.")
     if student_logits.shape != teacher_logits.shape:
-        raise ValueError(
-            f"Student/teacher logit shapes differ: {student_logits.shape} != {teacher_logits.shape}."
-        )
+        raise ValueError(f"Student/teacher logit shapes differ: {student_logits.shape} != {teacher_logits.shape}.")
     if student_logits.device != teacher_logits.device:
-        raise ValueError(
-            f"Student/teacher logit devices differ: {student_logits.device} != {teacher_logits.device}."
-        )
+        raise ValueError(f"Student/teacher logit devices differ: {student_logits.device} != {teacher_logits.device}.")
     supported_dtypes = (torch.float16, torch.bfloat16, torch.float32)
     if student_logits.dtype not in supported_dtypes or teacher_logits.dtype not in supported_dtypes:
         raise ValueError(
@@ -229,9 +221,7 @@ def local_reverse_kl_stats(
     _validate_cuda_logits(student_logits, teacher_logits)
     num_tokens, local_vocab_size = student_logits.shape
     if not 0 <= valid_vocab_size <= local_vocab_size:
-        raise ValueError(
-            f"valid_vocab_size must be in [0, {local_vocab_size}], got {valid_vocab_size}."
-        )
+        raise ValueError(f"valid_vocab_size must be in [0, {local_vocab_size}], got {valid_vocab_size}.")
     if valid_vocab_size == 0:
         local_stats = torch.zeros((num_tokens, 5), dtype=torch.float32, device=student_logits.device)
         local_stats[:, 0] = -torch.inf
@@ -240,9 +230,7 @@ def local_reverse_kl_stats(
 
     block_v = 1024
     num_vocab_blocks = triton.cdiv(valid_vocab_size, block_v)
-    partial_stats = torch.empty(
-        (num_tokens, num_vocab_blocks, 5), dtype=torch.float32, device=student_logits.device
-    )
+    partial_stats = torch.empty((num_tokens, num_vocab_blocks, 5), dtype=torch.float32, device=student_logits.device)
     _partial_reverse_kl_stats_kernel[(num_tokens, num_vocab_blocks)](
         student_logits,
         teacher_logits,
@@ -279,9 +267,7 @@ def merge_reverse_kl_stats(
     if not gathered_stats.is_cuda or gathered_stats.dtype != torch.float32:
         raise ValueError("Triton global reverse KL merge requires CUDA FP32 statistics.")
     if gathered_stats.ndim != 3 or gathered_stats.shape[-1] != 5:
-        raise ValueError(
-            f"Expected gathered stats with shape [tp, tokens, 5], got {gathered_stats.shape}."
-        )
+        raise ValueError(f"Expected gathered stats with shape [tp, tokens, 5], got {gathered_stats.shape}.")
     if not gathered_stats.is_contiguous():
         gathered_stats = gathered_stats.contiguous()
 
@@ -329,9 +315,7 @@ def reverse_kl_grad(
                 f"got {tensor.shape} on {tensor.device}."
             )
     if not 0 <= valid_vocab_size <= local_vocab_size:
-        raise ValueError(
-            f"valid_vocab_size must be in [0, {local_vocab_size}], got {valid_vocab_size}."
-        )
+        raise ValueError(f"valid_vocab_size must be in [0, {local_vocab_size}], got {valid_vocab_size}.")
 
     grad_logits = torch.empty_like(student_logits)
     block_v = 256

@@ -42,15 +42,11 @@ def test_teacher_aware_ffd_bounds_teachers_per_mb_and_groups_per_rank(limit):
         for mb in mbs:
             mb_teachers = {teachers[part[i]] for i in mb}
             mb_tokens = sum(lengths[part[i]] for i in mb)
-            assert (
-                len(mb_teachers) <= limit
-            ), f"rank {rank} exceeded limit {limit}: {mb_teachers}"
+            assert len(mb_teachers) <= limit, f"rank {rank} exceeded limit {limit}: {mb_teachers}"
             if len(mb) > 1:
                 assert mb_tokens <= 10
             keys.append(tuple(sorted(mb_teachers)))
-        assert keys == sorted(
-            keys
-        ), f"rank {rank} microbatches not grouped by teacher set: {keys}"
+        assert keys == sorted(keys), f"rank {rank} microbatches not grouped by teacher set: {keys}"
 
 
 def test_teacher_aware_packing_rejects_invalid_limit():

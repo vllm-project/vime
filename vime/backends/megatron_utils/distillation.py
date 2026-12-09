@@ -2,38 +2,11 @@
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import torch
-from safetensors import safe_open
 
 from vime.utils.hidden_states import resolve_hidden_states_batch
 
 from .full_vocab_kl import _vocab_parallel_fused_linear_reverse_kl
-from .teacher_head import find_lm_head
-
-
-def load_teacher_head(checkpoint, local_vocab_size, vocab_size, tp_rank, tp_size, device):
-    """Read only this vocabulary shard; autograd owns its GPU lifetime through backward."""
-    root = Path(checkpoint)
-    config = json.loads((root / "config.json").read_text())
-    text_config = config.get("text_config") or config
-    if text_config["vocab_size"] != vocab_size or local_vocab_size * tp_size < vocab_size:
-        raise ValueError("Teacher/student vocabulary sizes differ")
-    path, key = find_lm_head(checkpoint)
-    start = tp_rank * local_vocab_size
-    valid = max(0, min(local_vocab_size, vocab_size - start))
-    with safe_open(path, framework="pt", device="cpu") as handle:
-        weight = handle.get_slice(key)
-        if weight.get_shape()[0] != vocab_size:
-            raise ValueError("Teacher output head rows differ from config vocabulary")
-        shard = weight[min(start, vocab_size) : min(start + local_vocab_size, vocab_size)]
-    if valid != local_vocab_size:
-        padded = shard.new_zeros((local_vocab_size, shard.shape[1]))
-        padded[:valid].copy_(shard)
-        shard = padded
-    return shard.to(device=device), valid
 
 
 def forward_student_hidden(model, **kwargs):
