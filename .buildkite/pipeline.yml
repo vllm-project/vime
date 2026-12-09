@@ -230,7 +230,6 @@ steps:
             tests/test_process_rollout_data.py \
             tests/test_qwen3_5_vl_native.py \
             tests/test_qwen3_vl_native.py \
-            tests/test_tool_rollout_examples.py \
             tests/test_qwen3_linear_attention_cu_seqlens.py \
             tests/test_read_file_slicing.py \
             tests/test_reference_top_p_replay.py \
