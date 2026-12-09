@@ -120,15 +120,15 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--qwen-gdn-backend",
                 type=str,
-                choices=["fla", "flashqla"],
+                choices=["fla", "fla_npu", "flashqla"],
                 default="fla",
-                help="GDN implementation backend for Qwen linear-attention layers.",
+                help="GDN kernel backend. fla_npu requires the Qwen3.5 fused_tp implementation on Ascend.",
             )
             parser.add_argument(
                 "--qwen-gdn-implementation",
-                choices=["replicated", "megatron"],
+                choices=["replicated", "megatron", "fused_tp"],
                 default="replicated",
-                help="Use the existing replicated wrapper or Megatron's TP/CP-sharded Qwen3.5 GDN.",
+                help="Use the replicated wrapper, Megatron's TP/CP-sharded GDN, or the fused TP wrapper.",
             )
             parser.add_argument(
                 "--train-env-vars",
@@ -176,6 +176,11 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     "Release Megatron training actors during rollout and recreate them before each train step. "
                     "Requires disk weight sync and --save for Megatron reload."
                 ),
+            )
+            parser.add_argument(
+                "--clear-memory-per-step",
+                action="store_true",
+                help="Synchronize and release unused cached memory after each training step (disabled by default).",
             )
             parser.add_argument(
                 "--update-weight-disk-dir",

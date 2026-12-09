@@ -1,6 +1,6 @@
 """Ascend NPU support for Vime.
 
-Reached only through the seams on NPUAccelerator, which name the modules in
-this package. Importing this package imports no vendor runtime: the Ascend
-stack is loaded at the lifecycle points that own it.
+Loaded through NPUAccelerator hooks or explicit model backend selection.
+Importing this package imports no vendor runtime: each integration loads
+the Ascend stack when it needs it.
 """
