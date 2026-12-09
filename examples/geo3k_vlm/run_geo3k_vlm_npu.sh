@@ -76,7 +76,6 @@ ROLLOUT_ARGS=(
    --prompt-data "${DATASET_PATH}/train.parquet"
    --input-key problem
    --label-key answer
-   --apply-chat-template
    --rollout-shuffle
    --rm-type math
    --num-rollout "$NUM_ROLLOUT"
@@ -86,6 +85,11 @@ ROLLOUT_ARGS=(
    --rollout-temperature 1.0
    --global-batch-size 512
 )
+
+# Custom multi-turn rollout renders the original messages itself.
+if [ "${VIME_SCRIPT_APPLY_CHAT_TEMPLATE:-1}" = "1" ]; then
+   ROLLOUT_ARGS+=(--apply-chat-template)
+fi
 
 GRPO_ARGS=(
    --advantage-estimator grpo

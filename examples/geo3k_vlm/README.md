@@ -5,6 +5,7 @@ Training VLMs with Megatron on single-turn reasoning task using GRPO on the [GEO
 Supported models:
 * Qwen3.5-35B-A3B
 * NVIDIA Nemotron 3.5 Super VL
+* Qwen3-VL-8B-Instruct (Ascend)
 
 Note: Please make sure the cudnn version in the environment is 9.16.0.29 to prevent severe performance regression in conv3d in torch 2.9 mentioned in https://github.com/pytorch/pytorch/issues/168167. Otherwise, you can reinstall cudnn with:
 ```bash
@@ -73,7 +74,7 @@ eight NPUs with colocated training and rollout, TP=4, PP=1 and CP=1.
 `MODEL_ROOT` and `DATASET_PATH` can point to existing downloads;
 `VIME_SCRIPT_NUM_ROLLOUT=2` selects a short run. The native provider requires
 THD packed sequences and does not support MTP. This example is single-turn GRPO;
-the multi-turn GRPO/PPO examples are not part of this migration.
+for multi-turn GRPO with interactive feedback, see the [Geo3K multi-turn example](../geo3k_vlm_multi_turn/README.md#ascend-npu).
 
 ### Configuration
 
