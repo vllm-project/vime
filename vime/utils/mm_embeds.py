@@ -385,29 +385,20 @@ def attach_and_release_group_mm_embeds(
             if isinstance(train_inputs, dict) and key in train_inputs:
                 attached += 1
                 continue
-            try:
-                if attach_aux_mm_embeds(
-                    sample,
-                    aux_objects,
-                    store=store,
-                    object_store=object_store,
-                    object_store_extra_config=object_store_extra_config,
-                    timeout_s=timeout_s,
-                    tensor_cache=tensor_cache,
-                    concat_cache=concat_cache,
-                    drop_pixel_values=drop_pixel_values,
-                    key=key,
-                ):
-                    attached += 1
-            except Exception as exc:
-                has_fallback_pixels = isinstance(train_inputs, dict) and (("pixel_values_videos" in train_inputs) if key == "mm_embeds_videos" else ("pixel_values" in train_inputs))
-                if fallback_on_error and has_fallback_pixels:
-                    logger.warning(
-                        "Failed to load AuxOutput mm_embeds (%s); keeping raw pixel_values fallback.",
-                        exc,
-                    )
-                    continue
-                raise
+            if attach_aux_mm_embeds(
+                sample,
+                aux_objects,
+                store=store,
+                object_store=object_store,
+                object_store_extra_config=object_store_extra_config,
+                timeout_s=timeout_s,
+                tensor_cache=tensor_cache,
+                concat_cache=concat_cache,
+                drop_pixel_values=drop_pixel_values,
+                fallback_on_error=fallback_on_error,
+                key=key,
+            ):
+                attached += 1
     finally:
         released = 0
         if release_after_load and group_aux:
