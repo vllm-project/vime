@@ -224,6 +224,62 @@ def slice_with_cp(
     return torch.cat([tokens[start_1:end_1], tokens[start_2:end_2]])
 
 
+def response_ranges_with_cp(total_length: int, response_length: int) -> tuple[tuple[int, int], ...]:
+    """Response-relative predictor ranges, shared by lazy reads and prefetch."""
+    if mpu.get_context_parallel_world_size() == 1:
+        return ((0, response_length),)
+    prompt_length = total_length - response_length
+    _, _, offsets, _ = get_logits_and_tokens_offset_with_cp(total_length, response_length)
+    return tuple(
+        (start - (prompt_length - 1), end - (prompt_length - 1)) if end > start else (0, 0)
+        for start, end in offsets
+    )
+
+
+def response_ranges_for_microbatch_with_cp(
+    total_lengths: Sequence[int],
+    response_lengths: Sequence[int],
+    *,
+    allgather_cp: bool = False,
+    data_pad_size_multiplier: int = 128,
+) -> list[tuple[tuple[int, int], ...]]:
+    """Per-sample response-relative predictor ranges for one microbatch.
+
+    Handles both ring-CP (zigzag chunks per sample) and DSA ``--allgather-cp``
+    (global concat + contiguous CP split, matching ``loss.py:get_responses``).
+    """
+    cp_size = mpu.get_context_parallel_world_size()
+    if cp_size == 1 or not allgather_cp:
+        return [
+            response_ranges_with_cp(total, response)
+            for total, response in zip(total_lengths, response_lengths, strict=True)
+        ]
+
+    cp_rank = mpu.get_context_parallel_rank()
+    tp_size = mpu.get_tensor_model_parallel_world_size()
+    global_pad_size = cp_size * tp_size * data_pad_size_multiplier
+    total_rows = sum(total_lengths)
+    pad = (global_pad_size - total_rows % global_pad_size) % global_pad_size
+    cp_chunk_size = (total_rows + pad) // cp_size
+    chunk_start = cp_rank * cp_chunk_size
+    chunk_end = chunk_start + cp_chunk_size
+
+    out: list[tuple[tuple[int, int], ...]] = []
+    seq_start = 0
+    for total_length, response_length in zip(total_lengths, response_lengths, strict=True):
+        prompt_length = total_length - response_length
+        logit_global_start = seq_start + prompt_length - 1
+        logit_global_end = seq_start + total_length - 1
+        s = max(logit_global_start, chunk_start)
+        e = min(logit_global_end, chunk_end)
+        if e > s:
+            out.append(((s - logit_global_start, e - logit_global_start),))
+        else:
+            out.append(((0, 0),))
+        seq_start += total_length
+    return out
+
+
 def slice_log_prob_with_cp(
     log_prob: list[float] | torch.Tensor,
     total_length: int,

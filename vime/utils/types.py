@@ -144,6 +144,8 @@ class Sample:
     )
     remove_sample: bool = False
     teacher_log_probs: list[float] | None = None  # Log probabilities from teacher model for OPD
+    teacher_hidden_states: dict | None = None
+    teacher_name: str | None = None
 
     class Status(Enum):
         PENDING = "pending"

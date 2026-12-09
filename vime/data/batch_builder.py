@@ -21,7 +21,7 @@ from vime.observability.rollout_data_utils import (
     validate_rollout_routed_experts_for_replay,
 )
 from vime.utils.data import get_source
-from vime.utils.dp_schedule import build_dp_schedule
+from vime.utils.dp_schedule import build_dp_schedule, valid_rollouts_per_step
 from vime.utils.misc import Box, load_function
 from vime.utils.types import Sample
 
@@ -434,6 +434,10 @@ class BatchBuilder:
         if any(sample.multimodal_train_inputs is not None for sample in samples):
             train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
 
+        if getattr(self.args, "distillation", None) is not None:
+            train_data["teacher_hidden_states"] = [sample.teacher_hidden_states for sample in samples]
+            train_data["teacher_names"] = [sample.teacher_name for sample in samples]
+
         if samples[0].teacher_log_probs is not None:
             train_data["teacher_log_probs"] = [sample.teacher_log_probs for sample in samples]
 
@@ -460,6 +464,7 @@ class BatchBuilder:
             total_lengths,
             global_batch_size=self.args.global_batch_size,
             rollout_indices=data["rollout_ids"],
+            teacher_names=data.get("teacher_names"),
         )
         fields = [
             "tokens",
@@ -482,6 +487,8 @@ class BatchBuilder:
             "source_names",
             "prompt",
             "teacher_log_probs",
+            "teacher_hidden_states",
+            "teacher_names",
         ]
         if transport == "straw":
             from straw.protocol import digest
@@ -502,6 +509,10 @@ class BatchBuilder:
                 "num_microbatches": num_microbatches,
                 "micro_batch_indices": micro_batch_indices[rank],
             }
+            if getattr(self.args, "distillation", None) is not None:
+                schedule["loss_global_batch_sizes"] = valid_rollouts_per_step(
+                    data["rollout_ids"], data["rollout_mask_sums"], global_batch_sizes
+                )
             if transport == "straw":
                 selection = {key: partition for key in fields}
                 # Training's pass-rate and load metrics use the global arrays;

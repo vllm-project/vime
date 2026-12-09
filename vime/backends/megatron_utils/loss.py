@@ -108,6 +108,7 @@ def get_responses(
     total_lengths: list[int],
     response_lengths: list[int],
     apply_temperature: bool = True,
+    require_float32: bool = True,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample.
 
@@ -131,7 +132,8 @@ def get_responses(
         `[R, V]` (policy) or `[R, 1]` (value) and `tokens_chunk` is shape `[R]`
         (1D int64), both aligned to response tokens for one sample.
     """
-    assert logits.dtype == torch.float32, f"{logits.dtype}"
+    if require_float32:
+        assert logits.dtype == torch.float32, f"{logits.dtype}"
     assert len(logits.shape) == 3, f"{logits.shape}"
     assert logits.size(0) == 1, f"{logits.shape}"
     logits = logits.squeeze(0)
@@ -1498,6 +1500,8 @@ def loss_function(
     num_microbatches: int,
     step_global_batch_size: int,
     logits: torch.Tensor,
+    *,
+    student_output_weight=None,
 ) -> tuple[torch.Tensor, int | torch.Tensor, dict[str, list[str] | torch.Tensor]]:
     """Dispatch to the configured loss and rescale for Megatron integration.
 
@@ -1537,6 +1541,12 @@ def loss_function(
     )
 
     match args.loss_type:
+        case "full_vocab_distillation":
+            from functools import partial
+
+            from .distillation import full_vocab_loss
+
+            func = partial(full_vocab_loss, student_output_weight=student_output_weight)
         case "policy_loss":
             func = policy_loss_function
         case "value_loss":

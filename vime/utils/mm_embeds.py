@@ -26,13 +26,6 @@ def get_process_aux_object_store(
     extra_config: dict[str, Any] | None = None,
 ) -> Any:
     """Lazily connect one ``AuxObjectStore`` per ``(pid, store_name, extra_config)``."""
-    try:
-        from vime.utils.hidden_states import get_process_aux_object_store as _shared_store
-
-        return _shared_store(object_store, extra_config)
-    except ImportError:
-        pass
-
     from vllm.distributed.aux_output_connector.object_store import create_aux_object_store
 
     cfg = dict(extra_config or {})

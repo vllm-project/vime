@@ -48,6 +48,19 @@ from vime.utils.seqlen_balancing import expand_bins_by_splitting, first_fit_pack
 logger = logging.getLogger(__name__)
 
 
+def valid_rollouts_per_step(rollout_ids, mask_sums, global_batch_sizes):
+    """Count loss-bearing rollouts without changing scheduling or data cursors."""
+    valid = {}
+    for rollout_id, mask_sum in zip(rollout_ids, mask_sums, strict=True):
+        valid[rollout_id] = valid.get(rollout_id, False) or mask_sum > 0
+    flags = list(valid.values())
+    counts, offset = [], 0
+    for size in global_batch_sizes:
+        counts.append(sum(flags[offset : offset + size]))
+        offset += size
+    return counts
+
+
 def _calculate_workloads(step_lengths, args):
     return [calculate_fwd_flops([sl], args) for sl in step_lengths]
 
@@ -59,11 +72,33 @@ def _pack_step_into_mbs(
     use_dynamic_batch_size: bool,
     max_per_bin: int | None,
     micro_batch_size: int | None,
+    teacher_names: list[str] | None = None,
+    teacher_limit: int = 0,
     balance_by_flops: bool = False,
 ) -> list[list[int]]:
     """Group a step's samples into mbs. Returns ``mbs[k]`` = local indices into ``step_lengths``."""
     if use_dynamic_batch_size:
         assert max_per_bin is not None
+        if teacher_limit:
+            assert teacher_names is not None
+            bins: list[list[int]] = []
+            sizes: list[int] = []
+            teachers: list[set[str]] = []
+            for i in sorted(range(len(step_lengths)), key=lambda i: (-step_lengths[i], i)):
+                for j in range(len(bins)):
+                    if (
+                        sizes[j] + step_lengths[i] <= max_per_bin
+                        and len(teachers[j] | {teacher_names[i]}) <= teacher_limit
+                    ):
+                        bins[j].append(i)
+                        sizes[j] += step_lengths[i]
+                        teachers[j].add(teacher_names[i])
+                        break
+                else:
+                    bins.append([i])
+                    sizes.append(step_lengths[i])
+                    teachers.append({teacher_names[i]})
+            return bins
         if balance_by_flops:
             total_tokens = sum(step_lengths)
             num_mbs = max(1, (total_tokens + max_per_bin - 1) // max_per_bin)
@@ -86,6 +121,7 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    teacher_names: list[str] | None = None,
 ) -> tuple[list[list[int]], list[list[list[int]]], list[int], list[int]]:
     """Compute the per-rank DP partition and micro-batch schedule.
 
@@ -113,6 +149,18 @@ def build_dp_schedule(
     cp_size = train_parallel_config["cp_size"]
     vpp_size = train_parallel_config["vpp_size"]
     mb_group = train_parallel_config["microbatch_group_size_per_vp_stage"]
+    teacher_limit = getattr(args, "distill_max_teachers_per_microbatch", 0)
+    if teacher_limit:
+        if teacher_limit not in (1, 2) or not getattr(args, "full_vocab_distillation", False):
+            raise ValueError("Teacher-aware packing requires full-vocabulary distillation and a limit of 1 or 2")
+        if not args.use_dynamic_batch_size:
+            raise ValueError("Teacher-aware packing requires dynamic batching")
+        if vpp_size != 1:
+            raise ValueError("Teacher-aware packing requires non-interleaved pipeline execution")
+        if teacher_names is None or len(teacher_names) != len(total_lengths):
+            raise ValueError("Teacher names must align with every training sample")
+        if any(not isinstance(name, str) or not name for name in teacher_names):
+            raise ValueError("Teacher-aware packing requires nonempty teacher identities")
 
     max_per_bin = None
     if args.use_dynamic_batch_size:
@@ -147,6 +195,7 @@ def build_dp_schedule(
         step_rollouts = rollout_ids[step_i * global_batch_size : (step_i + 1) * global_batch_size]
         sample_indices = [pos for rid in step_rollouts for pos in rollout_id_to_samples[rid]]
         step_lengths = [total_lengths[i] for i in sample_indices]
+        step_teachers = [teacher_names[i] for i in sample_indices] if teacher_limit else None
         global_batch_sizes.append(global_batch_size)
         assert len(sample_indices) >= dp_size, (
             f"step {step_i}: {len(sample_indices)} samples < dp_size {dp_size}; "
@@ -161,6 +210,8 @@ def build_dp_schedule(
             use_dynamic_batch_size=args.use_dynamic_batch_size,
             max_per_bin=max_per_bin,
             micro_batch_size=getattr(args, "micro_batch_size", None),
+            teacher_names=step_teachers,
+            teacher_limit=teacher_limit,
             balance_by_flops=args.balance_by_flops,
         )
 
@@ -196,6 +247,15 @@ def build_dp_schedule(
             rank_mbs_idx = get_seqlen_balanced_partitions(mbs_weights, dp_size, equal_size=True)
         else:
             rank_mbs_idx = [list(range(r, K, dp_size)) for r in range(dp_size)]
+        if teacher_limit:
+            assert step_teachers is not None
+            for rank in rank_mbs_idx:
+                rank.sort(
+                    key=lambda j: (
+                        tuple(sorted({step_teachers[i] for i in step_mbs[j]})),
+                        -sum(step_lengths[i] for i in step_mbs[j]),
+                    )
+                )
 
         # 4. Build per-rank partitions (global sample indices) and micro_batch_indices
         # (local indices into partitions[r]).

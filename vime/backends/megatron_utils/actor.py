@@ -179,6 +179,10 @@ class MegatronTrainRayActor(TrainRayActor):
     @timer
     def sleep(self) -> None:
         assert self.args.offload_train
+        if getattr(self.args, "distillation", None):
+            from .teacher_head_step import offload_teacher_heads
+
+            offload_teacher_heads()
 
         clear_memory(clear_host_memory=True)
         print_memory("before offload model")

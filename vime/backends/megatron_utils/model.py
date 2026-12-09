@@ -571,6 +571,11 @@ def train_one_step(
     """
     args = get_args()
 
+    # Excluded responses consume input data but must not dilute valid-response
+    # loss or advance Adam/weight decay when the entire step is excluded.
+    loss_sizes = data_iterator[0].rollout_data.get("loss_global_batch_sizes")
+    loss_batch_size = loss_sizes[step_id] if loss_sizes is not None else step_global_batch_size
+
     # Set grad to zero.
     for model_chunk in model:
         model_chunk.zero_grad_buffer()
@@ -620,6 +625,8 @@ def train_one_step(
                     "rollout_topk_log_probs",
                     "rollout_top_p_log_probs",
                     "teacher_log_probs",
+                    "teacher_hidden_states",
+                    "teacher_names",
                     "rollout_mask_sums",
                     # Only present when dumping train debug data; lets the loss
                     # snapshot each sample's log_probs keyed by rollout position.
@@ -630,11 +637,19 @@ def train_one_step(
             args.allgather_cp,
         )
 
+        if head_step is not None:
+            batch["_teacher_head_batch"] = head_step.begin(head_step.next_index)
+        if hidden_step is not None:
+            batch["_prefetched_teacher_hidden_states"] = hidden_step.begin(hidden_step.next_index)
+
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             old_stage = os.environ["ROUTING_REPLAY_STAGE"]
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
+        student_output_weight = None
         if return_schedule_plan:
+            if getattr(args, "distillation", None):
+                raise ValueError("Full-vocabulary distillation does not support combined 1f1b")
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
             position_ids = None
             output_tensor = model.build_schedule_plan(
@@ -687,6 +702,11 @@ def train_one_step(
                     batch,
                     args.dspark_target_layer_ids,
                 )
+            elif getattr(args, "distillation", None):
+                from .distillation import forward_student_hidden
+
+                forward_kwargs["fp32_output"] = False
+                output_tensor, student_output_weight = forward_student_hidden(model, **forward_kwargs)
             else:
                 output_tensor = model(**forward_kwargs)
 
@@ -705,22 +725,36 @@ def train_one_step(
                 dspark_outputs,
                 dspark_config,
             )
-        return output_tensor, partial(loss_function, args, batch, num_microbatches, step_global_batch_size)
+        return output_tensor, partial(
+            loss_function,
+            args,
+            batch,
+            num_microbatches,
+            max(1, loss_batch_size),
+            student_output_weight=student_output_weight,
+        )
 
-    # Forward pass.
-    forward_backward_func = get_forward_backward_func()
-    losses_reduced = forward_backward_func(
-        forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
-        data_iterator=data_iterator,
-        model=model,
-        num_microbatches=num_microbatches,
-        seq_length=args.seq_length,
-        micro_batch_size=args.micro_batch_size,
-        decoder_seq_length=args.decoder_seq_length,
-        forward_only=False,
-    )
+    from .teacher_head_step import teacher_prefetch_step
 
-    valid_step = True
+    track_distill_perf = getattr(args, "distillation", None) is not None and torch.cuda.is_available()
+    if track_distill_perf:
+        torch.cuda.reset_peak_memory_stats()
+        args._kl_timing_events = []
+
+    with teacher_prefetch_step(args, model, data_iterator, num_microbatches) as (head_step, hidden_step):
+        forward_backward_func = get_forward_backward_func()
+        losses_reduced = forward_backward_func(
+            forward_step_func=_wrap_forward_step_with_microbatch_pbar(forward_step, microbatch_pbar),
+            data_iterator=data_iterator,
+            model=model,
+            num_microbatches=num_microbatches,
+            seq_length=args.seq_length,
+            micro_batch_size=args.micro_batch_size,
+            decoder_seq_length=args.decoder_seq_length,
+            forward_only=False,
+        )
+
+    valid_step = loss_batch_size > 0
     grad_norm = float("nan")
     if not getattr(args, "check_for_nan_in_loss_and_grad", True):
         found_inf_flag = optimizer.prepare_grads()
@@ -729,9 +763,9 @@ def train_one_step(
         else:
             grad_norm = optimizer.get_grad_norm()
             if isinstance(grad_norm, torch.Tensor):
-                valid_step = not (torch.isnan(grad_norm) or torch.isinf(grad_norm))
+                valid_step = valid_step and not (torch.isnan(grad_norm) or torch.isinf(grad_norm))
             else:
-                valid_step = not (math.isnan(grad_norm) or math.isinf(grad_norm))
+                valid_step = valid_step and not (math.isnan(grad_norm) or math.isinf(grad_norm))
 
     # CI check: verify only MTP parameters have non-zero gradients when truncation happens
     # This check must happen before optimizer.step() as gradients may be modified during step
@@ -761,11 +795,29 @@ def train_one_step(
         loss_reduced = train_metric_utils.reduce_train_step_metrics(
             losses_reduced,
             calculate_per_token_loss=args.calculate_per_token_loss,
-            step_global_batch_size=step_global_batch_size,
+            step_global_batch_size=max(1, loss_batch_size),
             cp_size=mpu.get_context_parallel_world_size(),
             dp_with_cp_group=mpu.get_data_parallel_group(with_context_parallel=True),
         )
-        return loss_reduced, grad_norm
+        if loss_sizes is not None:
+            loss_reduced["valid_rollouts"] = loss_batch_size
+            loss_reduced["skipped_empty_batch"] = int(loss_batch_size == 0)
+        if track_distill_perf:
+            torch.cuda.synchronize()
+            kl_s = sum(s.elapsed_time(e) for s, e in getattr(args, "_kl_timing_events", ())) / 1000.0
+            args._kl_timing_events = None
+            peak_gib = torch.cuda.max_memory_allocated() / (1024**3)
+            loss_reduced["t_learner_kl_and_head"] = kl_s
+            loss_reduced["learner_cuda_allocated_peak_gib"] = peak_gib
+            logger.info(
+                "BENCH_LEARNER rollout=%s step=%s t_kl_and_head=%.4f peak_cuda_gib=%.4f",
+                rollout_id,
+                step_id,
+                kl_s,
+                peak_gib,
+            )
+        loss_reduced.update(train_metric_utils.collect_aux_output_metrics())
+        return loss_reduced, (0.0 if loss_batch_size == 0 else grad_norm)
     return {}, grad_norm
 
 

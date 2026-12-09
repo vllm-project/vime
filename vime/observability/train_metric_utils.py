@@ -173,10 +173,13 @@ def log_rollout_data(
             "rollout_top_p_log_probs",
             "rollout_routed_experts",
             "global_batch_sizes",
+            "loss_global_batch_sizes",
             "num_microbatches",
             "micro_batch_indices",
             "source_names",
             "local_raw_reward",
+            "teacher_hidden_states",
+            "teacher_names",
         }
         per_rollout_mean_keys = {
             "log_probs",
@@ -406,3 +409,10 @@ def log_perf_data(
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     logging_utils.log(args, log_dict, step_key="rollout/step")
+
+
+def collect_aux_output_metrics() -> dict[str, float]:
+    """Snapshot process-wide vLLM AuxOutput I/O metrics for train-step logging."""
+    from vime.utils.hidden_states import collect_aux_output_metrics as _collect
+
+    return _collect()
