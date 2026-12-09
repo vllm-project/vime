@@ -36,6 +36,7 @@ def add_default_ray_env_vars(env_vars: dict[str, str] | None = None) -> dict[str
     inherited = {
         key: os.environ[key]
         for key in (
+            "MC_GID_INDEX",
             "MC_METADATA_HTTP_TOKEN",
             "MOONCAKE_AUX_CONFIG_PATH",
             "RAY_AUTH_TOKEN",
