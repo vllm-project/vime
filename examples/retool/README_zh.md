@@ -13,6 +13,10 @@ Retool 示例提供了：
 - `generate_with_retool.py`：主生成函数，支持工具调用
 - `tool_sandbox.py`：工具执行与安全管理
 - `sft_data_processing.py`：处理 SFT 数据集
+- `rl_data_preprocess.py`：将 DAPO RL 数据集转换为 prompt/label JSONL
+- `retool_qwen3_4b_sft.sh`：启动 SFT 训练
+- `retool_qwen3_4b_rl.sh`：启动 RL 训练
+- `requirements.txt`：本示例的额外依赖
 
 ## 奖励设计
 RL 奖励函数（`generate_with_retool.reward_func`）在数学正确性奖励的基础上采用了**工具感知的奖励塑形**策略：
@@ -56,6 +60,13 @@ docker run -d --name vime-npu -it --net=host --shm-size=1024g \
     $IMAGE
 
 docker exec -it vime-npu bash
+```
+
+进入容器后，从仓库根目录安装本示例的额外依赖：
+
+```bash
+cd /root/vime
+pip install -r examples/retool/requirements.txt
 ```
 
 ### 2. 下载

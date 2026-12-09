@@ -108,6 +108,19 @@ def test_missing_model_logprobs_are_not_replaced_with_zeros(example, monkeypatch
         run(module, args)
 
 
+@pytest.mark.parametrize("example", [("search-r1", "generate_with_search")], indirect=True)
+@pytest.mark.parametrize("format_score", [0.0, 0.2])
+def test_search_format_score_changes_structural_reward(example, monkeypatch, format_score):
+    module, args = example
+    monkeypatch.setitem(module.SEARCH_R1_CONFIGS, "format_score", format_score)
+    sample = Sample(
+        prompt="<|im_start|>assistant\n",
+        response="<think>Reasoning.</think><answer>wrong</answer>",
+        label={"ground_truth": {"target": ["correct"]}},
+    )
+    assert asyncio.run(module.reward_func(args, sample)) == pytest.approx(format_score)
+
+
 @pytest.mark.parametrize("example", [("retool", "generate_with_retool")], indirect=True)
 def test_retool_prompt_preserves_boxed_answer_marker(example):
     module, _ = example

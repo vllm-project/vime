@@ -190,6 +190,11 @@ SEARCH_R1_CONFIGS = {
 }
 ```
 
+`format_score` controls the structural component of the reward. With the default
+value of `0.2`, a well-formed response without a correct answer receives `0.2`.
+For an extracted correct answer with an invalid structure, this value is deducted
+from the correctness reward. Set it to `0` to disable this component.
+
 #### Using Local Search
 
 - Set `"search_backend": "local"`

@@ -160,7 +160,6 @@ def compute_score_em(
     structure_format_score=0,
     final_format_score=0,
     retrieval_score=0,
-    format_score=0,
     score=1.0,
 ):
     """The scoring function for exact match (EM).
@@ -168,8 +167,13 @@ def compute_score_em(
     Args:
         solution_str: the solution text
         ground_truth: the ground truth
-        method: the method to extract the solution, choices are 'strict' and 'flexible'
-        format_score: the score for the format
+        method: reserved for compatibility; currently unused
+        structure_format_score: reward for valid structure, also deducted from
+            a correct answer's reward when its structure is invalid
+        final_format_score: fallback reward for an extracted incorrect answer
+            when its structure is invalid
+        retrieval_score: additional reward for a matching retrieval passage
+            when the structure is valid and the answer is not correct
         score: the score for the correct answer
     """
     is_valid_format, _ = is_valid_sequence(solution_str)

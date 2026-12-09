@@ -207,7 +207,7 @@ async def reward_func(args, sample, **kwargs):
     score = compute_score_em(
         solution_str=sample.prompt + sample.response,
         ground_truth=sample.label["ground_truth"],
-        format_score=SEARCH_R1_CONFIGS["format_score"],
+        structure_format_score=SEARCH_R1_CONFIGS["format_score"],
     )
 
     return score

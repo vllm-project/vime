@@ -13,6 +13,10 @@ The retool example provides:
 - `generate_with_retool.py`: Main generation function with tool support
 - `tool_sandbox.py`: Tool execution and safety management
 - `sft_data_processing.py`: Process SFT dataset
+- `rl_data_preprocess.py`: Convert the DAPO RL dataset to prompt/label JSONL
+- `retool_qwen3_4b_sft.sh`: Launch SFT training
+- `retool_qwen3_4b_rl.sh`: Launch RL training
+- `requirements.txt`: Additional dependencies for this example
 
 ## Reward Design
 The RL reward function (`generate_with_retool.reward_func`) uses a **tool-aware reward shaping** strategy on top of the math accuracy reward:
@@ -56,6 +60,14 @@ docker run -d --name vime-npu -it --net=host --shm-size=1024g \
 
 docker exec -it vime-npu bash
 ```
+
+Inside the container, install the example's additional dependencies from the repository root:
+
+```bash
+cd /root/vime
+pip install -r examples/retool/requirements.txt
+```
+
 ### 2. Download
 ```
 # For SFT part, you can use later model to RL directly and skip SFT.
