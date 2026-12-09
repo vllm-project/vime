@@ -136,34 +136,52 @@ def test_raw_loader_uses_hf_vision_name_directly():
 
 
 @pytest.mark.unit
-def test_raw_loader_uses_individual_mtp_expert_weights():
+@pytest.mark.parametrize("stacked", [False, True])
+def test_raw_loader_reads_mtp_expert_weights(stacked):
     gate = torch.randn(4, 3)
     up = torch.randn(4, 3)
     down = torch.randn(3, 4)
     tensors = {
-        "mtp.layers.0.mlp.experts.7.gate_proj.weight": gate,
-        "mtp.layers.0.mlp.experts.7.up_proj.weight": up,
-        "mtp.layers.0.mlp.experts.7.down_proj.weight": down,
+        "mtp.layers.0.mlp.experts.1.gate_proj.weight": gate,
+        "mtp.layers.0.mlp.experts.1.up_proj.weight": up,
+        "mtp.layers.0.mlp.experts.1.down_proj.weight": down,
     }
-    reader = types.SimpleNamespace(get_tensor=tensors.__getitem__)
+
+    if stacked:
+        tensors = {
+            "mtp.layers.0.mlp.experts.gate_up_proj": torch.stack(
+                [torch.zeros_like(torch.cat((gate, up))), torch.cat((gate, up))]
+            ),
+            "mtp.layers.0.mlp.experts.down_proj": torch.stack([torch.zeros_like(down), down]),
+        }
+
+    # Expert loading probes the reader with `in`, which SimpleNamespace cannot support.
+    class Reader:
+        def __contains__(self, name):
+            return name in tensors
+
+        def get_tensor(self, name):
+            return tensors[name]
+
+    reader = Reader()
     config = types.SimpleNamespace(
         text_config=types.SimpleNamespace(tie_word_embeddings=False),
         tie_word_embeddings=False,
     )
 
     fc1 = qwen3_5_hf_tensor(
-        "module.module.language_model.mtp.layers.0.transformer_layer.mlp.experts.linear_fc1.weight7",
+        "module.module.language_model.mtp.layers.0.transformer_layer.mlp.experts.linear_fc1.weight1",
         reader,
         config,
     )
     fc2 = qwen3_5_hf_tensor(
-        "module.module.language_model.mtp.layers.0.transformer_layer.mlp.experts.linear_fc2.weight7",
+        "module.module.language_model.mtp.layers.0.transformer_layer.mlp.experts.linear_fc2.weight1",
         reader,
         config,
     )
 
     assert torch.equal(fc1, torch.cat((gate, up)))
-    assert fc2 is down
+    torch.testing.assert_close(fc2, down)
 
 
 @pytest.mark.unit
@@ -189,6 +207,30 @@ def test_raw_loader_shards_swiglu_and_grouped_moe_fc2():
         partition_stride=1,
     )
     assert torch.equal(fc2_shard, fc2[:, 3:])
+
+
+@pytest.mark.unit
+def test_replicated_gdn_in_proj_params_pass_through():
+    """Regression: the four replicated GDN in_proj entries must pass through
+    Megatron->HF conversion (they previously raised ValueError("Unknown
+    parameter name") when dropped from the passthrough list)."""
+    args = types.SimpleNamespace(
+        kv_channels=None,
+        hidden_size=8,
+        num_attention_heads=4,
+        num_query_groups=2,
+    )
+
+    for suffix in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a"):
+        name = "module.module.language_model.decoder.layers.3.self_attention." f"linear_attn.{suffix}.weight"
+        tensor = torch.arange(12 * 8, dtype=torch.float32).reshape(12, 8)
+
+        converted = dict(convert_qwen3_5_to_hf(args, name, tensor))
+
+        expected_key = f"model.language_model.layers.3.linear_attn.{suffix}.weight"
+        assert list(converted) == [expected_key]
+        # Passthrough must yield the exact same tensor object, not a copy.
+        assert converted[expected_key] is tensor
 
 
 @pytest.mark.unit

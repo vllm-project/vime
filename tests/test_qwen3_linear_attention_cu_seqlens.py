@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 NUM_GPUS = 0
 
@@ -28,11 +29,14 @@ def install_megatron_stubs() -> None:
     inference_mod = types.ModuleType("megatron.core.inference")
     inference_contexts_mod = types.ModuleType("megatron.core.inference.contexts")
     packed_seq_mod = types.ModuleType("megatron.core.packed_seq_params")
+    parallel_state_mod = types.ModuleType("megatron.core.parallel_state")
+    tensor_parallel_layers_mod = types.ModuleType("megatron.core.tensor_parallel.layers")
     transformer_mod = types.ModuleType("megatron.core.transformer")
     transformer_module_mod = types.ModuleType("megatron.core.transformer.module")
     spec_utils_mod = types.ModuleType("megatron.core.transformer.spec_utils")
     transformer_block_mod = types.ModuleType("megatron.core.transformer.transformer_block")
     transformer_layer_mod = types.ModuleType("megatron.core.transformer.transformer_layer")
+    utils_mod = types.ModuleType("megatron.core.utils")
 
     @dataclass
     class PackedSeqParams:
@@ -66,10 +70,15 @@ def install_megatron_stubs() -> None:
     gpt_layer_specs_mod.get_gpt_decoder_block_spec = lambda *args, **kwargs: None
     inference_contexts_mod.BaseInferenceContext = type("BaseInferenceContext", (), {})
     packed_seq_mod.PackedSeqParams = PackedSeqParams
+    parallel_state_mod.get_tensor_model_parallel_world_size = lambda: 1
+    tensor_parallel_layers_mod.ColumnParallelLinear = FakeParallelLinear
+    tensor_parallel_layers_mod.RowParallelLinear = FakeParallelLinear
     transformer_module_mod.MegatronModule = MegatronModule
     spec_utils_mod.ModuleSpec = ModuleSpec
     transformer_block_mod.get_num_layers_to_build = lambda *args, **kwargs: 0
     transformer_layer_mod.get_transformer_layer_offset = lambda *args, **kwargs: 0
+    utils_mod.divide = lambda x, y: x // y
+    utils_mod.init_method_normal = lambda std: (lambda tensor: tensor)
 
     core_mod.mpu = mpu_stub
     core_mod.tensor_parallel = tensor_parallel_stub
@@ -82,16 +91,29 @@ def install_megatron_stubs() -> None:
     sys.modules["megatron.core.inference"] = inference_mod
     sys.modules["megatron.core.inference.contexts"] = inference_contexts_mod
     sys.modules["megatron.core.packed_seq_params"] = packed_seq_mod
+    sys.modules["megatron.core.parallel_state"] = parallel_state_mod
+    sys.modules["megatron.core.tensor_parallel.layers"] = tensor_parallel_layers_mod
     sys.modules["megatron.core.transformer"] = transformer_mod
     sys.modules["megatron.core.transformer.module"] = transformer_module_mod
     sys.modules["megatron.core.transformer.spec_utils"] = spec_utils_mod
     sys.modules["megatron.core.transformer.transformer_block"] = transformer_block_mod
     sys.modules["megatron.core.transformer.transformer_layer"] = transformer_layer_mod
+    sys.modules["megatron.core.utils"] = utils_mod
+
+
+class FakeParallelLinear(nn.Module):
+    def __init__(self, in_features, out_features, config=None, init_method=None, bias=True, **kwargs):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(out_features, in_features))
+
+    def forward(self, x):
+        return F.linear(x, self.weight), None
 
 
 class FakeShortConvolution(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
+        self.weight = nn.Parameter(torch.zeros(1))
 
     def forward(self, x, cu_seqlens=None, **kwargs):
         return x, None
@@ -100,9 +122,17 @@ class FakeShortConvolution(nn.Module):
 class FakeFusedRMSNormGated(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
+        self.weight = nn.Parameter(torch.ones(args[0]))
 
     def forward(self, x, z):
         return x
+
+
+def make_fla_npu_stub() -> types.ModuleType:
+    fla_npu_mod = types.ModuleType("vime_plugins.ascend.gdn")
+    fla_npu_mod.QwenStyleRMSNormGated = FakeFusedRMSNormGated
+    fla_npu_mod.ShortConvolution = FakeShortConvolution
+    return fla_npu_mod
 
 
 def make_config() -> SimpleNamespace:
@@ -126,6 +156,37 @@ def load_module(module_name: str):
     return importlib.import_module(module_name)
 
 
+@pytest.mark.parametrize("backend", ["fla", "fla_npu"])
+@pytest.mark.parametrize("tp_size,sequence_parallel", [(1, False), (2, True), (2, False)])
+def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, backend, tp_size, sequence_parallel):
+    module = load_module("vime_plugins.models.qwen3_5_tp")
+    monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(module, "ColumnParallelLinear", FakeParallelLinear)
+    monkeypatch.setattr(module, "RowParallelLinear", FakeParallelLinear)
+    monkeypatch.setattr(module.accelerator, "current_device", lambda: "cpu")
+    monkeypatch.setattr(module, "ShortConvolution", FakeShortConvolution)
+    monkeypatch.setattr(module, "FusedRMSNormGated", FakeFusedRMSNormGated)
+    monkeypatch.setattr(module, "get_chunk_gated_delta_rule", lambda backend: None)
+    monkeypatch.setitem(sys.modules, "vime_plugins.ascend.gdn", make_fla_npu_stub())
+    kwargs = dict(
+        config=make_config(),
+        layer_idx=0,
+        args=SimpleNamespace(qwen_gdn_backend=backend),
+        megatron_config=SimpleNamespace(sequence_parallel=sequence_parallel),
+    )
+    if tp_size > 1 and not sequence_parallel:
+        with pytest.raises(ValueError, match="requires --sequence-parallel"):
+            module.Qwen3_5GatedDeltaNetTP(**kwargs)
+        return
+    layer = module.Qwen3_5GatedDeltaNetTP(**kwargs)
+    assert layer.norm.weight.sequence_parallel == sequence_parallel
+    assert not getattr(layer.norm.weight, "average_gradients_across_tp_domain", False)
+    assert layer.norm.weight.shape == (make_config().linear_value_head_dim,)
+    # The wrapper gathers the input sequence before these projections.
+    assert layer.in_proj.sequence_parallel is False
+    assert layer.out_proj.sequence_parallel is False
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
     ("module_name", "class_name", "args", "expected_backend"),
@@ -136,6 +197,13 @@ def load_module(module_name: str):
             "Qwen3_5GatedDeltaNet",
             SimpleNamespace(qwen_gdn_backend="flashqla"),
             "flashqla",
+        ),
+        ("vime_plugins.models.qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", None, "fla"),
+        (
+            "vime_plugins.models.qwen3_5_tp",
+            "Qwen3_5GatedDeltaNetTP",
+            SimpleNamespace(qwen_gdn_backend="fla_npu"),
+            "fla_npu",
         ),
         ("vime_plugins.models.qwen3_next", "Qwen3NextGatedDeltaNet", None, "fla"),
         (
@@ -158,6 +226,12 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
     monkeypatch.setattr(module.accelerator, "current_device", lambda: "cpu")
     monkeypatch.setattr(module, "ShortConvolution", FakeShortConvolution, raising=False)
     monkeypatch.setattr(module, "FusedRMSNormGated", FakeFusedRMSNormGated, raising=False)
+    monkeypatch.setitem(sys.modules, "vime_plugins.ascend.gdn", make_fla_npu_stub())
+
+    if class_name == "Qwen3_5GatedDeltaNetTP":
+        monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(module, "ColumnParallelLinear", FakeParallelLinear)
+        monkeypatch.setattr(module, "RowParallelLinear", FakeParallelLinear)
 
     chunk_calls = []
     selected_backends = []
@@ -169,9 +243,9 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
         *,
         g,
         beta,
-        initial_state,
-        output_final_state,
         use_qk_l2norm_in_kernel,
+        initial_state=None,
+        output_final_state=False,
         cu_seqlens=None,
         **kwargs,
     ):
@@ -197,6 +271,20 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
     assert output.shape == hidden_states.shape
     assert len(chunk_calls) == 1
     assert torch.equal(chunk_calls[0], cu_seqlens)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "module_name, class_name",
+    [
+        ("vime_plugins.models.qwen3_5", "Qwen3_5GatedDeltaNet"),
+        ("vime_plugins.models.qwen3_next", "Qwen3NextGatedDeltaNet"),
+    ],
+)
+def test_replicated_gdn_rejects_npu_kernel_layout(module_name, class_name):
+    module = load_module(module_name)
+    with pytest.raises(ValueError, match="fla_npu"):
+        getattr(module, class_name)(make_config(), layer_idx=0, args=SimpleNamespace(qwen_gdn_backend="fla_npu"))
 
 
 @pytest.mark.unit
@@ -236,6 +324,8 @@ def test_cp_wrapper_preserves_packed_outputs_and_gradients(monkeypatch, cp_size,
     expected = torch.cat([(seq * weight).tanh().cumsum(0) for seq in baseline.split(lengths)], dim=0)
     gathered = tuple(full[local_indices(rank)] for rank in range(cp_size))
     monkeypatch.setattr(module.mpu, "get_context_parallel_world_size", lambda: cp_size)
+    monkeypatch.setattr(module.mpu, "get_context_parallel_group", lambda: None)
+    monkeypatch.setattr(module.mpu, "get_tensor_model_parallel_group", lambda: None)
     monkeypatch.setattr(module.dist_nn, "all_gather", lambda value, group: gathered)
 
     def sp_gather(value, *, tensor_parallel_output_grad, group):
