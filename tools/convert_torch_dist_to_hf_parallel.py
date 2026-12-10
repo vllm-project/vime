@@ -456,9 +456,14 @@ if __name__ == "__main__":
         hf_config = AutoConfig.from_pretrained(args.origin_hf_dir, trust_remote_code=True)
         args.model_name = type(hf_config).__name__.lower()
 
-    from megatron.core.dist_checkpointing import load_common_state_dict
+    # Legacy checkpoints can be converted without installing Megatron.
+    common_path = os.path.join(args.input_dir, "common.pt")
+    if os.path.exists(common_path):
+        megatron_args = torch.load(common_path, weights_only=False)["args"]
+    else:
+        from megatron.core.dist_checkpointing import load_common_state_dict
 
-    megatron_args = load_common_state_dict(args.input_dir)["args"]
+        megatron_args = load_common_state_dict(args.input_dir)["args"]
 
     load_max_workers = args.load_max_workers
     save_max_workers = args.save_max_workers
