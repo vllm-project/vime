@@ -44,8 +44,6 @@ steps:
                 value: image-build
               - label: "run-npu-ci-smk"
                 value: smk
-              - label: "run-npu-ci-full-weight-checker (8 A5 NPUs, Qwen3-30B-A3B)"
-                value: full-weight-checker
               - label: "run-npu-ci-nightly"
                 value: nightly
 
