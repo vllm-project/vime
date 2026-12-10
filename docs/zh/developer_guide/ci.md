@@ -24,8 +24,7 @@ block step。可以选择一个或多个套件：
 
 - `short`
 - `vllm-config`
-- `megatron`
-- `full-weight-checker`（八张 GPU 验证完整 48 层 Qwen3-30B-A3B）
+- `megatron`（包含三卡 EP2 和八卡全模型 weight-checker 任务）
 - `vime-customized`
 - `precision`
 - `ckpt`

@@ -32,9 +32,6 @@ SUITES = {
         ("test_qwen3.5_0.8B_gsm8k_short.py", 4, "", {}),
         ("test_qwen2.5_0.5B_fully_async_short.py", 4, "", {}),
     ],
-    "full-weight-checker": [
-        ("test_qwen3_moe_weight_checker.py", 8, "--full-model", {"VIME_ACCELERATOR": "cuda"}),
-    ],
     "vllm-config": [
         ("test_qwen2.5_0.5B_vllm_config.py", 8, "", {}),
         ("test_qwen2.5_0.5B_vllm_config_distributed.py", 8, "", {}),
@@ -43,6 +40,12 @@ SUITES = {
     ],
     "megatron": [
         ("test_qwen3_moe_weight_checker.py", 3, "", {"VIME_ACCELERATOR": "cuda"}),
+        (
+            "test_qwen3_moe_weight_checker.py",
+            8,
+            "--full-model",
+            {"VIME_ACCELERATOR": "cuda", "CUDA_DEVICE_MAX_CONNECTIONS": "1"},
+        ),
         ("test_full_disk_weight_update.py", 4, "", {}),
         ("test_quick_start_glm4_9B.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_glm4.7_30B_A3B_pd_mooncake.py", 8, "", {}),

@@ -105,13 +105,15 @@ SUITES = {
             A5_4,
             env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2", "VIME_ACCELERATOR": "npu"},
         ),
-    ],
-    "full-weight-checker": [
         Case(
             "test_qwen3_moe_weight_checker.py",
             A5_8,
             extra_args="--full-model",
-            env={"ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7", "VIME_ACCELERATOR": "npu"},
+            env={
+                "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7",
+                "VIME_ACCELERATOR": "npu",
+                "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            },
             timeout_in_minutes=360,
         ),
     ],
