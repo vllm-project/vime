@@ -48,7 +48,6 @@ from fla_npu.ops.ascendc import recompute_w_u_fwd as ascendc_recompute_w_u_fwd
 from fla_npu.ops.triton import autocast_custom_bwd, autocast_custom_fwd, input_guard, l2norm_bwd, l2norm_fwd
 
 _disable_compile = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
-_DEFAULT_VARLEN_CHUNK_SIZES = (16, 32, 64, 128, 608 * 2)
 
 
 # ---------------------------------------------------------------------------
@@ -56,23 +55,7 @@ _DEFAULT_VARLEN_CHUNK_SIZES = (16, 32, 64, 128, 608 * 2)
 # ---------------------------------------------------------------------------
 
 
-def cdiv_torch(a, b):
-    return (a + b - 1) // b
-
-
-def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
-    return cu_seqlens[1:] - cu_seqlens[:-1]
-
-
-def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
-    indices = torch.cat([torch.arange(n) for n in cdiv_torch(prepare_lens(cu_seqlens), chunk_size).tolist()])
-    return torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1).to(cu_seqlens)
-
-
-def prepare_chunk_indices_list(cu_seqlens, chunk_size: int):
-    if isinstance(cu_seqlens, torch.Tensor):
-        cu_seqlens = [int(x) for x in cu_seqlens.detach().cpu().tolist()]
-
+def prepare_chunk_indices_list(cu_seqlens: list[int], chunk_size: int):
     indices = []
     for seq_idx in range(len(cu_seqlens) - 1):
         length = int(cu_seqlens[seq_idx + 1]) - int(cu_seqlens[seq_idx])
@@ -109,84 +92,35 @@ def _flatten_varlen_x(x: torch.Tensor, cu_seqlens):
 # ---------------------------------------------------------------------------
 
 
-def _next_power_of_two(value: int) -> int:
-    value = max(int(value), 1)
-    return 1 << (value - 1).bit_length()
-
-
 def _cumsum_block_t(g: torch.Tensor, chunk_size: int) -> int:
     if g.dim() != 3:
         raise ValueError(f"AscendC chunk_local_cumsum expects rank-3 input, got shape={tuple(g.shape)}.")
-    return _next_power_of_two((1 << 17) // int(chunk_size))
+    value = max((1 << 17) // int(chunk_size), 1)
+    return 1 << (value - 1).bit_length()
 
 
 def _ensure_varlen_metadata(g, cu_seqlens, chunk_size):
-    """Build the cu_seqlens / chunk-index metadata for the whole fwd/bwd chain.
-
-    The AscendC kernels take Python-list cu_seqlens / chunk_indices while some
-    helpers take tensors, so both representations are precomputed for every
-    chunk size any kernel in the chain may request.
-    """
-    cu_seqlens = cu_seqlens.to(device=g.device, dtype=torch.int64)
+    """Read sequence boundaries once and build the two host-side index lists used by the kernels."""
     cu_seqlens_list = _as_int_list(cu_seqlens)
-    cumsum_block_t = _cumsum_block_t(g, chunk_size)
-    required_sizes = set(_DEFAULT_VARLEN_CHUNK_SIZES)
-    required_sizes.add(int(chunk_size))
-    required_sizes.add(cumsum_block_t)
-    tensor_indices = {}
-    list_indices = {}
-    for size in required_sizes:
-        key = str(size)
-        tensor_indices[key] = prepare_chunk_indices(cu_seqlens, size)
-        list_indices[key] = prepare_chunk_indices_list(cu_seqlens_list, size)
-    return cu_seqlens, cu_seqlens_list, tensor_indices, list_indices
-
-
-def _chunk_tensor(chunk_indices, chunk_size: int):
-    if chunk_indices is None:
-        return None
-    return chunk_indices.get(str(chunk_size))
-
-
-def _chunk_list(chunk_indices_list, chunk_size: int):
-    if chunk_indices_list is None:
-        return None
-    return chunk_indices_list.get(str(chunk_size))
-
-
-def recompute_w_u(k, v, beta, A, g, *, chunk_size, cu_seqlens, chunk_indices):
-    w, u = ascendc_recompute_w_u_fwd(
-        k,
-        v,
-        beta,
-        A,
-        chunk_size,
-        g=g,
-        gk=None,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-    )
-    return w, u
+    chunk_indices = prepare_chunk_indices_list(cu_seqlens_list, chunk_size)
+    cumsum_chunk_indices = prepare_chunk_indices_list(cu_seqlens_list, _cumsum_block_t(g, chunk_size))
+    return cu_seqlens_list, chunk_indices, cumsum_chunk_indices
 
 
 def chunk_local_cumsum_bwd(dg, *, cu_seqlens, chunk_indices, chunk_size):
     """Reverse chunk-local cumsum of the g gradient ([B, T, H] in and out)."""
     # AscendC chunk_local_cumsum expects [B, H, T] head-first input and
-    # float32 output; the chunk indices are looked up at the cumsum block
-    # size, matching what `_ensure_varlen_metadata` precomputes.
+    # float32 output; chunk_indices already uses the cumsum block size.
     dg_bht = dg.transpose(1, 2).contiguous()
-    cumsum_block_t = _cumsum_block_t(dg_bht, chunk_size)
     op_kwargs = {
         "reverse": True,
         "scale": 1.0,
         "head_first": True,
         "output_dtype": "float32",
     }
-    cu_list = _as_int_list(cu_seqlens)
-    chunk_list = _as_int_list(_chunk_tensor(chunk_indices, cumsum_block_t))
-    if cu_list is not None or chunk_list is not None:
-        op_kwargs["cu_seqlens"] = cu_list
-        op_kwargs["chunk_indices_out"] = chunk_list
+    if cu_seqlens is not None or chunk_indices is not None:
+        op_kwargs["cu_seqlens"] = cu_seqlens
+        op_kwargs["chunk_indices_out"] = chunk_indices
     out = ascendc_ops.chunk_local_cumsum(dg_bht.float(), chunk_size, **op_kwargs)
     return out.transpose(1, 2).contiguous()
 
@@ -292,15 +226,6 @@ class AscendCCausalConv1dFunction(torch.autograd.Function):
         return dx, dw, None, None
 
 
-def causal_conv1d_ascendc(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    H: int,
-    cu_seqlens: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return AscendCCausalConv1dFunction.apply(x, weight, H, cu_seqlens)
-
-
 # ---------------------------------------------------------------------------
 # GDN forward / backward
 # ---------------------------------------------------------------------------
@@ -314,10 +239,9 @@ def flash_chunk_gated_delta_rule_fwd(
     beta,
     scale,
     cu_seqlens_list=None,
-    chunk_indices_list=None,
+    chunk_indices=None,
     chunk_size: int = 64,
 ):
-    chunk_list = _chunk_list(chunk_indices_list, chunk_size)
     # The composite AscendC kernel runs the whole forward (cumsum, kkt,
     # solve_tri, WY repr, recurrent, output) and returns the cumsum'd g and A
     # needed by the backward pass.
@@ -331,7 +255,7 @@ def flash_chunk_gated_delta_rule_fwd(
         output_final_state=False,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=chunk_list,
+        chunk_indices=chunk_indices,
         scale=scale,
         disable_recompute=True,
         return_intermediate_states=False,
@@ -349,24 +273,24 @@ def flash_chunk_gated_delta_rule_bwd(
     A,
     scale,
     do,
-    cu_seqlens=None,
     cu_seqlens_list=None,
     chunk_indices=None,
-    chunk_indices_list=None,
+    cumsum_chunk_indices=None,
     chunk_size: int = 64,
 ):
     g = g.transpose(1, 2).contiguous()
     beta = beta.transpose(1, 2).contiguous().float()
 
-    w, u = recompute_w_u(
+    w, u = ascendc_recompute_w_u_fwd(
         k,
         v,
         beta,
         A,
-        g,
-        chunk_size=chunk_size,
+        chunk_size,
+        g=g,
+        gk=None,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
     )
     do = do.transpose(1, 2).contiguous()
 
@@ -380,7 +304,7 @@ def flash_chunk_gated_delta_rule_bwd(
         output_final_state=False,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
     )
 
     dv = ascendc_chunk_bwd_dv_local(
@@ -393,7 +317,7 @@ def flash_chunk_gated_delta_rule_bwd(
         g_gamma=None,
         A=A,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
     )
 
     # No recurrent-state support: h0 / dht stay None, matching the forward,
@@ -411,7 +335,7 @@ def flash_chunk_gated_delta_rule_bwd(
         h0=None,
         dht=None,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
         use_exp2=False,
         transpose_state_layout=False,
     )
@@ -427,7 +351,7 @@ def flash_chunk_gated_delta_rule_bwd(
         dv,
         chunk_size,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
         w=None,
         g_gamma=None,
         scale=scale,
@@ -445,7 +369,7 @@ def flash_chunk_gated_delta_rule_bwd(
         g.float(),
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
     )
 
     dk2, dv, db, dg2 = ascendc_prepare_wy_repr_bwd_full(
@@ -459,7 +383,7 @@ def flash_chunk_gated_delta_rule_bwd(
         g,
         chunk_size,
         cu_seqlens=cu_seqlens_list,
-        chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
+        chunk_indices=chunk_indices,
     )
 
     dg2 = dg2.transpose(1, 2).contiguous()
@@ -472,8 +396,8 @@ def flash_chunk_gated_delta_rule_bwd(
     db = db.transpose(1, 2).contiguous()
     dg = chunk_local_cumsum_bwd(
         dg,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
+        cu_seqlens=cu_seqlens_list,
+        chunk_indices=cumsum_chunk_indices,
         chunk_size=chunk_size,
     )
     return dq, dk, dv, db, dg
@@ -491,10 +415,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         g,
         beta,
         scale,
-        cu_seqlens=None,
         cu_seqlens_list=None,
         chunk_indices=None,
-        chunk_indices_list=None,
+        cumsum_chunk_indices=None,
         use_qk_l2norm_in_kernel: bool = False,
         chunk_size: int = 64,
     ):
@@ -512,7 +435,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             beta=beta,
             scale=scale,
             cu_seqlens_list=cu_seqlens_list,
-            chunk_indices_list=chunk_indices_list,
+            chunk_indices=chunk_indices,
             chunk_size=chunk_size,
         )
 
@@ -522,10 +445,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.scale = scale
         ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
         ctx.chunk_size = chunk_size
-        ctx.cu_seqlens = cu_seqlens
         ctx.cu_seqlens_list = cu_seqlens_list
         ctx.chunk_indices = chunk_indices
-        ctx.chunk_indices_list = chunk_indices_list
+        ctx.cumsum_chunk_indices = cumsum_chunk_indices
         return o.to(q.dtype)
 
     @staticmethod
@@ -542,10 +464,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             A=A,
             scale=ctx.scale,
             do=do,
-            cu_seqlens=ctx.cu_seqlens,
             cu_seqlens_list=ctx.cu_seqlens_list,
             chunk_indices=ctx.chunk_indices,
-            chunk_indices_list=ctx.chunk_indices_list,
+            cumsum_chunk_indices=ctx.cumsum_chunk_indices,
             chunk_size=ctx.chunk_size,
         )
         if ctx.use_qk_l2norm_in_kernel:
@@ -557,7 +478,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             dv.to(v),
             dg.to(g),
             db.to(beta),
-            None,
             None,
             None,
             None,
@@ -615,20 +535,20 @@ def flash_gated_delta_rule(
         raise ValueError(f"chunk_size must be a power of 2, got {chunk_size}.")
 
     if cu_seqlens is not None:
-        cu_seqlens, cu_seqlens_list, chunk_indices, chunk_indices_list = _ensure_varlen_metadata(
-            g=g,
-            cu_seqlens=cu_seqlens,
-            chunk_size=chunk_size,
-        )
         if q.shape[0] != 1:
             raise ValueError(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using cu_seqlens. "
                 "Please flatten variable-length inputs before processing."
             )
+        cu_seqlens_list, chunk_indices, cumsum_chunk_indices = _ensure_varlen_metadata(
+            g=g,
+            cu_seqlens=cu_seqlens,
+            chunk_size=chunk_size,
+        )
     else:
         cu_seqlens_list = None
         chunk_indices = None
-        chunk_indices_list = None
+        cumsum_chunk_indices = None
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
@@ -640,10 +560,9 @@ def flash_gated_delta_rule(
         g,
         beta,
         float(scale),
-        cu_seqlens,
         cu_seqlens_list,
         chunk_indices,
-        chunk_indices_list,
+        cumsum_chunk_indices,
         use_qk_l2norm_in_kernel,
         chunk_size,
     )
@@ -698,11 +617,11 @@ class ShortConvolution(nn.Module):
         # the rollout (vllm-ascend gdn.py) path; head_num is forwarded
         # verbatim so the kernel picks the same head-first / flat layout as
         # the rollout: head_num>0 -> [H, T, D] head-first, head_num==0 -> flat.
-        out = causal_conv1d_ascendc(
+        out = AscendCCausalConv1dFunction.apply(
             x,
-            weight=self.weight.squeeze(1),
-            H=self.head_num,
-            cu_seqlens=cu_seqlens,
+            self.weight.squeeze(1),
+            self.head_num,
+            cu_seqlens,
         )
         return out, None
 
@@ -712,7 +631,7 @@ class QwenStyleRMSNormGated(nn.Module):
 
     Mirrors the upstream ``fla`` constructor signature
     ``(hidden_size, eps, activation, device, dtype)`` so it is a drop-in
-    replacement, but only ``hidden_size`` and ``eps`` affect the computation.
+    replacement, including parameter allocation on the requested device and dtype.
     The gate activation is always SiLU, matching the Qwen3.5 reference path;
     any other requested activation is rejected instead of silently ignored.
     """
@@ -728,7 +647,7 @@ class QwenStyleRMSNormGated(nn.Module):
         super().__init__()
         if activation not in (None, "", "silu", "swish"):
             raise ValueError(f"QwenStyleRMSNormGated only supports silu, got {activation!r}.")
-        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.weight = nn.Parameter(torch.ones(hidden_size, device=device, dtype=dtype))
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:

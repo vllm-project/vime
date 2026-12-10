@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import importlib
 import sys
 import types
@@ -156,6 +157,73 @@ def load_module(module_name: str):
     return importlib.import_module(module_name)
 
 
+@pytest.fixture
+def ascend_gdn_cpu():
+    # Exercise the Python/autograd boundary without loading the NPU runtime on CPU CI.
+    path = Path(__file__).resolve().parents[1] / "vime_plugins/ascend/gdn.py"
+    tree = ast.parse(path.read_text())
+    tree.body = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))]
+    module = types.ModuleType("ascend_gdn_cpu")
+    module.__dict__.update(torch=torch, nn=nn, F=F)
+    for decorator in ("input_guard", "autocast_custom_fwd", "autocast_custom_bwd", "_disable_compile"):
+        module.__dict__[decorator] = lambda fn: fn
+    exec(compile(tree, str(path), "exec"), module.__dict__)
+    return module
+
+
+@pytest.mark.parametrize("device,dtype", [("cpu", torch.float64), ("meta", torch.bfloat16)])
+def test_npu_gated_norm_honors_parameter_placement(ascend_gdn_cpu, device, dtype):
+    norm = ascend_gdn_cpu.QwenStyleRMSNormGated(8, device=device, dtype=dtype)
+    assert norm.weight.device == torch.device(device)
+    assert norm.weight.dtype == dtype
+
+
+@pytest.mark.parametrize("packed,chunk_size", [(False, 64), (True, 64), (True, 128)])
+def test_npu_gdn_reuses_host_metadata_in_backward(ascend_gdn_cpu, monkeypatch, packed, chunk_size):
+    # Cover a short sequence and one crossing both GDN and reverse-cumsum chunks.
+    cu_seqlens = torch.tensor([0, 63, 2113], dtype=torch.int32) if packed else None
+    expected_cu = [0, 63, 2113] if packed else None
+    expected_chunks = (
+        ([0, 0] + [value for i in range(33 if chunk_size == 64 else 17) for value in (1, i)]) if packed else None
+    )
+    expected_cumsum = ([0, 0, 1, 0, 1, 1] + ([1, 2] if chunk_size == 128 else [])) if packed else None
+    host_reads = []
+    original_tolist = torch.Tensor.tolist
+
+    def tolist(tensor):
+        host_reads.append(tensor.numel())
+        return original_tolist(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "tolist", tolist)
+    forward_metadata = []
+
+    def forward(q, k, v, g, beta, scale, cu_seqlens_list, chunk_indices, chunk_size):
+        assert cu_seqlens_list == expected_cu
+        assert chunk_indices == expected_chunks
+        forward_metadata.extend((cu_seqlens_list, chunk_indices))
+        return g, v.transpose(1, 2).contiguous(), torch.empty(0)
+
+    def backward(q, k, v, g, beta, A, scale, do, cu_seqlens_list, chunk_indices, cumsum_chunk_indices, chunk_size):
+        assert cu_seqlens_list is forward_metadata[0]
+        assert chunk_indices is forward_metadata[1]
+        assert cumsum_chunk_indices == expected_cumsum
+        return tuple(torch.ones_like(tensor) for tensor in (q, k, v, beta, g))
+
+    monkeypatch.setattr(ascend_gdn_cpu, "flash_chunk_gated_delta_rule_fwd", forward)
+    monkeypatch.setattr(ascend_gdn_cpu, "flash_chunk_gated_delta_rule_bwd", backward)
+    q, k, v = [torch.randn(1, 2, 2113, 8, dtype=torch.bfloat16, requires_grad=True) for _ in range(3)]
+    g, beta = [torch.randn(1, 2113, 2, requires_grad=True) for _ in range(2)]
+    output, state = ascend_gdn_cpu.flash_gated_delta_rule(
+        q, k, v, g, beta, cu_seqlens=cu_seqlens, chunk_size=chunk_size
+    )
+    assert output.shape == (1, 2113, 2, 8)
+    assert state is None
+    output.sum().backward()
+    for tensor in (q, k, v, g, beta):
+        torch.testing.assert_close(tensor.grad, torch.ones_like(tensor))
+    assert host_reads == ([3] if packed else [])
+
+
 @pytest.mark.parametrize("backend", ["fla", "fla_npu"])
 @pytest.mark.parametrize("tp_size,sequence_parallel", [(1, False), (2, True), (2, False)])
 def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, backend, tp_size, sequence_parallel):
@@ -232,6 +300,9 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
         monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: 1)
         monkeypatch.setattr(module, "ColumnParallelLinear", FakeParallelLinear)
         monkeypatch.setattr(module, "RowParallelLinear", FakeParallelLinear)
+        config_kwargs = {"megatron_config": SimpleNamespace(sequence_parallel=False)}
+    else:
+        config_kwargs = {}
 
     chunk_calls = []
     selected_backends = []
@@ -260,7 +331,7 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
 
     monkeypatch.setattr(module, "get_chunk_gated_delta_rule", fake_get_chunk_gated_delta_rule)
 
-    layer = getattr(module, class_name)(make_config(), layer_idx=0, args=args)
+    layer = getattr(module, class_name)(make_config(), layer_idx=0, args=args, **config_kwargs)
     hidden_states = torch.randn(1, 7, 32)
     cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32)
 

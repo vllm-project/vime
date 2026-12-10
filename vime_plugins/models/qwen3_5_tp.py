@@ -19,7 +19,6 @@ import torch.nn.functional as F
 from megatron.core import parallel_state
 from megatron.core.tensor_parallel.layers import ColumnParallelLinear, RowParallelLinear
 from megatron.core.utils import divide, init_method_normal
-from transformers.activations import ACT2FN
 
 from vime.utils import accelerator
 
@@ -76,7 +75,7 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
     likewise head-sharded.
     """
 
-    def __init__(self, config, layer_idx: int, args=None, megatron_config=None):
+    def __init__(self, config, layer_idx: int, args=None, *, megatron_config):
         super().__init__()
         # Backend selection: kernel callable, companion norm/conv modules and
         # the input-layout contract used by ``forward``.
@@ -113,7 +112,6 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.conv_kernel_size = config.linear_conv_kernel_dim
         self.layer_idx = layer_idx
         self.activation = config.hidden_act
-        self.act = ACT2FN[config.hidden_act]
         self.layer_norm_epsilon = config.rms_norm_eps
 
         # --- TP-sharding (tensor parallel) ---
@@ -285,7 +283,7 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
             key = key.transpose(1, 2).contiguous()
             value = value.transpose(1, 2).contiguous()
 
-        core_attn_out, last_recurrent_state = self.chunk_gated_delta_rule(
+        core_attn_out, _ = self.chunk_gated_delta_rule(
             query,
             key,
             value,
