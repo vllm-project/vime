@@ -135,12 +135,15 @@ def test_offline_other_models_keep_independent_keys_and_original_tensors(model_n
 
 
 @pytest.mark.parametrize("parallel", [False, True])
-@pytest.mark.parametrize("legacy_common", [False, True])
-def test_fused_tp_checkpoint_offline_export(tmp_path, parallel, legacy_common):
+@pytest.mark.parametrize(
+    "legacy_common,without_megatron",
+    [(False, False), (True, False), (True, True)],
+    ids=["new_common", "legacy_common", "legacy_without_megatron"],
+)
+def test_fused_tp_checkpoint_offline_export(tmp_path, parallel, legacy_common, without_megatron):
     import safetensors.torch
     import torch.distributed.checkpoint as dist_cp
 
-    checkpoint_core = pytest.importorskip("megatron.core.dist_checkpointing.core")
     prefix = "decoder.layers.self_attention.linear_attn."
     checkpoint = {}
     expected = {}
@@ -168,6 +171,7 @@ def test_fused_tp_checkpoint_offline_export(tmp_path, parallel, legacy_common):
     ckpt_dir = tmp_path / "checkpoint"
     args = SimpleNamespace(num_layers=2, hidden_size=8, num_attention_heads=4, num_query_groups=2, vocab_size=8)
     if not legacy_common:
+        checkpoint_core = pytest.importorskip("megatron.core.dist_checkpointing.core")
         from megatron.core.dist_checkpointing import ShardedObject
 
         common = io.BytesIO()
@@ -175,9 +179,10 @@ def test_fused_tp_checkpoint_offline_export(tmp_path, parallel, legacy_common):
         common.seek(0)
         checkpoint[ShardedObject("common_state", None, (1,), (0,)).unique_key] = common
     dist_cp.save(checkpoint, checkpoint_id=ckpt_dir)
-    checkpoint_core.save_config(checkpoint_core.CheckpointingConfig("torch_dist"), str(ckpt_dir))
     if legacy_common:
         torch.save({"args": args}, ckpt_dir / "common.pt")
+    else:
+        checkpoint_core.save_config(checkpoint_core.CheckpointingConfig("torch_dist"), str(ckpt_dir))
     output = tmp_path / "hf"
     tool = "convert_torch_dist_to_hf_parallel.py" if parallel else "convert_torch_dist_to_hf.py"
     command = [
@@ -205,10 +210,21 @@ def test_fused_tp_checkpoint_offline_export(tmp_path, parallel, legacy_common):
         )
         expected["model.visual.weight"] = visual
         command += ["--origin-hf-dir", str(source), "--add-missing-from-origin-hf"]
+    if without_megatron:
+        # Block imports in the converter and its workers even when Megatron is installed.
+        (tmp_path / "sitecustomize.py").write_text(
+            "import importlib.abc\n"
+            "import sys\n"
+            "class BlockMegatron(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, fullname, path=None, target=None):\n"
+            "        if fullname == 'megatron' or fullname.startswith('megatron.'):\n"
+            "            raise ModuleNotFoundError('Megatron is unavailable in this test')\n"
+            "sys.meta_path.insert(0, BlockMegatron())\n"
+        )
     result = subprocess.run(
         command,
         cwd=ROOT,
-        env={**os.environ, "PYTHONPATH": str(ROOT), "OMP_NUM_THREADS": "1"},
+        env={**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), str(ROOT))), "OMP_NUM_THREADS": "1"},
         capture_output=True,
         text=True,
         timeout=120,
