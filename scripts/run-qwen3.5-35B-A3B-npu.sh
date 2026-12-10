@@ -21,7 +21,7 @@ export HCCL_CONNECT_TIMEOUT="${HCCL_CONNECT_TIMEOUT:-600}"
 export HCCL_BUFFSIZE=512
 export HCCL_BUFFSIZE_EP=512
 
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 
 source scripts/models/qwen3.5-35B-A3B.sh
 
