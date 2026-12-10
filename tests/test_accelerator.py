@@ -1,4 +1,5 @@
 import sys
+from importlib import import_module
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -524,6 +525,46 @@ def test_backend_overrides_resolve_without_a_local_device(monkeypatch, no_local_
     assert megatron_lifecycle.current() is module
     assert accelerator.weight_transfer_backend("distributed") == "custom_distributed"
     assert accelerator.weight_transfer_init_info("distributed", rank=3).rank == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "device,native_module_name,native_class_name",
+    [
+        ("cuda", "vllm.v1.worker.gpu_worker", "Worker"),
+        ("npu", "vllm_ascend.worker.worker", "NPUWorker"),
+    ],
+)
+def test_weight_checker_loads_native_worker_on_class_lookup(
+    monkeypatch, device, native_module_name, native_class_name
+):
+    if device == "cuda" and accelerator.torch.version.hip is not None:
+        pytest.skip("CUDA weight checker is unavailable on ROCm")
+
+    monkeypatch.setenv("VIME_ACCELERATOR", device)
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu_worker", None)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", None)
+
+    qualname = accelerator.weight_checker_worker_qualname()
+    assert qualname is not None
+    module_name, class_name = qualname.rsplit(".", 1)
+    module = import_module(module_name)
+    monkeypatch.delitem(vars(module), class_name, raising=False)
+    with pytest.raises(ModuleNotFoundError, match=native_module_name):
+        getattr(module, class_name)
+
+    native_worker = type(native_class_name, (), {})
+    native_module = ModuleType(native_module_name)
+    setattr(native_module, native_class_name, native_worker)
+    monkeypatch.setitem(sys.modules, native_module_name, native_module)
+
+    try:
+        worker = getattr(module, class_name)
+        assert issubclass(worker, native_worker)
+        assert f"{worker.__module__}.{worker.__qualname__}" == qualname
+        assert getattr(module, class_name) is worker
+    finally:
+        vars(module).pop(class_name, None)
 
 
 @pytest.mark.unit

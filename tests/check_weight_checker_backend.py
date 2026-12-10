@@ -17,12 +17,13 @@ from vime.backends.vllm_utils.weight_checker import unpack_native_checksums, val
 
 def test_native_route_reset_restore_and_replacement(monkeypatch):
     if os.environ["VIME_ACCELERATOR"] == "npu":
-        from vime.backends.vllm_utils import ascend_weight_checker_worker as rank_module
-        from vime.backends.vllm_utils.ascend_weight_checker_worker import AscendWeightCheckerWorker as Worker
+        from vllm_ascend.worker import worker as rank_module
+
+        from vime.utils.accelerator.npu import AscendWeightCheckerWorker as Worker
     else:
         from vllm.v1.worker import gpu_worker as rank_module
 
-        from vime.backends.vllm_utils.cuda_weight_checker_worker import CudaWeightCheckerWorker as Worker
+        from vime.utils.accelerator.cuda import CudaWeightCheckerWorker as Worker
 
     for name, rank in (("get_pp_group", 1), ("get_pcp_group", 2), ("get_tp_group", 3)):
         monkeypatch.setattr(rank_module, name, lambda rank=rank: SimpleNamespace(rank_in_group=rank))

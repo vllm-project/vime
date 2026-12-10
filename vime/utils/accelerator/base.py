@@ -9,9 +9,27 @@ from __future__ import annotations
 
 import abc
 import os
+from functools import cached_property
 from typing import Any
+from uuid import uuid4
 
 import torch
+
+
+class WeightCheckerWorkerMixin:
+    """Attach a VIME worker identity to the native checksum response."""
+
+    @cached_property
+    def _vime_worker_id(self) -> str:
+        return uuid4().hex
+
+    def compute_weight_checksums(self) -> dict[str, str]:
+        from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
+
+        checksums = super().compute_weight_checksums()
+        rank = self._weight_checksum_prefix().removesuffix(":")
+        checksums[NATIVE_WORKER_ID_PREFIX + rank] = self._vime_worker_id
+        return checksums
 
 
 class Accelerator(abc.ABC):
