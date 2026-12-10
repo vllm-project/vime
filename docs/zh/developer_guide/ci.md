@@ -24,7 +24,7 @@ block step。可以选择一个或多个套件：
 
 - `short`
 - `vllm-config`
-- `megatron`（包含三卡 EP2 和八卡全模型 weight-checker 任务）
+- `megatron`
 - `vime-customized`
 - `precision`
 - `ckpt`

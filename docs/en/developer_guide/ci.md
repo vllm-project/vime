@@ -25,7 +25,7 @@ After the CPU steps pass, the Buildkite build exposes a block step named
 
 - `short`
 - `vllm-config`
-- `megatron` (includes the three-GPU EP2 and eight-GPU full-model weight-checker jobs)
+- `megatron`
 - `vime-customized`
 - `precision`
 - `ckpt`
