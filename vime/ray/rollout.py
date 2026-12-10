@@ -7,7 +7,6 @@ from typing import Any
 
 import ray
 
-from vime.backends.vllm_utils.weight_checker import validate_checksums, validate_worker_ids
 from vime.data.batch_builder import BatchBuilder
 from vime.data.transport import DiskPayloadRef, accept_raw_rollout, check_rollout_storage, load_rollout_samples
 from vime.observability import logging_utils
@@ -603,30 +602,33 @@ class RolloutManager:
                 for engine, info in zip(engines, infos, strict=True)
             ]
             records = self._weight_check_records
-            responses = self._weight_check_phase(
+            baselines = self._weight_check_phase(
                 "checksum",
-                [(record["label"], record["engine"].check_weights.remote(action="checksum")) for record in records],
+                [
+                    (
+                        record["label"],
+                        record["engine"].check_weights.remote(
+                            action="checksum", expected_ranks=record["info"]["rank_prefixes"]
+                        ),
+                    )
+                    for record in records
+                ],
             )
-            for record, response in zip(records, responses, strict=True):
-                try:
-                    record["baseline"] = validate_checksums(response, record["info"]["rank_prefixes"])
-                    record["worker_ids"] = validate_worker_ids(response, record["info"]["rank_prefixes"])
-                except ValueError as error:
-                    raise RuntimeError(f"{record['label']}: {error}") from error
+            for record, baseline in zip(records, baselines, strict=True):
+                if baseline is None:
+                    raise RuntimeError(f"{record['label']}: weight checker did not return a baseline")
+                record["baseline"] = baseline
             self._weight_check_state = "baselined"
-            responses = self._weight_check_phase(
+            self._weight_check_phase(
                 "reset",
                 [(record["label"], record["engine"].check_weights.remote(action="reset")) for record in records],
             )
-            for record, response in zip(records, responses, strict=True):
-                if not isinstance(response, dict) or response.get("status") != "reset":
-                    raise RuntimeError(f"{record['label']}: invalid weight checker reset response {response!r}")
             self._weight_check_state = "prepared"
             logger.info(
                 "Weight checker prepared engines=%d ranks=%d parameters=%d",
                 len(records),
                 sum(len(record["info"]["rank_prefixes"]) for record in records),
-                sum(len(record["baseline"]) for record in records),
+                sum(len(record["baseline"].checksums) for record in records),
             )
             return True
         except Exception:
@@ -649,7 +651,7 @@ class RolloutManager:
             for record, info in zip(records, infos, strict=True):
                 if info != record["info"]:
                     raise RuntimeError(f"{record['label']}: weight checker engine layout or generation changed")
-            responses = self._weight_check_phase(
+            self._weight_check_phase(
                 "compare",
                 [
                     (
@@ -659,30 +661,6 @@ class RolloutManager:
                     for record in records
                 ],
             )
-            errors = []
-            for record, response in zip(records, responses, strict=True):
-                mismatches = response.get("mismatches") if isinstance(response, dict) else None
-                if (
-                    not isinstance(mismatches, list)
-                    or not all(isinstance(key, str) for key in mismatches)
-                    or type(response.get("match")) is not bool
-                    or response["match"] != (not mismatches)
-                ):
-                    errors.append(f"{record['label']}: invalid compare response {response!r}")
-                    continue
-                try:
-                    worker_ids = validate_worker_ids(response, record["info"]["rank_prefixes"])
-                except ValueError as error:
-                    errors.append(f"{record['label']}: {error}")
-                    continue
-                if worker_ids != record["worker_ids"]:
-                    errors.append(
-                        f"{record['label']}: weight checker worker instances changed after taking the baseline"
-                    )
-                elif not response["match"]:
-                    errors.append(f"{record['label']}: mismatches={sorted(mismatches)}")
-            if errors:
-                raise RuntimeError("Weight checker compare failed:\n" + "\n".join(errors))
             self._weight_check_state = "verified"
             logger.info("Weight checker verified all %d engines", len(records))
         except Exception:

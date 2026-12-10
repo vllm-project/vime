@@ -11,7 +11,10 @@ import _unit_stubs
 import pytest
 
 _unit_stubs.install_rollout_optional_stubs()
+_unit_stubs.install_vllm_cli_stubs()
 
+from vime.backends.vllm_utils.vllm_engine import VLLMEngine
+from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
 from vime.ray import rollout
 
 NUM_GPUS = 0
@@ -38,19 +41,19 @@ class Engine:
         self.errors = {}
         self.responses = {}
         self.timeout = None
+        self.client = VLLMEngine(SimpleNamespace(weight_checker_timeout=17.0), rank=0)
+        self.client.node_rank = 0
         self.pause_generation = SimpleNamespace(remote=lambda: self.request("pause"))
         self.continue_generation = SimpleNamespace(remote=lambda: self.request("resume"))
         self.get_weight_check_info = SimpleNamespace(remote=lambda: self.request("info"))
-        self.check_weights = SimpleNamespace(remote=lambda action, baseline=None: self.request(action, baseline))
+        self.check_weights = SimpleNamespace(remote=self.request)
 
-    def request(self, action, baseline=None):
+    def request(self, action, **kwargs):
         self.events.append((self.name, action))
         if action in self.errors:
             return Reply(error=self.errors[action])
         if action == self.timeout:
             return Reply(ready=False)
-        if action in self.responses:
-            return Reply(self.responses[action])
         if action == "pause":
             self.paused = True
             value = None
@@ -60,17 +63,24 @@ class Engine:
         elif action == "info":
             assert self.paused
             value = copy.deepcopy(self.info)
-        elif action == "checksum":
-            value = {"checksums": dict(self.values), "worker_ids": dict(self.worker_ids)}
-        elif action == "reset":
-            self.values = {key: "0" * 64 for key in self.values}
-            value = {"status": "reset"}
         else:
-            mismatches = sorted(
-                key for key in self.values.keys() | baseline.keys() if self.values.get(key) != baseline.get(key)
+            self.client._make_request = lambda endpoint, payload, *, timeout: self.weight_checker_response(
+                action, payload["action"]
             )
-            value = {"match": not mismatches, "mismatches": mismatches, "worker_ids": dict(self.worker_ids)}
+            try:
+                value = self.client.check_weights(action, **kwargs)
+            except Exception as error:
+                return Reply(error=error)
         return Reply(value)
+
+    def weight_checker_response(self, phase, action):
+        if phase in self.responses:
+            return self.responses[phase]
+        if action == "reset":
+            self.values = {key: "0" * 64 for key in self.values}
+            return {"status": "reset"}
+        identities = {NATIVE_WORKER_ID_PREFIX + rank: value for rank, value in self.worker_ids.items()}
+        return {"checksums": {**self.values, **identities}}
 
 
 @pytest.fixture
@@ -173,24 +183,50 @@ def test_invalid_engine_layout_stops_before_checksum_or_reset(manager):
     assert not any(action in ("checksum", "reset", "resume") for _, action in manager.events)
 
 
+def test_missing_baseline_result_stops_before_reset(manager):
+    manager.engines[1].check_weights.remote = Mock(return_value=Reply())
+
+    with pytest.raises(RuntimeError, match="actor1.*did not return a baseline"):
+        manager.prepare_weight_check()
+
+    assert manager.producer.paused
+    assert not any(action == "reset" for _, action in manager.events)
+
+
 @pytest.mark.parametrize(
     "response",
     [
         None,
         [],
         {},
-        {"match": 1, "mismatches": []},
-        {"match": False, "mismatches": []},
-        {"match": True, "mismatches": [KEY]},
+        {"checksums": []},
+        {"checksums": {}},
     ],
 )
 def test_malformed_compare_never_enters_ready(manager, response):
     manager.prepare_weight_check()
     restore(manager)
     manager.engines[1].responses["compare"] = response
-    with pytest.raises(RuntimeError, match="actor1.*invalid compare"):
+    with pytest.raises(RuntimeError, match="actor1.*checksum response"):
         manager.finish_weight_check()
     assert manager._weight_check_state == "failed"
+    assert not any(action == "resume" for _, action in manager.events)
+
+
+def test_missing_rank_after_update_keeps_generation_paused(manager):
+    engine = manager.engines[1]
+    missing_rank = "dp1:pp0:pcp0:tp0"
+    engine.info["rank_prefixes"].append(missing_rank)
+    engine.values[f"{missing_rank}:model.weight"] = "a" * 64
+    engine.worker_ids[missing_rank] = "2" * 32
+    manager.prepare_weight_check()
+    restore(manager)
+
+    with pytest.raises(RuntimeError, match=rf"actor1.*missing=.*{missing_rank}"):
+        manager.finish_weight_check()
+
+    assert manager.producer.paused
+    assert all(engine.paused for engine in manager.engines)
     assert not any(action == "resume" for _, action in manager.events)
 
 
@@ -200,7 +236,7 @@ def test_match_false_names_every_failing_engine_and_tensor(manager):
         manager.finish_weight_check()
     assert "actor0" in str(error.value) and "actor1" in str(error.value)
     assert KEY in str(error.value)
-    original = manager._weight_check_records[0]["baseline"].copy()
+    original = copy.deepcopy(manager._weight_check_records[0]["baseline"])
     with pytest.raises(RuntimeError, match="new training attachment"):
         manager.prepare_weight_check()
     assert manager._weight_check_records[0]["baseline"] == original
@@ -242,9 +278,7 @@ def test_missing_worker_identity_fails_closed(manager, phase):
     if phase == "compare":
         manager.prepare_weight_check()
         restore(manager)
-    manager.engines[1].responses[phase] = (
-        {"checksums": {KEY: "a" * 64}} if phase == "checksum" else {"match": True, "mismatches": []}
-    )
+    manager.engines[1].responses[phase] = {"checksums": {KEY: "a" * 64}}
     operation = manager.prepare_weight_check if phase == "checksum" else manager.finish_weight_check
     with pytest.raises(RuntimeError, match="actor1.*worker_ids"):
         operation()
@@ -261,12 +295,16 @@ def test_reused_and_debug_serving_skip_destructive_check(manager, mode):
     assert manager.events == []
 
 
-def test_partial_reset_failure_keeps_all_engines_paused(manager):
-    manager.engines[1].errors["reset"] = RuntimeError("reset failed")
-    with pytest.raises(RuntimeError, match="reset failed"):
+@pytest.mark.parametrize("invalid_receipt", [False, True])
+def test_partial_reset_failure_keeps_all_engines_paused(manager, invalid_receipt):
+    if invalid_receipt:
+        manager.engines[1].responses["reset"] = {"status": "unknown"}
+    else:
+        manager.engines[1].errors["reset"] = RuntimeError("reset unavailable")
+    with pytest.raises(RuntimeError, match=r"actor1.*reset"):
         manager.prepare_weight_check()
     assert all(engine.paused for engine in manager.engines)
-    assert manager._weight_check_records[0]["baseline"] == {KEY: "a" * 64}
+    assert manager._weight_check_records[0]["baseline"].checksums == {KEY: "a" * 64}
     with pytest.raises(RuntimeError, match="state"):
         manager.training_ready()
 
@@ -390,9 +428,6 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
     from threading import Thread
 
     import torch
-
-    _unit_stubs.install_vllm_cli_stubs()
-    from vime.backends.vllm_utils.vllm_engine import VLLMEngine
 
     model = torch.nn.Linear(2, 2, bias=False)
     model.register_buffer("cache", torch.tensor(7.0))

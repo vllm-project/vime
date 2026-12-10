@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import sys
 import time
+from collections.abc import Sequence
 from threading import Thread
 from typing import Any, Literal
 
@@ -22,7 +23,13 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
-from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes, unpack_native_checksums
+from vime.backends.vllm_utils.weight_checker import (
+    WeightCheckBaseline,
+    expected_rank_prefixes,
+    unpack_native_checksums,
+    validate_checksums,
+    validate_worker_ids,
+)
 from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
@@ -456,24 +463,48 @@ class VLLMEngine(RayActor):
     def check_weights(
         self,
         action: Literal["checksum", "reset", "compare"],
-        baseline: dict[str, str] | None = None,
-    ) -> dict | None:
+        *,
+        expected_ranks: Sequence[str] | None = None,
+        baseline: WeightCheckBaseline | None = None,
+    ) -> WeightCheckBaseline | None:
+        """Return a validated baseline, or raise if the requested check fails."""
         if self.node_rank != 0:
             return None
         if action not in ("checksum", "reset", "compare"):
             raise ValueError(f"Unsupported weight checker action {action!r}")
-        if action == "compare" and baseline is None:
-            raise ValueError("Weight checker compare requires a baseline")
         timeout = getattr(self.args, "weight_checker_timeout", 300.0)
         if action == "reset":
-            return self._make_request("weight_checker", {"action": "reset"}, timeout=timeout)
+            response = self._make_request("weight_checker", {"action": "reset"}, timeout=timeout)
+            if not isinstance(response, dict) or response.get("status") != "reset":
+                raise ValueError(f"invalid weight checker reset response {response!r}")
+            return None
+        if action == "checksum":
+            if expected_ranks is None:
+                raise ValueError("Weight checker checksum requires the expected ranks")
+            return self._weight_check_snapshot(expected_ranks, timeout)
+
+        if baseline is None:
+            raise ValueError("Weight checker compare requires a baseline")
+        current = self._weight_check_snapshot(baseline.rank_prefixes, timeout)
+        if current.worker_ids != baseline.worker_ids:
+            raise ValueError("weight checker worker instances changed after taking the baseline")
+        mismatches = sorted(
+            key
+            for key in current.checksums.keys() | baseline.checksums.keys()
+            if current.checksums.get(key) != baseline.checksums.get(key)
+        )
+        if mismatches:
+            raise ValueError(f"mismatches={mismatches}")
+        return None
+
+    def _weight_check_snapshot(self, expected_ranks: Sequence[str], timeout: float) -> WeightCheckBaseline:
         response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
         state = unpack_native_checksums(response)
-        if action == "checksum":
-            return state
-        current = state["checksums"]
-        mismatches = sorted(key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key))
-        return {"match": not mismatches, "mismatches": mismatches, "worker_ids": state["worker_ids"]}
+        return WeightCheckBaseline(
+            rank_prefixes=tuple(expected_ranks),
+            checksums=validate_checksums(state, expected_ranks),
+            worker_ids=validate_worker_ids(state, expected_ranks),
+        )
 
     def get_weight_check_info(self) -> dict | None:
         if self.node_rank != 0:

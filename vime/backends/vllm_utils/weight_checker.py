@@ -1,6 +1,8 @@
 """Validate vLLM weight digests against the API server's managed rank layout."""
 
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from itertools import product
 
 NATIVE_WORKER_ID_PREFIX = "__vime_worker_id__:"
@@ -8,6 +10,13 @@ NATIVE_WORKER_ID_PREFIX = "__vime_worker_id__:"
 _KEY_PATTERN = re.compile(r"(dp\d+:pp\d+:pcp\d+:tp\d+):(.+)")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
 _INSTANCE_PATTERN = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True)
+class WeightCheckBaseline:
+    rank_prefixes: tuple[str, ...]
+    checksums: dict[str, str]
+    worker_ids: dict[str, str]
 
 
 def unpack_native_checksums(response: dict) -> dict[str, dict[str, str]]:
@@ -64,7 +73,7 @@ def expected_rank_prefixes(config: dict) -> set[str]:
     }
 
 
-def validate_checksums(response: dict, expected_ranks: list[str]) -> dict[str, str]:
+def validate_checksums(response: dict, expected_ranks: Sequence[str]) -> dict[str, str]:
     checksums = response.get("checksums") if isinstance(response, dict) else None
     if not isinstance(checksums, dict) or not checksums:
         raise ValueError("Weight checker checksum response requires a nonempty checksums object")
@@ -82,7 +91,7 @@ def validate_checksums(response: dict, expected_ranks: list[str]) -> dict[str, s
     return dict(checksums)
 
 
-def validate_worker_ids(response: dict, expected_ranks: list[str]) -> dict[str, str]:
+def validate_worker_ids(response: dict, expected_ranks: Sequence[str]) -> dict[str, str]:
     worker_ids = response.get("worker_ids") if isinstance(response, dict) else None
     if not isinstance(worker_ids, dict) or set(worker_ids) != set(expected_ranks) or not worker_ids:
         raise ValueError(

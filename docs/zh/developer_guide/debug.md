@@ -104,8 +104,8 @@ vime 支持将训练部分和推理部分分开进行调试，从而实现：
 
 CUDA 环境使用 `docker/Dockerfile`，Ascend 环境请参阅 [Ascend NPU 环境搭建指南](../platform_support/npu_tutorial.md)。启用校验时，使用默认 worker 的托管引擎会自动选择对应平台的校验 worker。外部引擎需要在 serving 解释器安装同一版本的 VIME，设置 `VLLM_SERVER_DEV_MODE=1`，传入 `--enable-scale-out`，并通过 `--worker-cls` 指定对应的类。
 
-- CUDA 使用 `vime.backends.vllm_utils.cuda_weight_checker_worker.CudaWeightCheckerWorker`。
-- Ascend 使用 `vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker`。
+- CUDA 使用 `vime.utils.accelerator.cuda.CudaWeightCheckerWorker`。
+- Ascend 使用 `vime.utils.accelerator.npu.AscendWeightCheckerWorker`。
 
 在三张 CUDA GPU 上运行 `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py`，Ascend 使用 `VIME_ACCELERATOR=npu`。共享用例先检查 worker 协议，再以两卡 Megatron EP2 训练和一卡 rollout 分别验证开启校验及默认启动时的首次供权和一个训练步。另有一个用例修改推理存档中的一项权重，检查发现差异后会报告对应参数，并阻止生成和训练。
 

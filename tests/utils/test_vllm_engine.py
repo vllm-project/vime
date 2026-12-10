@@ -706,8 +706,8 @@ def test_compute_server_args_adds_sleep_mode_for_offload_rollout(vllm_args):
 @pytest.mark.parametrize(
     "device,checker_cls",
     [
-        ("cuda", "vime.backends.vllm_utils.cuda_weight_checker_worker.CudaWeightCheckerWorker"),
-        ("npu", "vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker"),
+        ("cuda", "vime.utils.accelerator.cuda.CudaWeightCheckerWorker"),
+        ("npu", "vime.utils.accelerator.npu.AscendWeightCheckerWorker"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1367,20 +1367,19 @@ def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_
         side_effect=[
             _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
             _MockResponse(json_data={"status": "reset"}),
-            _MockResponse(json_data={"checksums": {name: "b" * 64, marker: "2" * 32}}),
+            _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
         ]
     )
     monkeypatch.setattr(mod.requests, "post", post)
 
-    assert vllm_engine.get_weight_check_info()["rank_prefixes"] == [rank]
-    snapshot = vllm_engine.check_weights("checksum")
-    assert snapshot == {"checksums": {name: "a" * 64}, "worker_ids": {rank: "1" * 32}}
-    assert vllm_engine.check_weights("reset") == {"status": "reset"}
-    assert vllm_engine.check_weights("compare", snapshot["checksums"]) == {
-        "match": False,
-        "mismatches": [name],
-        "worker_ids": {rank: "2" * 32},
-    }
+    ranks = vllm_engine.get_weight_check_info()["rank_prefixes"]
+    assert ranks == [rank]
+    baseline = vllm_engine.check_weights("checksum", expected_ranks=ranks)
+    assert baseline.rank_prefixes == (rank,)
+    assert baseline.checksums == {name: "a" * 64}
+    assert baseline.worker_ids == {rank: "1" * 32}
+    assert vllm_engine.check_weights("reset") is None
+    assert vllm_engine.check_weights("compare", baseline=baseline) is None
     assert [request.kwargs["json"] for request in post.call_args_list] == [
         {"action": "checksum"},
         {"action": "reset"},
@@ -1389,7 +1388,7 @@ def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("action", ["snapshot", "reset_tensors", "invalid", "compare"])
+@pytest.mark.parametrize("action", ["snapshot", "reset_tensors", "invalid", "checksum", "compare"])
 def test_check_weights_rejects_invalid_requests(vllm_engine, monkeypatch, action):
     monkeypatch.setattr(mod.requests, "post", lambda *args, **kwargs: pytest.fail("unexpected HTTP request"))
     with pytest.raises(ValueError):
@@ -1400,7 +1399,7 @@ def test_check_weights_rejects_invalid_requests(vllm_engine, monkeypatch, action
 def test_check_weights_propagates_http_failure(vllm_engine, monkeypatch):
     monkeypatch.setattr(mod.requests, "post", lambda *args, **kwargs: _MockResponse(status_code=404))
     with pytest.raises(requests.HTTPError, match="404"):
-        vllm_engine.check_weights("checksum")
+        vllm_engine.check_weights("checksum", expected_ranks=["dp0:pp0:pcp0:tp0"])
 
 
 @pytest.mark.unit
