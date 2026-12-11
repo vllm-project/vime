@@ -79,7 +79,7 @@ class NPUAccelerator(TorchAccelerator):
 
     @classmethod
     def weight_transfer_backend(cls, transport: str) -> str:
-        names = {"ipc": "npu_ipc", "distributed": "hccl"}
+        names = {"ipc": "npu_ipc", "distributed": "hccl", "sparse_hccl": "sparse_hccl"}
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
         return names[transport]

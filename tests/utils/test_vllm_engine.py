@@ -604,6 +604,19 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
 
 
 @pytest.mark.unit
+def test_compute_server_args_selects_sparse_hccl_receiver(vllm_args, monkeypatch):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+    vllm_args.update_weight_mode = "delta"
+    vllm_args.update_weight_transport = "sparse_hccl"
+    server_args, check_fields = mod._compute_server_args(
+        vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000
+    )
+    assert "weight_transfer_config" in check_fields
+    assert server_args["weight_transfer_config"] == {"backend": "sparse_hccl"}
+
+
+@pytest.mark.unit
 def test_build_vllm_subprocess_env_colocate(vllm_args, monkeypatch):
     vllm_args.colocate = True
     monkeypatch.delenv("PYTHONPATH", raising=False)

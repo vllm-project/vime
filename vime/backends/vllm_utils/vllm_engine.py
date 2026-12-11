@@ -810,9 +810,10 @@ def _compute_server_args(
     ):
         kwargs["max_model_len"] = args.rollout_max_context_len
 
-    kwargs["weight_transfer_config"] = {
-        "backend": accelerator.weight_transfer_backend("ipc" if args.colocate else "distributed")
-    }
+    transport = "ipc" if args.colocate else "distributed"
+    if getattr(args, "update_weight_transport", None) == "sparse_hccl":
+        transport = "sparse_hccl"
+    kwargs["weight_transfer_config"] = {"backend": accelerator.weight_transfer_backend(transport)}
 
     if worker_type == "encoder":
         # vLLM EPD producers have no language-model KV cache groups. Prefix
