@@ -72,6 +72,14 @@ def fake_int4_quantization_ste(weight, group_size):
 
 
 def install_transformer_engine_extensions():
+    # Without Transformer Engine Megatron substitutes Mock layer classes, and
+    # assigning ``__init__`` on a Mock raises AttributeError. There is nothing
+    # to extend in that case, so skip the patch entirely.
+    import importlib.util
+
+    if importlib.util.find_spec("transformer_engine") is None:
+        return
+
     from megatron.core.extensions.transformer_engine import TEGroupedLinear, TELinear
 
     if getattr(TELinear.__init__, "_vime_extensions", False):

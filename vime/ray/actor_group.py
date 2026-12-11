@@ -9,9 +9,9 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from vime.ray import resources
+from vime.utils import accelerator, device_env
 from vime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
 from vime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
-from vime.utils import device_env
 from vime.utils.weight_sync import should_flush_cache
 
 
@@ -77,6 +77,7 @@ class RayTrainGroup:
             **self.args.train_env_vars,
         }
 
+        npu_mapped = not accelerator.ray_uses_native_gpu_resource()
         if self.args.offload_train:
             import torch_memory_saver
 
@@ -100,6 +101,8 @@ class RayTrainGroup:
             env_vars["TMS_INIT_ENABLE"] = "1"
             env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "1"
 
+        # Unconditional: the backend-specific override (current()) must apply
+        # whether or not training offload is enabled.
         env_vars = device_env.current().train_actor_env(self.args, env_vars)
 
         # We cannot do routing replay for critic.
@@ -125,13 +128,16 @@ class RayTrainGroup:
         self._actor_handlers = []
         master_addr, master_port = None, None
         for rank in range(world_size):
+            resource_options = {"num_gpus": num_gpus_per_actor}
+            if npu_mapped:
+                resource_options = resources.actor_options(num_gpus_per_actor)
             actor = TrainRayActor.options(
                 num_cpus=num_gpus_per_actor,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
                     placement_group_bundle_index=reordered_bundle_indices[rank],
                 ),
-                **resources.actor_options(num_gpus_per_actor),
+                **resource_options,
             ).remote(world_size, rank, master_addr, master_port)
             if rank == 0:
                 master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())
@@ -153,7 +159,8 @@ class RayTrainGroup:
         """Do one rollout training. Returns a list of Ray refs (one per worker).
 
         For critics, each ref resolves to ``{"values": [cpu tensors...]}`` (or ``{}``
-        for non-last-PP-stage workers). Actor refs resolve to ``None``.
+        for non-last-PP-stage workers). Actors normally resolve to ``None``; when
+        external Draft collection is enabled they return feature manifests.
 
         ``external_data`` may be a list (one item per worker) or a single dict
         broadcast to all workers.
@@ -192,6 +199,28 @@ class RayTrainGroup:
         if self._release_train_enabled():
             self.release()
         self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+
+    def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
+        """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""
+        if not self._actor_handlers:
+            raise RuntimeError("Cannot stage external Draft weights before Actor creation")
+        ray.get(
+            [
+                actor.set_external_draft_weights.remote(
+                    weights_ref if rank == 0 else None,
+                    draft_version,
+                )
+                for rank, actor in enumerate(self._actor_handlers)
+            ]
+        )
+
+    def get_weight_version(self) -> int:
+        if not self._actor_handlers:
+            return int(self._disk_weight_version)
+        versions = ray.get([actor.get_weight_version.remote() for actor in self._actor_handlers])
+        if len(set(int(value) for value in versions)) != 1:
+            raise RuntimeError(f"Actor weight versions diverged across ranks: {versions}")
+        return int(versions[0])
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])

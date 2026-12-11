@@ -166,7 +166,11 @@ def _prepare_server_stdin():
 def _wait_server_healthy(base_url, is_process_alive):
     while True:
         try:
+            # Recent vLLM serves /health and may no longer register
+            # /health_generate; probing only the old path loops forever on 404.
             response = requests.get(f"{base_url}/health_generate", timeout=5)
+            if response.status_code == 404:
+                response = requests.get(f"{base_url}/health", timeout=5)
             if response.status_code == 200:
                 break
         except requests.RequestException:
@@ -337,10 +341,16 @@ class VLLMEngine(RayActor):
         if self.node_rank != 0:
             return True
 
+        # Recent vLLM serves /health; /health_generate may be absent.
         response = requests.get(
             f"http://{self.server_host}:{self.server_port}/health_generate",
             timeout=timeout,
         )
+        if response.status_code == 404:
+            response = requests.get(
+                f"http://{self.server_host}:{self.server_port}/health",
+                timeout=timeout,
+            )
         response.raise_for_status()
         return True
 

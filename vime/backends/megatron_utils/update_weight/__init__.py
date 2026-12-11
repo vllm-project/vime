@@ -23,8 +23,13 @@ def create_weight_updater(
         # Delta sync is disk-transport only: each engine's pull_weights worker RPC applies the published
         # deltas into a host-local checkpoint on every host it spans, and the engines reload
         # via vanilla update_weights_from_disk.
-        assert not args.colocate, "--update-weight-mode=delta is not supported with --colocate"
-        assert update_weight_transport == "disk", "--update-weight-mode=delta requires --update-weight-transport=disk"
+        if args.colocate:
+            raise ValueError("--update-weight-mode=delta is not supported with --colocate")
+        if update_weight_transport != "disk":
+            raise ValueError(
+                "--update-weight-mode=delta requires --update-weight-transport=disk, "
+                f"got {update_weight_transport!r}"
+            )
         from .update_weight_from_disk_delta import UpdateWeightFromDiskDelta
 
         update_weight_cls = UpdateWeightFromDiskDelta
@@ -37,10 +42,12 @@ def create_weight_updater(
 
         update_weight_cls = UpdateWeightFromTensor
     else:
-        assert update_weight_mode == "full"
-        assert (
-            update_weight_transport == "nccl"
-        ), f"unsupported weight sync mode/transport: {update_weight_mode!r}/{update_weight_transport!r}"
+        if update_weight_mode != "full" or update_weight_transport != "nccl":
+            raise ValueError(
+                "unsupported weight sync mode/transport: "
+                f"{update_weight_mode!r}/{update_weight_transport!r}; "
+                "expected 'full' with 'nccl' (or 'delta' with 'disk')"
+            )
         from .update_weight_from_distributed import UpdateWeightFromDistributed
 
         update_weight_cls = UpdateWeightFromDistributed
