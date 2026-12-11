@@ -198,3 +198,10 @@ _examples_synced/
 # Local straw verification output and cross-project coordination
 /benchmark-results/
 /STRAW_COORDINATION.md
+
+# CANN msmonitor writes this next to the working directory on startup.
+runtime/config/runtime_config.json
+runtime/config/runtime_config.json.lock
+
+# Editor/agent scratch copies
+*.bak.*

@@ -395,6 +395,15 @@ def log_perf_data(
             log_dict["perf/actor_train_tflops"] = 3 * total_fwd_flops / log_dict["perf/actor_train_time"]
             log_dict["perf/actor_train_tok_per_s"] = sum(timer_instance.seq_lens) / log_dict["perf/actor_train_time"]
 
+    # Peak accelerator memory reached during this step, in GiB.  Reported next
+    # to the other perf metrics so cross-run comparisons do not need a profiler.
+    try:
+        from vime.utils import accelerator as _accel
+
+        log_dict["perf/peak_allocated_gib"] = _accel.max_memory_allocated() / 2**30
+    except Exception:
+        pass
+
     if "perf/train_wait_time" in log_dict and "perf/train_time" in log_dict:
         total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
         if total_time > 0:

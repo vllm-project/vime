@@ -249,8 +249,22 @@ steps:
             tests/test_update_weight_factory.py \
             tests/test_vllm_server_control.py \
             tests/test_vllm_runtime.py \
-            tests/observability/test_trace_utils.py; do
+            tests/observability/test_trace_utils.py \
+            tests/speculative_training/test_config.py \
+            tests/speculative_training/test_feature_schema.py \
+            tests/speculative_training/test_feature_collector.py \
+            tests/speculative_training/test_eagle3_backend.py \
+            tests/speculative_training/test_eagle3_factory.py \
+            tests/speculative_training/test_dspark_backend.py \
+            tests/speculative_training/test_dspark_factory.py \
+            tests/speculative_training/test_draft_trainer_helpers.py \
+            tests/speculative_training/test_draft_group.py \
+            tests/speculative_training/test_weight_source_metadata.py \
+            tests/speculative_training/test_precision.py \
+            tests/speculative_training/test_dspark_checkpoint_geometry.py; do
+            echo "=== running $${test_file} ==="
             python -m pytest "$$test_file"
+            echo "=== done $${test_file} ==="
           done
         '
 

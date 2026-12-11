@@ -30,7 +30,9 @@ from .common import (
     create_dspark_attention_mask,
     create_noise_embed,
     create_position_ids,
+    resolve_intermediate_size,
     sample_anchor_positions,
+    validate_checkpoint_intermediate_size,
 )
 from .markov_head import build_markov_head
 
@@ -159,12 +161,10 @@ def _compute_intermediate_size(config: DSparkConfig) -> int:
     For Qwen3 models, intermediate_size is typically ~2.75x hidden_size.
     This can be overridden by setting ``intermediate_size`` on the config.
     """
-    if hasattr(config, "intermediate_size") and config.intermediate_size > 0:
-        return config.intermediate_size
-    # Qwen3-4B/8B: hidden=2560/4096, intermediate=6912/12288
-    # Ratio ~2.7. Use a multiple of 256 for efficiency.
-    raw = int(config.hidden_size * 2.75)
-    return ((raw + 255) // 256) * 256
+    # Qwen3-4B/8B: hidden=2560/4096, intermediate=6912/12288. Ratio ~2.7, rounded
+    # up to a multiple of 256; a pre-trained checkpoint usually carries a concrete
+    # value instead, which validate_checkpoint_intermediate_size() checks first.
+    return resolve_intermediate_size(config.hidden_size, int(getattr(config, "intermediate_size", 0) or 0))
 
 
 class DSparkModel(nn.Module):
@@ -592,6 +592,11 @@ def attach_dspark_model(model, args, config) -> None:
     policy_lm_head = getattr(model, "output_layer", None)
     if policy_lm_head is None or getattr(policy_lm_head, "weight", None) is None:
         policy_lm_head = policy_embed
+    validate_checkpoint_intermediate_size(
+        hidden_size=dspark_config.hidden_size,
+        requested=int(getattr(args, "dspark_intermediate_size", 0) or 0),
+        path=args.dspark_pretrained_model,
+    )
     model.draft_model = build_dspark_model(
         dspark_config,
         policy_embed,

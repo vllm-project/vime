@@ -15,6 +15,20 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+# Geometry helpers live in a torch-free module so argument validation and CPU
+# tests can use them without importing the Megatron backend.
+from ....speculative_training.dspark_geometry import (
+    read_checkpoint_intermediate_size,
+    resolve_intermediate_size,
+    validate_checkpoint_intermediate_size,
+)
+
+__all__ = [
+    "read_checkpoint_intermediate_size",
+    "resolve_intermediate_size",
+    "validate_checkpoint_intermediate_size",
+]
+
 
 @dataclass
 class DSparkConfig:

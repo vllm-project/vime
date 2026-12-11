@@ -32,6 +32,20 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
+def _queue_data_source_cls():
+    """QueueDataSource needs straw-queue; return None when it is unavailable.
+
+    The class is only meaningful for --rollout-data-transport straw; every other
+    transport must keep working without the (Rust-built) straw-queue package.
+    """
+    try:
+        from vime.data.queue_data_source import QueueDataSource
+
+        return QueueDataSource
+    except Exception:  # pragma: no cover - depends on optional dependency
+        return None
+
+
 @ray.remote
 class RolloutManager:
     """Generate and convert batches, borrowing internal engines from serving.
@@ -198,8 +212,9 @@ class RolloutManager:
 
     def attach_training(self, args, deployment):
         """Bind a driver to the same serving owner, including after manager death."""
-        from vime.data.queue_data_source import QueueDataSource
         from vime.ray.training_recovery import TrainingResume
+
+        QueueDataSource = _queue_data_source_cls()
 
         was_paused = self.pause_rollout_admission()
         if self._recovery_admission_was_paused is None:
@@ -210,7 +225,7 @@ class RolloutManager:
         self.servers = deployment.servers
         if self.recovery is not None:
             self.recovery.reconcile_checkpoint()
-            if isinstance(self.data_source, QueueDataSource):
+            if QueueDataSource is not None and isinstance(self.data_source, QueueDataSource):
                 # A queue commit can succeed while its RPC fails. Reconcile on
                 # live-manager retries too, before training can consume and GC
                 # a conversion missing from the checkpoint replay window.
@@ -262,9 +277,9 @@ class RolloutManager:
 
     def _source_state(self):
         """Snapshot the cursor, leaving live queue tasks with their controller."""
-        from vime.data.queue_data_source import QueueDataSource
+        QueueDataSource = _queue_data_source_cls()
 
-        if isinstance(self.data_source, QueueDataSource):
+        if QueueDataSource is not None and isinstance(self.data_source, QueueDataSource):
             return self.data_source.manager_state()
         if state_dict := getattr(self.data_source, "state_dict", None):
             return state_dict()
