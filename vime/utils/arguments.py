@@ -7,16 +7,12 @@ import os
 from typing import Any
 
 import yaml
+
 from vime.backends.vllm_utils.arguments import validate_args as vllm_validate_args
 from vime.backends.vllm_utils.arguments import vllm_parse_args
 from vime.backends.vllm_utils.external import apply_external_engine_info_to_args
 from vime.observability.logging_utils import configure_logger
-
-from vime.utils.eval_config import (
-    EvalDatasetConfig,
-    build_eval_dataset_configs,
-    ensure_dataset_list,
-)
+from vime.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 
 logger = logging.getLogger(__name__)
 
@@ -119,12 +115,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
 
         def add_train_arguments(parser):
             # --train-backend is parsed early in _pre_parse_mode() and merged later.
-            reset_arg(
-                parser, "--post-self-attn-layernorm", action="store_true", default=False
-            )
-            reset_arg(
-                parser, "--post-mlp-layernorm", action="store_true", default=False
-            )
+            reset_arg(parser, "--post-self-attn-layernorm", action="store_true", default=False)
+            reset_arg(parser, "--post-mlp-layernorm", action="store_true", default=False)
             if "--use-gated-attention" not in parser._option_string_actions:
                 parser.add_argument(
                     "--use-gated-attention",
@@ -668,9 +660,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 action="store_true",
                 help="Reclaim sealed straw packs after acknowledged use; retain checkpoints explicitly.",
             )
-            parser.add_argument(
-                "--rollout-queue-lease-seconds", type=float, default=300
-            )
+            parser.add_argument("--rollout-queue-lease-seconds", type=float, default=300)
             parser.add_argument(
                 "--rollout-queue-segment-mib",
                 type=int,
@@ -782,19 +772,11 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     "the input should be the same structure as an openai message, e.g. [{'role': 'user', 'content': 'blabla'}]. "
                 ),
             )
-            parser.add_argument(
-                "--apply-chat-template", action="store_true", default=False
-            )
+            parser.add_argument("--apply-chat-template", action="store_true", default=False)
             # Temporarily be JSON-serialized str, will be a real dict after using Omegaconf
-            parser.add_argument(
-                "--apply-chat-template-kwargs", type=json.loads, default="{}"
-            )
-            parser.add_argument(
-                "--input-key", type=str, default="input", help="JSON dataset key"
-            )
-            parser.add_argument(
-                "--label-key", type=str, default=None, help="JSON dataset key"
-            )
+            parser.add_argument("--apply-chat-template-kwargs", type=json.loads, default="{}")
+            parser.add_argument("--input-key", type=str, default="input", help="JSON dataset key")
+            parser.add_argument("--label-key", type=str, default=None, help="JSON dataset key")
             parser.add_argument(
                 "--multimodal-keys",
                 type=json.loads,
@@ -803,9 +785,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                     'JSON string for multimodal data mapping media types to data keys. Example: \'{"image": "image_file"}\''
                 ),
             )
-            parser.add_argument(
-                "--metadata-key", type=str, default="metadata", help="JSON dataset key"
-            )
+            parser.add_argument("--metadata-key", type=str, default="metadata", help="JSON dataset key")
             parser.add_argument(
                 "--tool-key",
                 type=str,
@@ -960,15 +940,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
 
             # The following keys are used to override the rollout version during eval.
-            parser.add_argument(
-                "--eval-input-key", type=str, default=None, help="JSON dataset key"
-            )
-            parser.add_argument(
-                "--eval-label-key", type=str, default=None, help="JSON dataset key"
-            )
-            parser.add_argument(
-                "--eval-tool-key", type=str, default=None, help="JSON dataset key"
-            )
+            parser.add_argument("--eval-input-key", type=str, default=None, help="JSON dataset key")
+            parser.add_argument("--eval-label-key", type=str, default=None, help="JSON dataset key")
+            parser.add_argument("--eval-tool-key", type=str, default=None, help="JSON dataset key")
             parser.add_argument(
                 "--n-samples-per-eval-prompt",
                 type=int,
@@ -1072,21 +1046,15 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 ),
             )
 
-            parser.add_argument(
-                "--eps-clip", type=float, default=0.2, help="PPO clip range"
-            )
-            parser.add_argument(
-                "--eps-clip-high", type=float, default=None, help="PPO clip upper range"
-            )
+            parser.add_argument("--eps-clip", type=float, default=0.2, help="PPO clip range")
+            parser.add_argument("--eps-clip-high", type=float, default=None, help="PPO clip upper range")
             parser.add_argument(
                 "--eps-clip-c",
                 type=float,
                 default=None,
                 help="lower bound of the value for Dual-clip PPO from https://arxiv.org/pdf/1912.09729",
             )
-            parser.add_argument(
-                "--value-clip", type=float, default=0.2, help="the clip for value loss"
-            )
+            parser.add_argument("--value-clip", type=float, default=0.2, help="the clip for value loss")
             parser.add_argument(
                 "--kl-coef",
                 type=float,
@@ -1183,18 +1151,10 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default=None,
                 help="Interval (in rollout steps) to update ref model from actor. If None, ref model is not updated.",
             )
-            parser.add_argument(
-                "--entropy-coef", type=float, default=0.0, help="Entropy loss coef"
-            )
-            parser.add_argument(
-                "--gamma", type=float, default=1.0, help="PPO GAE gamma"
-            )
-            parser.add_argument(
-                "--lambd", type=float, default=1.0, help="PPO GAE lambd"
-            )
-            parser.add_argument(
-                "--normalize-advantages", action="store_true", default=False
-            )
+            parser.add_argument("--entropy-coef", type=float, default=0.0, help="Entropy loss coef")
+            parser.add_argument("--gamma", type=float, default=1.0, help="PPO GAE gamma")
+            parser.add_argument("--lambd", type=float, default=1.0, help="PPO GAE lambd")
+            parser.add_argument("--normalize-advantages", action="store_true", default=False)
             parser.add_argument(
                 "--disable-grpo-std-normalization",
                 action="store_false",
@@ -1508,9 +1468,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--dump-details",
                 type=str,
                 default=None,
-                help=(
-                    "Dump all details of training for post-hoc analysis and visualization."
-                ),
+                help=("Dump all details of training for post-hoc analysis and visualization."),
             )
             # use together with --record-memory-history and --memory-snapshot-path (defined in Megatron)
             parser.add_argument(
@@ -1529,17 +1487,13 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 choices=["torch", "memray"],
                 default="torch",
             )
-            reset_arg(
-                parser, "--record-memory-history", action="store_true", default=False
-            )
+            reset_arg(parser, "--record-memory-history", action="store_true", default=False)
             parser.add_argument("--check-weight-update-equal", action="store_true")
             return parser
 
         def add_network_arguments(parser):
             parser.add_argument("--http-proxy", type=str, default=None)
-            parser.add_argument(
-                "--use-distributed-post", action="store_true", default=False
-            )
+            parser.add_argument("--use-distributed-post", action="store_true", default=False)
             return parser
 
         def add_reward_model_arguments(parser):
@@ -1752,9 +1706,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--dspark-target-layer-ids",
-                type=lambda value: tuple(
-                    int(layer_id) for layer_id in value.split(",")
-                ),
+                type=lambda value: tuple(int(layer_id) for layer_id in value.split(",")),
                 default=(1, 9, 17, 25, 33),
                 help="Comma-separated policy layer indices to capture hidden states from.",
             )
@@ -1853,9 +1805,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default=False,
                 help="Train an external EAGLE3 or Qwen DSpark speculative Draft model during RL.",
             )
-            group.add_argument(
-                "--draft-algorithm", choices=["eagle3", "dspark"], default="eagle3"
-            )
+            group.add_argument("--draft-algorithm", choices=["eagle3", "dspark"], default="eagle3")
             group.add_argument("--draft-model-path", type=str, default=None)
             group.add_argument(
                 "--draft-target-embedding-path",
@@ -1899,15 +1849,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
             )
             group.add_argument("--draft-collect-interval", type=int, default=1)
-            group.add_argument(
-                "--draft-collection-sample-rate", type=float, default=1.0
-            )
-            group.add_argument(
-                "--draft-max-samples-per-rollout-per-dp", type=int, default=16
-            )
-            group.add_argument(
-                "--draft-max-tokens-per-rollout-per-dp", type=int, default=16384
-            )
+            group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)
+            group.add_argument("--draft-max-samples-per-rollout-per-dp", type=int, default=16)
+            group.add_argument("--draft-max-tokens-per-rollout-per-dp", type=int, default=16384)
             group.add_argument(
                 "--draft-hidden-window-mode",
                 choices=["front", "random"],
@@ -1942,13 +1886,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help="DSpark block size; inferred from the checkpoint config when omitted.",
             )
             group.add_argument("--draft-dspark-max-anchors", type=int, default=64)
-            group.add_argument(
-                "--draft-dspark-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}'
-            )
+            group.add_argument("--draft-dspark-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}')
             group.add_argument("--draft-dspark-decay-gamma", type=float, default=4.0)
-            group.add_argument(
-                "--draft-dspark-confidence-head-alpha", type=float, default=1.0
-            )
+            group.add_argument("--draft-dspark-confidence-head-alpha", type=float, default=1.0)
             group.add_argument(
                 "--draft-dspark-per-position-loss-weight",
                 choices=["fixed-exp-decay", "dpace"],
@@ -2050,16 +1990,11 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
         # dependency. Keep native async checkpointing as the default while
         # allowing an explicit --async-strategy choice on versions that support it.
         # Megatron ae76c60e6 dropped the native strategy and only accepts "nvrx".
-        async_strategy_action = next(
-            (a for a in parser._actions if a.dest == "async_strategy"), None
-        )
+        async_strategy_action = next((a for a in parser._actions if a.dest == "async_strategy"), None)
         if (
             parser.get_default("async_strategy") is not None
             and async_strategy_action is not None
-            and (
-                async_strategy_action.choices is None
-                or "mcore" in async_strategy_action.choices
-            )
+            and (async_strategy_action.choices is None or "mcore" in async_strategy_action.choices)
         ):
             parser.set_defaults(async_strategy="mcore")
 
@@ -2076,9 +2011,7 @@ def _pre_parse_mode():
     the final ``args`` after Phase 2 parsing.
     """
     temp_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    temp_parser.add_argument(
-        "--train-backend", type=str, choices=["megatron"], default="megatron"
-    )
+    temp_parser.add_argument("--train-backend", type=str, choices=["megatron"], default="megatron")
     temp_parser.add_argument("--debug-rollout-only", action="store_true", default=False)
     temp_parser.add_argument("--debug-train-only", action="store_true", default=False)
     temp_parser.add_argument("--load-debug-rollout-data", type=str, default=None)
@@ -2110,9 +2043,7 @@ def parse_args(add_custom_arguments=None, *, return_restore_plan=False):
     # Uses ignore_unknown_args=True so that --vllm-* and pre-parsed CLI flags
     # are silently ignored by the megatron parser.
     from vime.backends.megatron_utils.arguments import megatron_parse_args
-    from vime.backends.megatron_utils.arguments import (
-        validate_args as megatron_validate_args,
-    )
+    from vime.backends.megatron_utils.arguments import validate_args as megatron_validate_args
 
     args = megatron_parse_args(
         extra_args_provider=add_vime_arguments,
@@ -2147,23 +2078,15 @@ def _apply_megatron_role_overrides(base_args, overrides, role):
     # Unspecified keys inherit from base_args via deepcopy.
     for key, value in overrides.items():
         if key in ignored_keys:
-            logger.info(
-                f"Ignoring {role} config key '{key}'; GPU allocation always follows CLI args."
-            )
+            logger.info(f"Ignoring {role} config key '{key}'; GPU allocation always follows CLI args.")
             continue
         if not hasattr(role_args, key):
-            logger.warning(
-                f"{role.capitalize()} config key '{key}' is not a known argument, setting it anyway."
-            )
+            logger.warning(f"{role.capitalize()} config key '{key}' is not a known argument, setting it anyway.")
         else:
             # YAML safe_load doesn't parse scientific notation (e.g. 1e-5) as float.
             # Coerce the value to match the type of the existing attribute.
             original = getattr(role_args, key)
-            if (
-                original is not None
-                and isinstance(value, str)
-                and isinstance(original, (int, float))
-            ):
+            if original is not None and isinstance(value, str) and isinstance(original, (int, float)):
                 try:
                     value = type(original)(value)
                 except (ValueError, TypeError):
@@ -2242,36 +2165,26 @@ def _resolve_eval_datasets(args) -> list[EvalDatasetConfig]:
 
         eval_cfg = cfg_dict.get("eval", cfg_dict)
         if not isinstance(eval_cfg, dict):
-            raise ValueError(
-                "--eval-config must define an `eval` mapping or be a mapping itself."
-            )
+            raise ValueError("--eval-config must define an `eval` mapping or be a mapping itself.")
 
         defaults = dict(eval_cfg.get("defaults") or {})
         datasets_config = ensure_dataset_list(eval_cfg.get("datasets"))
         if not datasets_config:
-            raise ValueError(
-                "--eval-config does not define any datasets under `eval.datasets`."
-            )
+            raise ValueError("--eval-config does not define any datasets under `eval.datasets`.")
     elif args.eval_prompt_data:
         values = list(args.eval_prompt_data)
         if len(values) == 1:
-            logger.info(
-                "[legacy] only one eval_prompt_data detected, will assume it is data for aime"
-            )
+            logger.info("[legacy] only one eval_prompt_data detected, will assume it is data for aime")
             values = ["aime", values[0]]
         if len(values) % 2 != 0:
             raise ValueError("eval prompt data must be provided as name/path pairs.")
-        datasets_config = [
-            {"name": values[i], "path": values[i + 1]} for i in range(0, len(values), 2)
-        ]
+        datasets_config = [{"name": values[i], "path": values[i + 1]} for i in range(0, len(values), 2)]
     else:
         datasets_config = []
 
     eval_datasets = build_eval_dataset_configs(args, datasets_config, defaults)
     if eval_datasets:
-        args.eval_prompt_data = [
-            item for dataset in eval_datasets for item in (dataset.name, dataset.path)
-        ]
+        args.eval_prompt_data = [item for dataset in eval_datasets for item in (dataset.name, dataset.path)]
     else:
         args.eval_prompt_data = None
 
@@ -2301,9 +2214,7 @@ def vime_validate_args(args):
         # checkpoint whose MLP width differs from the model the builder derives
         # otherwise dies much later with
         # "start (0) + length (9728) exceeds dimension size (7168)".
-        from vime.speculative_training.dspark_geometry import (
-            validate_checkpoint_intermediate_size,
-        )
+        from vime.speculative_training.dspark_geometry import validate_checkpoint_intermediate_size
 
         validate_checkpoint_intermediate_size(
             hidden_size=int(getattr(args, "hidden_size", 0) or 0),
@@ -2318,13 +2229,9 @@ def vime_validate_args(args):
 
     if args.kl_coef != 0 or args.use_kl_loss:
         if not os.path.exists(args.ref_load):
-            raise FileNotFoundError(
-                f"ref_load {args.ref_load} does not exist, please check the path."
-            )
+            raise FileNotFoundError(f"ref_load {args.ref_load} does not exist, please check the path.")
 
-        if not os.path.exists(
-            os.path.join(args.ref_load, "latest_checkpointed_iteration.txt")
-        ):
+        if not os.path.exists(os.path.join(args.ref_load, "latest_checkpointed_iteration.txt")):
             logger.info(
                 f"ref_load {args.ref_load} does not have latest_checkpointed_iteration.txt, "
                 "please make sure it is a valid megatron checkpoint directory."
@@ -2333,9 +2240,7 @@ def vime_validate_args(args):
     # Validate on-policy distillation (OPD) arguments
     if args.use_opd:
         if args.opd_type is None:
-            raise ValueError(
-                "--opd-type must be specified when --use-opd is enabled. Choose 'vllm' or 'megatron'."
-            )
+            raise ValueError("--opd-type must be specified when --use-opd is enabled. Choose 'vllm' or 'megatron'.")
 
         if args.opd_type == "megatron":
             if args.opd_teacher_load is None:
@@ -2347,9 +2252,7 @@ def vime_validate_args(args):
                 raise FileNotFoundError(
                     f"opd_teacher_load {args.opd_teacher_load} does not exist, please check the path."
                 )
-            if not os.path.exists(
-                os.path.join(args.opd_teacher_load, "latest_checkpointed_iteration.txt")
-            ):
+            if not os.path.exists(os.path.join(args.opd_teacher_load, "latest_checkpointed_iteration.txt")):
                 logger.info(
                     f"opd_teacher_load {args.opd_teacher_load} does not have latest_checkpointed_iteration.txt, "
                     "please make sure it is a valid megatron checkpoint directory."
@@ -2364,9 +2267,7 @@ def vime_validate_args(args):
     else:
         # If OPD is not enabled, opd_teacher_load should not be set
         if args.opd_teacher_load is not None:
-            raise ValueError(
-                "--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag."
-            )
+            raise ValueError("--opd-teacher-load is set but --use-opd is not enabled. Please add --use-opd flag.")
 
     # Resolve the logical checkpoint directory before the model loader's
     # HuggingFace/finetune fallback can replace --load or disable optimizer load.
@@ -2379,14 +2280,10 @@ def vime_validate_args(args):
         and os.path.exists(os.path.join(args.load, "latest_checkpointed_iteration.txt"))
     )
     load_is_hf = (
-        args.load is not None
-        and os.path.isdir(args.load)
-        and os.path.exists(os.path.join(args.load, "config.json"))
+        args.load is not None and os.path.isdir(args.load) and os.path.exists(os.path.join(args.load, "config.json"))
     )
     if load_is_hf:
-        from vime.backends.megatron_utils.hf_to_megatron import (
-            supports_hf_weight_loading,
-        )
+        from vime.backends.megatron_utils.hf_to_megatron import supports_hf_weight_loading
 
         load_is_hf = supports_hf_weight_loading(args.load)
     if not load_is_megatron:
@@ -2401,9 +2298,7 @@ def vime_validate_args(args):
             args.start_rollout_id = 0
 
     if args.eval_interval is not None:
-        assert (
-            args.eval_datasets
-        ), "Evaluation datasets must be configured when eval_interval is set."
+        assert args.eval_datasets, "Evaluation datasets must be configured when eval_interval is set."
 
     if importlib.util.find_spec("straw") is None:
         if args.rollout_data_transport == "straw":
@@ -2428,9 +2323,7 @@ def vime_validate_args(args):
         if args.data_source_path == "vime.data.queue_data_source.QueueDataSource":
             raise ValueError("QueueDataSource requires --rollout-data-transport straw")
         if getattr(args, "rollout_queue_online_gc", False):
-            raise ValueError(
-                "--rollout-queue-online-gc requires --rollout-data-transport straw"
-            )
+            raise ValueError("--rollout-queue-online-gc requires --rollout-data-transport straw")
     for name in (
         "rollout_queue_lease_seconds",
         "rollout_queue_segment_mib",
@@ -2456,9 +2349,7 @@ def vime_validate_args(args):
     if args.save_interval is not None:
         assert args.save is not None, "'--save' is required when save_interval is set."
 
-    assert not (
-        args.kl_coef != 0 and args.kl_loss_coef != 0
-    ), "Only one of kl_coef and kl_loss_coef can be set"
+    assert not (args.kl_coef != 0 and args.kl_loss_coef != 0), "Only one of kl_coef and kl_loss_coef can be set"
 
     if args.advantage_estimator in [
         "reinforce_plus_plus",
@@ -2469,11 +2360,7 @@ def vime_validate_args(args):
             "require advantage normalization. Please add `--normalize-advantages` to your command."
         )
 
-    if (
-        args.use_rollout_logprobs
-        and get_pg_loss_type(args) != "reinforce"
-        and args.use_tis
-    ):
+    if args.use_rollout_logprobs and get_pg_loss_type(args) != "reinforce" and args.use_tis:
         # Both flags are valid alone, but combining rollout logprobs with TIS
         # reweights tokens that the loss already treats as on-policy.
         raise ValueError(
@@ -2497,16 +2384,12 @@ def vime_validate_args(args):
             )
 
     if args.use_dynamic_batch_size:
-        assert (
-            args.max_tokens_per_gpu is not None
-        ), "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
+        assert args.max_tokens_per_gpu is not None, "max_tokens_per_gpu must be set when use_dynamic_batch_size is set"
         if args.log_probs_max_tokens_per_gpu is None:
             args.log_probs_max_tokens_per_gpu = args.max_tokens_per_gpu
 
     if getattr(args, "balance_by_flops", False):
-        assert (
-            args.use_dynamic_batch_size
-        ), "--balance-by-flops requires --use-dynamic-batch-size"
+        assert args.use_dynamic_batch_size, "--balance-by-flops requires --use-dynamic-batch-size"
         args.balance_data = True
 
     if args.eps_clip_high is None:
@@ -2524,18 +2407,11 @@ def vime_validate_args(args):
         args.eval_reward_key = args.reward_key
 
     if args.dump_details is not None:
-        args.save_debug_rollout_data = (
-            f"{args.dump_details}/rollout_data/{{rollout_id}}.pt"
-        )
+        args.save_debug_rollout_data = f"{args.dump_details}/rollout_data/{{rollout_id}}.pt"
         args.save_debug_train_data = f"{args.dump_details}/train_data/{{rollout_id}}.pt"
 
-    if (
-        args.save_debug_train_data is not None
-        and args.save_debug_train_data == args.save_debug_rollout_data
-    ):
-        raise ValueError(
-            "--save-debug-train-data must not be equal to --save-debug-rollout-data."
-        )
+    if args.save_debug_train_data is not None and args.save_debug_train_data == args.save_debug_rollout_data:
+        raise ValueError("--save-debug-train-data must not be equal to --save-debug-rollout-data.")
 
     if args.load_debug_rollout_data is not None:
         logger.info(
@@ -2581,8 +2457,7 @@ def vime_validate_args(args):
         args.offload_train = args.offload_rollout = False
 
     assert not (args.debug_rollout_only and args.debug_train_only), (
-        "debug_rollout_only and debug_train_only cannot be set at the same time, "
-        "please set only one of them."
+        "debug_rollout_only and debug_train_only cannot be set at the same time, " "please set only one of them."
     )
 
     # Colocate normally offloads Megatron between rollout and train.  Release-train mode
@@ -2590,14 +2465,10 @@ def vime_validate_args(args):
     if args.colocate:
         if args.release_train:
             if args.offload_train:
-                logger.info(
-                    "Ignoring --offload-train because --release-train releases train actors instead."
-                )
+                logger.info("Ignoring --offload-train because --release-train releases train actors instead.")
             args.offload_train = False
             if args.offload_rollout is False:
-                logger.info(
-                    "Ignoring --no-offload-rollout because colocated --release-train needs rollout offload."
-                )
+                logger.info("Ignoring --no-offload-rollout because colocated --release-train needs rollout offload.")
             args.offload_rollout = True
         elif args.offload_train is None:
             args.offload_train = True
@@ -2612,9 +2483,7 @@ def vime_validate_args(args):
         if args.rollout_num_gpus is None:
             args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
         elif args.rollout_num_gpus == 0:
-            logger.info(
-                "rollout_num_gpus is 0 under colocate; no local VLLM engines will be launched."
-            )
+            logger.info("rollout_num_gpus is 0 under colocate; no local VLLM engines will be launched.")
 
     if args.offload_train is None:
         args.offload_train = False
@@ -2632,11 +2501,7 @@ def vime_validate_args(args):
         args.eval_function_path = args.rollout_function_path
 
     if args.num_steps_per_rollout is not None:
-        global_batch_size = (
-            args.rollout_batch_size
-            * args.n_samples_per_prompt
-            // args.num_steps_per_rollout
-        )
+        global_batch_size = args.rollout_batch_size * args.n_samples_per_prompt // args.num_steps_per_rollout
         if args.global_batch_size is not None:
             assert args.global_batch_size == global_batch_size, (
                 f"global_batch_size {args.global_batch_size} is not equal to "
@@ -2647,9 +2512,7 @@ def vime_validate_args(args):
 
     if args.n_samples_per_prompt == 1:
         args.grpo_std_normalization = False
-        logger.info(
-            "n_samples_per_prompt is set to 1, grpo_std_normalization will be set to False."
-        )
+        logger.info("n_samples_per_prompt is set to 1, grpo_std_normalization will be set to False.")
 
     if args.over_sampling_batch_size is None:
         args.over_sampling_batch_size = args.rollout_batch_size
@@ -2661,14 +2524,11 @@ def vime_validate_args(args):
 
     if args.num_epoch is not None:
         if args.num_rollout is not None:
-            logger.info(
-                "Both num_epoch and num_rollout are set, num_epoch will be ignored."
-            )
+            logger.info("Both num_epoch and num_rollout are set, num_epoch will be ignored.")
     else:
         # if num_epoch is not set, we should set num_rollout
         assert args.num_rollout is not None, (
-            "num_epoch is not set, but num_rollout is not set, "
-            "please set --num-rollout or --num-epoch"
+            "num_epoch is not set, but num_rollout is not set, " "please set --num-rollout or --num-epoch"
         )
 
     if args.enable_mtp_training and not args.mtp_num_layers:
@@ -2680,18 +2540,14 @@ def vime_validate_args(args):
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
         if args.routing_replay_prefetch_microbatches < 0:
-            raise ValueError(
-                "--routing-replay-prefetch-microbatches must be non-negative"
-            )
+            raise ValueError("--routing-replay-prefetch-microbatches must be non-negative")
 
     if args.custom_config_path:
         with open(args.custom_config_path) as f:
             data = yaml.safe_load(f) or {}
         for k, v in data.items():
             if hasattr(args, k):
-                logger.info(
-                    f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}."
-                )
+                logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
     from vime.speculative_training.config import validate_external_draft_args
@@ -2715,9 +2571,7 @@ def vime_validate_args(args):
         ), f"args.rollout_max_prompt_len ({args.rollout_max_prompt_len}) must be smaller than args.rollout_max_context_len ({args.rollout_max_context_len}) so that there is at least one generated token to compute loss."
 
     if args.only_train_params_name_list and args.freeze_params_name_list:
-        raise ValueError(
-            "You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list."
-        )
+        raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")
 
     # disk-backed sync (full or delta) writes on the trainer and reads on the engines: needs a shared dir
     if args.update_weight_transport == "disk" and not args.update_weight_disk_dir:
@@ -2729,15 +2583,11 @@ def vime_validate_args(args):
         if args.use_critic:
             raise ValueError("--release-train does not support critic training yet.")
         if args.save is None:
-            raise ValueError(
-                "--release-train requires --save so the next Megatron actor can reload."
-            )
+            raise ValueError("--release-train requires --save so the next Megatron actor can reload.")
         if args.save_interval is None:
             args.save_interval = 1
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
-            raise ValueError(
-                "--release-train requires --update-weight-mode=full and --update-weight-transport=disk."
-            )
+            raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
     if args.update_weight_mode == "delta":
         if args.update_weight_transport != "disk":
             raise ValueError(
@@ -2762,35 +2612,21 @@ def vime_validate_args(args):
                 "--flush-cache-interval values other than 1 require separate training/rollout GPUs "
                 "without rollout offload or release-train."
             )
-        if (
-            args.debug_train_only
-            or args.debug_rollout_only
-            or args.load_debug_rollout_data
-        ):
-            raise ValueError(
-                "--flush-cache-interval values other than 1 require live rollout and training."
-            )
+        if args.debug_train_only or args.debug_rollout_only or args.load_debug_rollout_data:
+            raise ValueError("--flush-cache-interval values other than 1 require live rollout and training.")
         if args.rollout_function_path == "vime.rollout.vllm_rollout.generate_rollout":
-            args.rollout_function_path = (
-                "vime.rollout.fully_async_rollout.generate_rollout_fully_async"
-            )
+            args.rollout_function_path = "vime.rollout.fully_async_rollout.generate_rollout_fully_async"
         if args.eval_function_path is None:
             args.eval_function_path = "vime.rollout.vllm_rollout.generate_rollout"
 
     if args.eval_function_path is None:
         args.eval_function_path = args.rollout_function_path
 
-    from vime.ray.training_recovery import (
-        configure_recovery_checkpoint,
-        training_recovery_enabled,
-    )
+    from vime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
 
     if training_recovery_enabled(args):
         configure_recovery_checkpoint(args)
-        if (
-            args.save_debug_rollout_data is not None
-            and "{rollout_id" not in args.save_debug_rollout_data
-        ):
+        if args.save_debug_rollout_data is not None and "{rollout_id" not in args.save_debug_rollout_data:
             raise ValueError(
                 "Trainer fault tolerance requires a unique --save-debug-rollout-data path containing {rollout_id}"
             )

@@ -20,10 +20,7 @@ from vime.speculative_training.dspark_geometry import (
 
 def _write_safetensors(path, tensors):
     """Minimal safetensors file: 8-byte header length + JSON header + payload."""
-    header = {
-        name: {"dtype": "BF16", "shape": shape, "data_offsets": [0, 0]}
-        for name, shape in tensors.items()
-    }
+    header = {name: {"dtype": "BF16", "shape": shape, "data_offsets": [0, 0]} for name, shape in tensors.items()}
     blob = json.dumps(header).encode("utf-8")
     path.write_bytes(struct.pack("<Q", len(blob)) + blob)
     return path
@@ -41,9 +38,7 @@ def test_resolve_rounds_auto_value_up_to_256():
 
 @pytest.mark.unit
 def test_reads_width_from_gate_proj(tmp_path):
-    ckpt = _write_safetensors(
-        tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]}
-    )
+    ckpt = _write_safetensors(tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]})
     assert read_checkpoint_intermediate_size(ckpt) == 9728
 
 
@@ -58,18 +53,14 @@ def test_reads_width_from_fused_gate_up(tmp_path):
 
 @pytest.mark.unit
 def test_accepts_directory_and_missing_file(tmp_path):
-    _write_safetensors(
-        tmp_path / "model.safetensors", {"layers.0.mlp.up_proj.weight": [9728, 2560]}
-    )
+    _write_safetensors(tmp_path / "model.safetensors", {"layers.0.mlp.up_proj.weight": [9728, 2560]})
     assert read_checkpoint_intermediate_size(tmp_path) == 9728
     assert read_checkpoint_intermediate_size(tmp_path / "absent.safetensors") is None
 
 
 @pytest.mark.unit
 def test_rejects_checkpoint_that_does_not_match_auto_value(tmp_path):
-    ckpt = _write_safetensors(
-        tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]}
-    )
+    ckpt = _write_safetensors(tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]})
 
     with pytest.raises(ValueError) as exc:
         validate_checkpoint_intermediate_size(hidden_size=2560, requested=0, path=ckpt)
@@ -81,26 +72,18 @@ def test_rejects_checkpoint_that_does_not_match_auto_value(tmp_path):
 
 @pytest.mark.unit
 def test_rejects_explicit_value_that_does_not_match(tmp_path):
-    ckpt = _write_safetensors(
-        tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]}
-    )
+    ckpt = _write_safetensors(tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]})
 
     with pytest.raises(ValueError):
-        validate_checkpoint_intermediate_size(
-            hidden_size=2560, requested=6912, path=ckpt
-        )
+        validate_checkpoint_intermediate_size(hidden_size=2560, requested=6912, path=ckpt)
 
 
 @pytest.mark.unit
 def test_accepts_matching_checkpoint_and_skips_unknown_inputs(tmp_path):
-    ckpt = _write_safetensors(
-        tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]}
-    )
+    ckpt = _write_safetensors(tmp_path / "model.safetensors", {"layers.0.mlp.gate_proj.weight": [9728, 2560]})
     validate_checkpoint_intermediate_size(hidden_size=2560, requested=9728, path=ckpt)
 
     # Nothing to compare against: no path, unknown hidden size, or unreadable file.
     validate_checkpoint_intermediate_size(hidden_size=2560, requested=0, path=None)
     validate_checkpoint_intermediate_size(hidden_size=0, requested=0, path=ckpt)
-    validate_checkpoint_intermediate_size(
-        hidden_size=2560, requested=0, path=tmp_path / "absent.safetensors"
-    )
+    validate_checkpoint_intermediate_size(hidden_size=2560, requested=0, path=tmp_path / "absent.safetensors")

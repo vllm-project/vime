@@ -56,9 +56,7 @@ def read_checkpoint_intermediate_size(path: str | Path) -> int | None:
     return None
 
 
-def validate_checkpoint_intermediate_size(
-    *, hidden_size: int, requested: int, path: str | Path | None
-) -> None:
+def validate_checkpoint_intermediate_size(*, hidden_size: int, requested: int, path: str | Path | None) -> None:
     """Raise early when the checkpoint's MLP width does not match the model.
 
     Without this the mismatch surfaces much later, inside the weight loader, as

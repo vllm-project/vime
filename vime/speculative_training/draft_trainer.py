@@ -51,8 +51,7 @@ def _ensure_safe_export_path(output_path: Path, protected: dict[str, Path]) -> N
         other = Path(str(raw)).expanduser().resolve()
         if output == other or output.is_relative_to(other) or other.is_relative_to(output):
             raise ValueError(
-                f"--draft-save-hf must not overwrite or contain the {label} directory: "
-                f"{output} vs {other}"
+                f"--draft-save-hf must not overwrite or contain the {label} directory: " f"{output} vs {other}"
             )
 
 
@@ -76,6 +75,7 @@ def _publish_dtype(name: str) -> torch.dtype:
 
 
 # _dspark_training_only_tensor moved to backends.dspark (DraftAlgorithm hook).
+
 
 def _load_draft_model(args: Namespace, device: torch.device) -> torch.nn.Module:
     factory_path = getattr(args, "draft_model_factory_path", None)
@@ -638,9 +638,7 @@ class ExternalDraftTrainer:
                     else None
                 ),
                 "target model (--hf-checkpoint)": (
-                    Path(str(self.args.hf_checkpoint))
-                    if getattr(self.args, "hf_checkpoint", None)
-                    else None
+                    Path(str(self.args.hf_checkpoint)) if getattr(self.args, "hf_checkpoint", None) else None
                 ),
                 "Megatron checkpoint (--save)": (
                     Path(str(self.args.save)) if getattr(self.args, "save", None) else None

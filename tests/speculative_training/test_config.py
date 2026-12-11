@@ -55,12 +55,8 @@ def _args(**overrides):
 
 @pytest.mark.unit
 def test_eagle3_layers_default_to_checkpoint_declaration(tmp_path):
-    (tmp_path / "config.json").write_text(
-        '{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8"
-    )
-    assert resolve_feature_layer_ids(
-        _args(draft_model_path=str(tmp_path), num_layers=36)
-    ) == [1, 17, 32]
+    (tmp_path / "config.json").write_text('{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8")
+    assert resolve_feature_layer_ids(_args(draft_model_path=str(tmp_path), num_layers=36)) == [1, 17, 32]
     assert not should_run_draft_interval(0, 2)
     assert should_run_draft_interval(1, 2)
 
@@ -96,9 +92,7 @@ def test_dense_dspark_target_layer_ids_are_converted_to_capture_ids(tmp_path):
 
 @pytest.mark.unit
 def test_external_draft_validation_resolves_layers(tmp_path):
-    (tmp_path / "config.json").write_text(
-        '{"eagle_aux_hidden_state_layer_ids": [2, 10, 29]}', encoding="utf-8"
-    )
+    (tmp_path / "config.json").write_text('{"eagle_aux_hidden_state_layer_ids": [2, 10, 29]}', encoding="utf-8")
     args = _args(
         draft_model_path=str(tmp_path),
         draft_feature_layer_ids="2,10,29",
@@ -110,9 +104,7 @@ def test_external_draft_validation_resolves_layers(tmp_path):
 
 @pytest.mark.unit
 def test_eagle3_validation_adopts_declared_layer_ids(tmp_path):
-    (tmp_path / "config.json").write_text(
-        '{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8"
-    )
+    (tmp_path / "config.json").write_text('{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8")
     args = _args(
         draft_model_path=str(tmp_path),
         draft_feature_layer_ids=None,
@@ -136,9 +128,7 @@ def test_eagle3_validation_rejects_undeclared_checkpoint_layers(tmp_path):
 
 @pytest.mark.unit
 def test_eagle3_validation_rejects_conflicting_layer_ids(tmp_path):
-    (tmp_path / "config.json").write_text(
-        '{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8"
-    )
+    (tmp_path / "config.json").write_text('{"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}', encoding="utf-8")
     args = _args(
         draft_model_path=str(tmp_path),
         draft_feature_layer_ids="1,17,33",

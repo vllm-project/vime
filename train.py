@@ -7,10 +7,10 @@ from vime.utils.accelerator import get_accelerator
 if get_accelerator().device_type == "npu":
     import vime.backends.megatron_utils  # noqa: F401
 
-from vime.speculative_training.draft_group import DraftTrainingLoop
 from vime.data.checkpoint import save_checkpoint
 from vime.observability.logging_utils import configure_logger, finish_tracking, init_tracking
 from vime.ray.placement_group import create_draft_model, create_rollout_manager, create_training_models
+from vime.speculative_training.draft_group import DraftTrainingLoop
 from vime.utils.arguments import parse_args
 from vime.utils.cleanup import Cleanup
 from vime.utils.misc import should_run_periodic_action

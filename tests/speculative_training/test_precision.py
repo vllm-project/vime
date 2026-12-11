@@ -4,23 +4,14 @@
 import pytest
 import torch
 
-from vime.speculative_training.factories.precision import (
-    fp32_master_enabled,
-    promote_trainable_to_fp32,
-)
+from vime.speculative_training.factories.precision import fp32_master_enabled, promote_trainable_to_fp32
 
 
 def _model():
     model = torch.nn.Module()
-    model.trainable = torch.nn.Parameter(
-        torch.zeros(4, dtype=torch.bfloat16), requires_grad=True
-    )
-    model.frozen = torch.nn.Parameter(
-        torch.zeros(4, dtype=torch.bfloat16), requires_grad=False
-    )
-    model.already_fp32 = torch.nn.Parameter(
-        torch.zeros(4, dtype=torch.float32), requires_grad=True
-    )
+    model.trainable = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16), requires_grad=True)
+    model.frozen = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16), requires_grad=False)
+    model.already_fp32 = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32), requires_grad=True)
     return model
 
 

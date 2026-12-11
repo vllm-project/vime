@@ -31,6 +31,7 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+
 def _queue_data_source_cls():
     """QueueDataSource needs straw-queue; return None when it is unavailable.
 
@@ -43,7 +44,6 @@ def _queue_data_source_cls():
         return QueueDataSource
     except Exception:  # pragma: no cover - depends on optional dependency
         return None
-
 
 
 @ray.remote

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,6 +12,8 @@ from vime.speculative_training.backends.dspark import (
     sync_speculator_lm_heads,
 )
 from vime.speculative_training.feature_schema import DraftFeatureSample
+
+
 class _FakeAccel:
     """Minimal stand-in for vime.utils.accelerator.Accelerator."""
 
@@ -23,6 +24,7 @@ class _FakeAccel:
 
     def device(self, index=None):
         import torch
+
         if self.device_type == "cpu":
             return torch.device("cpu")
         return torch.device(self.device_type, self._index if index is None else index)
@@ -33,8 +35,6 @@ class _FakeAccel:
 
 def _fake_accel(device_type="cpu", backend="gloo"):
     return lambda: _FakeAccel(device_type, backend)
-
-
 
 
 def _sample(sample_id: str, offset: int = 0) -> DraftFeatureSample:
@@ -296,9 +296,7 @@ def test_select_anchors_excludes_the_packed_tail_by_itself():
     import pytest as _pytest
     import torch
 
-    select_anchors = _pytest.importorskip(
-        "speculators.models.dflash.utils"
-    ).select_anchors
+    select_anchors = _pytest.importorskip("speculators.models.dflash.utils").select_anchors
 
     window, block_size = 32, 7
     mask = torch.ones(1, window)

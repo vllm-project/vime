@@ -9,9 +9,9 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from vime.ray import resources
-from vime.utils import accelerator, device_env
 from vime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
 from vime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
+from vime.utils import accelerator, device_env
 from vime.utils.weight_sync import should_flush_cache
 
 
