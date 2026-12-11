@@ -154,17 +154,17 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Weight sync strategy. 'full' (default) broadcasts every parameter "
                     "every sync. 'delta' diffs each sync against a pinned-CPU snapshot of the "
-                    "previous one and ships only changed bytes (disk) or elements (sparse_hccl)."
+                    "previous one and ships only changed bytes (disk) or elements (sparse)."
                 ),
             )
             parser.add_argument(
                 "--update-weight-transport",
-                choices=["nccl", "disk", "sparse_hccl"],
+                choices=["nccl", "disk", "sparse", "sparse_nccl", "sparse_hccl"],
                 default="nccl",
                 help=(
                     "Carrier for weight sync. In full mode, 'nccl' broadcasts chunks and "
                     "'disk' writes a complete HF checkpoint under --update-weight-disk-dir "
-                    "before engines reload it. Delta mode supports disk or Ascend sparse_hccl."
+                    "before engines reload it. Delta mode supports disk or sparse (NCCL on GPU, HCCL on NPU)."
                 ),
             )
             parser.add_argument(
@@ -2398,18 +2398,18 @@ def vime_validate_args(args):
             args.save_interval = 1
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
             raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
-    if args.update_weight_transport == "sparse_hccl":
+    if args.update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
         from vime.utils import accelerator
 
-        accelerator.weight_transfer_backend("sparse_hccl")
+        accelerator.weight_transfer_backend(args.update_weight_transport)
         if args.update_weight_mode != "delta" or args.colocate:
-            raise ValueError("sparse_hccl requires --update-weight-mode=delta without --colocate.")
+            raise ValueError("Sparse transport requires --update-weight-mode=delta without --colocate.")
         if args.use_critic:
-            raise ValueError("sparse_hccl does not support critic training (--advantage-estimator ppo).")
+            raise ValueError("Sparse transport does not support critic training (--advantage-estimator ppo).")
     if args.update_weight_mode == "delta":
-        if args.update_weight_transport not in {"disk", "sparse_hccl"}:
+        if args.update_weight_transport not in {"disk", "sparse", "sparse_nccl", "sparse_hccl"}:
             raise ValueError(
-                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse_hccl, "
+                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse (sparse_nccl/sparse_hccl aliases), "
                 f"got {args.update_weight_transport!r}."
             )
         if args.colocate:

@@ -26,6 +26,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vime.utils import accelerator
+
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
 
@@ -257,11 +259,11 @@ def validate_export_weights(index):
     invalid = (
         torch.stack(flags).any().to(torch.int32)
         if flags
-        else torch.zeros((), dtype=torch.int32, device=torch.accelerator.current_device_index())
+        else torch.zeros((), dtype=torch.int32, device=accelerator.device_name())
     )
     torch.distributed.all_reduce(invalid, op=torch.distributed.ReduceOp.MAX)
     if bool(invalid):
-        raise ValueError("Sparse HCCL cannot export NaN weights; update rejected on all trainer ranks")
+        raise ValueError("Sparse weight sync cannot export NaN weights; update rejected on all trainer ranks")
 
 
 class _SnapshotRefreshQueue:
@@ -352,7 +354,7 @@ def iter_delta_entries(index, snapshots, *, batch_size=32):
                 if indices.numel():
                     refresh.add(snapshot, indices, values)
             else:
-                device = local.device if local is not None else torch.accelerator.current_device_index()
+                device = local.device if local is not None else accelerator.device_name()
                 dtype = local.dtype if local is not None else record.dtype
                 indices = torch.empty(0, dtype=torch.int64, device=device)
                 values = torch.empty(0, dtype=dtype, device=device)

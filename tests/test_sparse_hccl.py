@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Fixed Qwen3-MoE TP2/PP2/EP2 sparse HCCL regression (ETP1).
+"""Fixed Qwen3-MoE TP2/PP2/EP2 accelerator sparse regression (ETP1).
 
 CPU coordinate tests run with `-k test_coordinates_` without serving/NPU packages.
 The remaining tests run public loader, dtype, NaN and failure-state checks, then launch
-four workers for real HCCL gather and one sparse/full weight comparison.
-The distributed test requires four visible NPUs, CANN and Megatron Core;
-without four available NPUs, pytest reports it as skipped.
+four workers for real NCCL/HCCL gather and one sparse/full weight comparison.
+The distributed test requires four visible GPUs or NPUs and Megatron Core;
+without four available devices, pytest reports it as skipped.
 
 Run:
     python -m pytest -q tests/test_sparse_hccl.py
@@ -47,6 +47,8 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import _unit_stubs
 
+from vime.utils import accelerator
+
 CheckpointWeightPatch = load_checkpoint_weight_patches = None
 megatron_delta_export = gather_module = updater_module = None
 _device_shard = compact_shard_masks = shard_delta_mask = None
@@ -61,7 +63,6 @@ def _load_sparse_dependencies():
     if updater_module is not None:
         return
     pytest.importorskip("vllm", reason="Native sparse engine tests require vLLM")
-    pytest.importorskip("vllm_ascend", reason="Native sparse engine tests require vLLM-Ascend")
     from vllm.model_executor.model_loader.checkpoint_weight_patch import (
         CheckpointWeightPatch,
         load_checkpoint_weight_patches,
@@ -83,7 +84,7 @@ def _load_sparse_dependencies():
         shard_delta_mask,
     )
     from vime.backends.megatron_utils.delta_sync.sparse_gather import GatherWorkspace, gather_slot_entries_to_rank0
-    from vime.backends.megatron_utils.update_weight import update_weight_from_sparse_hccl as updater_module
+    from vime.backends.megatron_utils.update_weight import update_weight_from_sparse as updater_module
 
 
 @pytest.fixture(autouse=True)
@@ -172,7 +173,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
     )
     iterator = SparseHFExporter(args, model, model_name="qwen3moe", quantization_config=None)
     index = build_export_index(iterator, model)
-    assert all(record.param is None or record.param.device.type == "npu" for record in index)
+    assert all(record.param is None or record.param.device.type == accelerator.device_type() for record in index)
 
     # Exercise PP placeholders with FP32 owner rows alongside BF16 matrices.
     for record in index:
@@ -197,7 +198,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
         assert torch.equal(actual.view(torch.uint8), value.contiguous().view(torch.uint8)), name
     snapshots = {}
     prime_delta_snapshots(index, snapshots, pin=False)
-    torch.npu.synchronize()
+    accelerator.synchronize()
     with torch.no_grad():
         for record in index:
             if record.param is not None:
@@ -226,7 +227,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
 
     queue = _GatherQueue(4, 4096, rank == 0, consume)
     for slots, dtype, counts, positions, values, group in iter_delta_entries(index, snapshots):
-        assert positions.device.type == values.device.type == "npu"
+        assert positions.device.type == values.device.type == accelerator.device_type()
         queue.put(group, slots, dtype, counts, positions, values)
     queue.flush_all()
     if rank == 0:
@@ -237,7 +238,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
             assert actual.dtype == value.dtype and actual.shape == value.shape, name
             assert torch.equal(actual.view(torch.uint8), value.view(torch.uint8)), name
         print(f"SPARSE VS FULL PASS: tensors={len(expected)} updates={updates[0]} bitwise_equal=True", flush=True)
-        print("NPU-SPARSE-OFFLOAD-REFRESH PASS: retained baseline diff matches full export", flush=True)
+        print("SPARSE-OFFLOAD-REFRESH PASS: retained baseline diff matches full export", flush=True)
     dist.barrier()
 
 
@@ -281,7 +282,7 @@ def _run_sparse_full_comparison(rank, cfg_dir):
         size = mpu.get_expert_tensor_parallel_world_size() if expert else TP
         tp_rank = mpu.get_expert_tensor_parallel_rank() if expert else mpu.get_tensor_model_parallel_rank()
         value = full if partition_dim is None else full.chunk(size, dim=partition_dim)[tp_rank]
-        parameter = torch.nn.Parameter(value.clone().npu().to(torch.bfloat16))
+        parameter = torch.nn.Parameter(value.clone().to(accelerator.device()).to(torch.bfloat16))
         parameter.tensor_model_parallel = partition_dim is not None
         parameter.partition_dim = partition_dim if partition_dim is not None else -1
         parameter.partition_stride = 1
@@ -341,7 +342,7 @@ class _TPShardModel(torch.nn.Module):
 
 
 def _make_updater(**args):
-    instance = updater_module.UpdateWeightFromSparseHCCL.__new__(updater_module.UpdateWeightFromSparseHCCL)
+    instance = updater_module.UpdateWeightFromSparse.__new__(updater_module.UpdateWeightFromSparse)
     instance.args = SimpleNamespace(**args)
     instance._client = object()
     instance._failed = False
@@ -458,9 +459,9 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
     monkeypatch.setattr(updater_module.ray, "get", lambda refs: refs)
     monkeypatch.setattr(updater_module.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr(updater_module.dist, "broadcast_object_list", lambda *a, **kw: None)
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(updater_module.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(
-        updater_module.SparseHCCLTrainerWeightTransferEngine,
+        updater_module.WeightTransferTrainerFactory,
         "trainer_init",
         lambda *a, **kw: SimpleNamespace(shutdown=lambda: None),
     )
@@ -485,6 +486,8 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
 @pytest.mark.parametrize(
     "mode,transport,release",
     [
+        ("delta", "sparse", None),
+        ("delta", "sparse_nccl", "suspend"),
         ("delta", "sparse_hccl", None),
         ("delta", "sparse_hccl", "suspend"),
         ("full", "nccl", "disconnect"),
@@ -529,7 +532,7 @@ def test_actor_offload_sleep_wake_order(monkeypatch, mode, transport, release):
 
 
 def _run_gather_regression():
-    """Check actual HCCL length/split/reuse behavior on the existing process group."""
+    """Check actual NCCL/HCCL length/split/reuse behavior on the existing process group."""
     rank = dist.get_rank()
     workspace = GatherWorkspace()
     preserved = []
@@ -548,8 +551,8 @@ def _run_gather_regression():
                 [torch.arange(size, dtype=torch.int32) + r * 100 + slot * 10 for slot, size in enumerate(row)]
                 for r, row in enumerate(counts)
             ]
-            indices = torch.cat(pieces[rank]).npu()
-            values = torch.cat([piece.float().to(dtype) for piece in pieces[rank]]).npu()
+            indices = torch.cat(pieces[rank]).to(accelerator.device())
+            values = torch.cat([piece.float().to(dtype) for piece in pieces[rank]]).to(accelerator.device())
             # Cover noncontiguous caller buffers as well as empty participants.
             indices = torch.stack([indices, indices], dim=1)[:, 0]
             values = torch.stack([values, values], dim=1)[:, 0]
@@ -577,17 +580,26 @@ def _run_gather_regression():
                 else:
                     assert result is None
         dist.barrier()
+    # Compact host payloads (including empty peers) must use the selected
+    # collective device on both CUDA and NPU, not an implicit torch device.
+    host_indices = torch.tensor([rank], dtype=torch.int32) if rank == 2 else torch.empty(0, dtype=torch.int32)
+    host_values = host_indices.float()
+    normalized = gather_slot_entries_to_rank0(host_indices, host_values, torch.tensor([host_indices.numel()]))
+    if rank == 0:
+        assert normalized[0][0].device.type == accelerator.device_type()
+        assert normalized[0][0].cpu().tolist() == [2]
+        assert normalized[0][1].cpu().tolist() == [2.0]
     if rank == 0:
         for indices, values, expected, dtype in preserved:
             assert torch.equal(indices.cpu(), expected)
             assert torch.equal(values.cpu(), expected.float().to(dtype))
-        print("NPU-SPARSE-GATHER PASS: 28 cases; bounded/oversized-slot/unequal/split/reused; FP32/BF16", flush=True)
+        print("SPARSE-GATHER PASS: 28 cases; bounded/oversized-slot/unequal/split/reused; FP32/BF16", flush=True)
 
 
 def _run_publish_failure_regression():
     """All ranks must stop at the failed batch, using real trainer collectives."""
     rank = dist.get_rank()
-    device = torch.device("npu", torch.npu.current_device())
+    device = accelerator.device()
     for group in (dist.group.WORLD, None):
         for batch_size in (1, 4):
             for failure in (None, "validation", "send"):
@@ -649,7 +661,7 @@ def _run_publish_failure_regression():
                 dist.barrier()
     if rank == 0:
         print(
-            "NPU-SPARSE-PUBLISH PASS: 12 cases; batched/residual/direct; validation/send failures and success",
+            "SPARSE-PUBLISH PASS: 12 cases; batched/residual/direct; validation/send failures and success",
             flush=True,
         )
 
@@ -657,7 +669,7 @@ def _run_publish_failure_regression():
 def _run_offload_refresh_failure_regression():
     rank = dist.get_rank()
     instance = _make_updater(offload_train=True)
-    param = torch.ones(2, device="npu")
+    param = torch.ones(2, device=accelerator.device())
     record = SimpleNamespace(megatron_name="weight", param=param, gather_group=dist.group.WORLD)
     instance._index = [record]
     instance._iterator = SimpleNamespace(local_weights=lambda: {} if rank == 1 else {"weight": param})
@@ -667,7 +679,7 @@ def _run_offload_refresh_failure_regression():
     # All ranks must reach this collective after only one rank detects a change.
     dist.barrier()
     if rank == 0:
-        print("NPU-SPARSE-OFFLOAD-REFRESH-FAILURE PASS: single-rank rejection synchronized", flush=True)
+        print("SPARSE-OFFLOAD-REFRESH-FAILURE PASS: single-rank rejection synchronized", flush=True)
 
 
 def _distributed_worker(rank, port, cfg_dir):
@@ -676,9 +688,11 @@ def _distributed_worker(rank, port, cfg_dir):
         RANK=str(rank), LOCAL_RANK=str(rank), WORLD_SIZE=str(TP * PP), MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port)
     )
     _load_sparse_dependencies()
-    torch.npu.set_device(rank)
+    accelerator.set_device(rank)
     store = dist.TCPStore("127.0.0.1", port, is_master=False, timeout=timedelta(seconds=120))
-    dist.init_process_group("hccl", store=store, rank=rank, world_size=TP * PP, timeout=timedelta(seconds=120))
+    dist.init_process_group(
+        accelerator.process_group_backend(), store=store, rank=rank, world_size=TP * PP, timeout=timedelta(seconds=120)
+    )
     from vime.utils.distributed_utils import init_gloo_group
 
     init_gloo_group()
@@ -694,8 +708,9 @@ def _distributed_worker(rank, port, cfg_dir):
 @pytest.fixture
 def distributed_rendezvous(tmp_path):
     """Reserve a unique store and checkpoint directory for the spawned ranks."""
-    if not hasattr(torch, "npu") or not torch.npu.is_available() or torch.npu.device_count() < TP * PP:
-        pytest.skip("Sparse HCCL integration requires four visible NPUs")
+    selected = accelerator.initialize_accelerator()
+    if selected is None or selected.name not in {"cuda", "npu"} or selected.device_count() < TP * PP:
+        pytest.skip("Sparse integration requires four visible GPUs or NPUs")
     store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False, timeout=timedelta(seconds=120))
     yield store.port, str(tmp_path / "qwen3_moe")
     del store
@@ -800,7 +815,7 @@ def test_pp_placeholders_share_owner_dtype(monkeypatch):
     group = object()
     monkeypatch.setattr(distributed_utils, "get_gloo_group", lambda: group)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda **kw: 3)
-    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: "cpu")
+    monkeypatch.setattr(megatron_delta_export.accelerator, "device_name", lambda: "cpu")
     for conflicting in (False, True):
         record = SimpleNamespace(param=None, megatron_name="remote", gather_group=None)
         rows = [[None], [(slots, torch.float32)], [(slots, torch.bfloat16 if conflicting else torch.float32)]]
@@ -866,6 +881,7 @@ def test_root_payload_lengths_and_returned_buffer_ownership(monkeypatch):
             get_rank=lambda group: 0,
             get_world_size=lambda group: 4,
             get_global_rank=lambda group, rank: 10 + rank,
+            get_backend=lambda group: "gloo",
             irecv="recv",
             isend="send",
             P2POp=lambda *args: args,
@@ -905,6 +921,7 @@ def test_empty_hccl_peer_does_not_enqueue_p2p(monkeypatch):
             get_rank=lambda group: 1,
             get_world_size=lambda group: 2,
             get_global_rank=lambda group, rank: rank,
+            get_backend=lambda group: "gloo",
             batch_isend_irecv=lambda operations: pytest.fail("empty peer must not send padding"),
         ),
     )
@@ -1129,9 +1146,9 @@ def test_tiny_checkpoint_unpacks_every_expert():
 
 
 @pytest.mark.integration
-def test_distributed_sparse_hccl_matches_full(distributed_rendezvous):
-    """Run real HCCL boundaries and full-state equality; any rank failure fails pytest."""
-    # NOTE: Spawn four ranks, check real HCCL gather boundaries, then build a
+def test_distributed_sparse_matches_full(distributed_rendezvous):
+    """Run real NCCL/HCCL boundaries and full-state equality; any rank failure fails pytest."""
+    # NOTE: Spawn four ranks, check real NCCL/HCCL gather boundaries, then build a
     # TP2/PP2/EP2 Qwen3-MoE model. Save its full HF baseline, modify sparse
     # positions and apply the gathered delta to that baseline. Compare every
     # reconstructed tensor byte-for-byte with the independent native full export
@@ -1143,7 +1160,7 @@ def test_distributed_sparse_hccl_matches_full(distributed_rendezvous):
     try:
         while not context.join(timeout=1):
             if time.monotonic() >= deadline:
-                pytest.fail("Sparse HCCL workers did not finish within 600 seconds")
+                pytest.fail("Sparse workers did not finish within 600 seconds")
     finally:
         for process in context.processes:
             if process.is_alive():
@@ -1572,7 +1589,7 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     args.colocate = False
     args.dspark_enabled = False
     args.update_weight_mode = "delta"
-    args.update_weight_transport = "sparse_hccl"
+    args.update_weight_transport = "sparse"
     actor.rollout_manager = SimpleNamespace(
         get_updatable_engines_and_lock=SimpleNamespace(remote=lambda: ([object()], None, 0, [1], [0], [{}]))
     )
@@ -1641,14 +1658,14 @@ def _seed_publication_worker(rank, rendezvous, capacity, fail):
     # Load the real seed/bucket methods without bootstrapping NPU dependencies.
     source = (
         pathlib.Path(__file__).resolve().parents[1]
-        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse_hccl.py"
+        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse.py"
     )
     tree = ast.parse(source.read_text(encoding="utf-8"))
     selected = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "_SparseFlushBucket":
             selected.append(node)
-        elif isinstance(node, ast.ClassDef) and node.name == "UpdateWeightFromSparseHCCL":
+        elif isinstance(node, ast.ClassDef) and node.name == "UpdateWeightFromSparse":
             node.body = [
                 n
                 for n in node.body
@@ -1688,7 +1705,7 @@ def _seed_publication_worker(rank, rendezvous, capacity, fail):
             dist.all_reduce(flag, op=dist.ReduceOp.MAX)
             return bool(flag.item()), False
 
-        updater = namespace["UpdateWeightFromSparseHCCL"]()
+        updater = namespace["UpdateWeightFromSparse"]()
         updater.args = SimpleNamespace(update_weight_buffer_size=capacity)
         updater._iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
         updater._publish_flush = publish
@@ -1727,10 +1744,10 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
 
     source = (
         pathlib.Path(__file__).resolve().parents[1]
-        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse_hccl.py"
+        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse.py"
     )
     tree = ast.parse(source.read_text(encoding="utf-8"))
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "UpdateWeightFromSparseHCCL")
+    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "UpdateWeightFromSparse")
     expected = torch.tensor([9.0, 8.0])
     receiver = torch.tensor([1.0, 2.0])
     state = {"active": False, "version": "1", "resumes": 0, "failure": None}
@@ -1781,8 +1798,8 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
         socket=socket,
         logger=logging.getLogger(__name__),
         VimeRayWeightSyncClient=Client,
-        SparseHCCLTrainerInitInfo=lambda **kw: kw,
-        SparseHCCLTrainerWeightTransferEngine=SimpleNamespace(trainer_init=lambda *a, **kw: trainer),
+        accelerator=SimpleNamespace(weight_transfer_init_info=lambda *a, **kw: kw, synchronize=lambda: None),
+        WeightTransferTrainerFactory=SimpleNamespace(trainer_init=lambda *a, **kw: trainer),
         validate_export_weights=lambda index: None,
         prime_delta_snapshots=lambda index, snapshots, **kw: snapshots.update(weight=expected.clone()),
     )
@@ -1797,8 +1814,7 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
     )
     monkeypatch = pytest.MonkeyPatch()
     try:
-        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-        cls = namespace["UpdateWeightFromSparseHCCL"]
+        cls = namespace["UpdateWeightFromSparse"]
         updater = cls.__new__(cls)
         updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, vllm_pipeline_parallel_size=1)
         updater.weight_version = 1
@@ -1870,3 +1886,7 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
             assert torch.equal(receiver, expected)
     finally:
         monkeypatch.undo()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

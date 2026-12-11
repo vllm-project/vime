@@ -5,6 +5,8 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
+from vime.utils import accelerator
+
 
 class GatherWorkspace:
     """Reusable collective scratch; returned slot payloads never alias it.
@@ -37,16 +39,15 @@ def gather_slot_entries_to_rank0(
     rank = dist.get_rank(group)
     world = dist.get_world_size(group)
     device = idx_concat.device
-    if device.type == "cpu" and hasattr(torch, "npu") and dist.get_backend(group) == "hccl":
-        # Delta extraction may leave its compact buffers on CPU after the
-        # trainer releases model memory.  The Megatron group is HCCL-only, so
-        # normalize every collective tensor to the current NPU first.
-        device = torch.device("npu", torch.npu.current_device())
+    if device.type == "cpu" and accelerator.is_accelerator_backend(dist.get_backend(group)):
+        # Device collectives cannot send compact CPU payloads. Resolve the
+        # selected accelerator explicitly, including on ranks with empty rows.
+        device = torch.device(accelerator.device_name())
         idx_concat = idx_concat.to(device)
         val_concat = val_concat.to(device)
     slot_count = int(counts.numel())
 
-    # HCCL process groups only accept NPU tensors.  Build both the input and
+    # Device process groups require device tensors. Build both the input and
     # receive buffers on the payload device; creating receive buffers from the
     # original CPU ``counts`` tensor makes all_gather select a CPU backend.
     workspace = workspace if workspace is not None else GatherWorkspace()

@@ -36,9 +36,13 @@ class _FakeUpdater:
             "delta",
             "sparse_hccl",
             False,
-            "update_weight_from_sparse_hccl",
-            "UpdateWeightFromSparseHCCL",
+            "update_weight_from_sparse",
+            "UpdateWeightFromSparse",
             id="sparse-hccl-delta",
+        ),
+        pytest.param("delta", "sparse", False, "update_weight_from_sparse", "UpdateWeightFromSparse", id="sparse-gpu"),
+        pytest.param(
+            "delta", "sparse_nccl", False, "update_weight_from_sparse", "UpdateWeightFromSparse", id="sparse-nccl"
         ),
         pytest.param("full", "disk", False, "update_weight_from_disk", "UpdateWeightFromDisk", id="disk"),
         pytest.param("full", "nccl", True, "update_weight_from_tensor", "UpdateWeightFromTensor", id="colocated"),
@@ -75,7 +79,7 @@ def test_create_weight_updater_selects_implementation(monkeypatch, mode, transpo
         model,
         weights_getter,
         model_name="model",
-        quantization_config=None if transport == "sparse_hccl" else {"quant_method": "test"},
+        quantization_config=None if transport.startswith("sparse") else {"quant_method": "test"},
     )
 
     assert isinstance(updater, _FakeUpdater)
@@ -83,12 +87,12 @@ def test_create_weight_updater_selects_implementation(monkeypatch, mode, transpo
     assert updater.model is model
     assert updater.weights_getter is weights_getter
     assert updater.model_name == "model"
-    assert updater.quantization_config == (None if transport == "sparse_hccl" else {"quant_method": "test"})
+    assert updater.quantization_config == (None if transport.startswith("sparse") else {"quant_method": "test"})
     assert updater.weight_version == 7
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("transport", ["nccl", "disk", "sparse_hccl"])
+@pytest.mark.parametrize("transport", ["nccl", "disk", "sparse", "sparse_nccl", "sparse_hccl"])
 def test_transport_options_are_registered_once(transport):
     from vime.utils.arguments import get_vime_extra_args_provider
 
@@ -132,7 +136,7 @@ def test_sparse_options_rejected_before_import(monkeypatch, quantization, error)
 def test_sparse_invalid_combinations_fail_before_import(monkeypatch, platform, mode, colocate):
     monkeypatch.setenv("VIME_ACCELERATOR", platform)
     args = Namespace(update_weight_mode=mode, update_weight_transport="sparse_hccl", colocate=colocate)
-    with pytest.raises(ValueError, match="sparse_hccl requires|Unknown weight transport"):
+    with pytest.raises(ValueError, match="Sparse transport requires|Unknown weight transport"):
         create_weight_updater(args, [], lambda: {}, model_name="test", quantization_config=None)
 
 

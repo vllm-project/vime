@@ -2,19 +2,22 @@
 
 Delta 权重同步只发送两次同步之间发生变化的字节，而不是每次都写一份完整 checkpoint，以此让非 colocate 的 rollout engine 保持最新。它面向大模型、跨集群或跨数据中心的训推解耦场景——这种场景下每次都写整份 actor 权重是主要开销。
 
-它支持两条传输路径：`disk` 面向跨集群共享存储，`sparse_hccl` 面向 Ascend
-训练和 vLLM-Ascend rollout 之间的在线传输。Sparse HCCL 在建立基准时发送全部 checkpoint 坐标。
+它支持两条传输路径：`disk` 面向跨集群共享存储，`sparse` 通过 Accelerator 选择在线传输后端：
+CUDA/ROCm GPU 使用 sparse NCCL，Ascend NPU 使用 sparse HCCL。训练端和 rollout 端
+必须使用同一类 Accelerator；这不是 CUDA 与 NPU 间的异构直连。稀疏传输在建立基准时发送全部 checkpoint 坐标。
 只要该基准仍然有效，每次更新就只发送变化的坐标。
 
 对于 disk transport，训练端把每次同步发布为一份 canonical HF checkpoint 目录；engine 的 `pull_weights` worker RPC（随 vime 的 vllm patch 提供）把 apply 扇出到 **engine 覆盖的每一个 host** 并校验，随后 engine 通过 `update_weights_from_disk` 适配接口调用原生 reload RPC，加载打过补丁的本地 checkpoint。vime 对每个 engine 只与一个端点通信，所以多节点 serving 和外部 rollout engine 在 vime 侧都不需要任何额外支持。
 
 ## 配置
 
-Sparse HCCL：
+稀疏传输（GPU 与 NPU）：
 
-Sparse HCCL **暂不支持** PPO critic 训练（`--advantage-estimator ppo` 会自动启用 critic 和训练 offload）。
+稀疏传输 **暂不支持** PPO critic 训练（`--advantage-estimator ppo` 会自动启用 critic 和训练 offload）。
 
-该路径使用 vLLM-Ascend 提供的 sparse HCCL 引擎。VIME 将权重导出为 HF checkpoint
+GPU 使用 vLLM 的 sparse NCCL 引擎，NPU 使用 vLLM-Ascend 的 sparse HCCL 引擎。
+共享 updater 通过 Accelerator 选择训练端初始化信息与 rollout 接收后端，GPU 路径不会导入 Ascend runtime。
+VIME 将权重导出为 HF checkpoint
 坐标，维护分片快照，按一致顺序汇聚变化项，并管理更新版本。全量导出和稀疏坐标转换
 使用相同的 `convert_to_hf()` 规则。
 
@@ -24,12 +27,19 @@ Sparse HCCL **暂不支持** PPO critic 训练（`--advantage-estimator ppo` 会
 
 ```bash
 --update-weight-mode delta
---update-weight-transport sparse_hccl
+--update-weight-transport sparse
 --update-weight-delta-batch-diff 32
 --update-weight-delta-batch-gather 32
 ```
 
-该路径要求非 colocate、未量化 ND rollout 权重、关闭 EPLB，以及推理 PP=1；
+可用 `VIME_ACCELERATOR=cuda` 或 `VIME_ACCELERATOR=npu` 显式选择平台，也可由 Accelerator 自动探测。
+支持显式别名 `sparse_nccl`（GPU）和 `sparse_hccl`（NPU，兼容原有启动脚本）；
+跨平台误用别名会在通信初始化前报错。其他 Accelerator 需实现 sparse 后端和 trainer-init-info 两个 hook。
+vLLM 依赖需包含 `SparseNCCLTrainerInitInfo`、`SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`
+及 sparse checkpoint loader；NPU 还需对应的 vLLM-Ascend 引擎。
+
+该路径要求非 colocate、未量化浮点 rollout 权重（NPU 为 ND 格式）、关闭 EPLB，
+以及推理 PP=1、prefill-context-parallel size=1；
 设置 `--vllm-pipeline-parallel-size 1`。接收端支持 TP/DP/EP，推理 PP>1
 在建组前明确拒绝。训练侧仍支持 PP/TP/EP 权重导出。
 
@@ -62,7 +72,7 @@ delta 始终用 zstd（level 1）压缩；profiling 显示对这类数据它在 
 
 ## 工作原理
 
-### Sparse HCCL
+### 稀疏传输
 
 首次更新执行 Seed，后续更新在基准有效时执行 Diff。
 重连时，只有显式挂起时保存了有效基准、rollout 引擎的 actor ID 及顺序均未变化，
@@ -76,8 +86,8 @@ delta 始终用 zstd（level 1）压缩；profiling 显示对这类数据它在 
    将变化位置及其值转换为 HF checkpoint 坐标和值。
 3. **Publish。** 对 Diff 生成的变化项，先按一致目录执行变长 gather，聚合到 rank0。
    rank0 对 Seed 或 Diff 的 payload 检查边界、重复索引和 NaN，转到通信设备并连续化，按字节预算分片。
-   sender 通过 `send_weight_chunk` 发布 metadata，并发启动接收 RPC 与 HCCL broadcast。
-4. **Apply。** rollout worker 通过 HCCL 接收 Publish 阶段广播的 checkpoint 坐标与目标值。
+   sender 通过 `send_weight_chunk` 发布 metadata，并发启动接收 RPC 与 NCCL/HCCL broadcast。
+4. **Apply。** rollout worker 通过 NCCL/HCCL 接收 Publish 阶段广播的 checkpoint 坐标与目标值。
    checkpoint 加载路径调用模型原生 loader，将这些更新映射到各 worker 的 TP 分片与本地专家，
    再用收到的目标值原地覆盖对应权重，零值也会写入。
 

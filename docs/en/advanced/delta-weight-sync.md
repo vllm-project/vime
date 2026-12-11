@@ -6,8 +6,10 @@ training/inference disaggregation across clusters or datacenters, where writing 
 every sync is the dominant cost.
 
 Two transports are available: `disk` for shared-storage and cross-cluster deployments, and
-`sparse_hccl` for online transfer between Ascend trainers and vLLM-Ascend rollout workers.
-Sparse HCCL sends every checkpoint coordinate when establishing a baseline.
+`sparse` for online transfer through the selected Accelerator: sparse NCCL on CUDA/ROCm
+GPUs and sparse HCCL on Ascend NPUs. Both trainer and rollout must use the same
+accelerator backend; this does not bridge CUDA trainers to NPU receivers.
+Sparse transfer sends every checkpoint coordinate when establishing a baseline.
 While that baseline is valid, each update sends only changed coordinates.
 
 For disk transport, the trainer publishes each sync as a canonical HF checkpoint
@@ -19,11 +21,13 @@ need nothing extra on the vime side.
 
 ## Configuration
 
-Sparse HCCL:
+Sparse transfer (GPU and NPU):
 
-Sparse HCCL **does not currently support** PPO critic training (`--advantage-estimator ppo` enables both the critic and training offload).
+Sparse transfer **does not currently support** PPO critic training (`--advantage-estimator ppo` enables both the critic and training offload).
 
-This path uses the sparse HCCL engines included in vLLM-Ascend.
+This path uses vLLM's sparse NCCL engine on GPU and vLLM-Ascend's sparse HCCL engine on NPU.
+The shared updater selects trainer init info and the receiver backend through Accelerator;
+CUDA processes do not import the Ascend runtime.
 VIME exports weights into HF checkpoint coordinates, tracks shard snapshots,
 gathers changed entries in a consistent order, and manages update versions.
 Full export and sparse coordinate conversion use the same `convert_to_hf()` rules.
@@ -36,13 +40,22 @@ adding a model layout.
 
 ```bash
 --update-weight-mode delta
---update-weight-transport sparse_hccl
+--update-weight-transport sparse
 --update-weight-delta-batch-diff 32
 --update-weight-delta-batch-gather 32
 ```
 
-This path requires non-colocated, unquantized ND rollout weights and inference
-PP=1, with EPLB disabled. Configure `--vllm-pipeline-parallel-size 1`.
+Use `VIME_ACCELERATOR=cuda` or `VIME_ACCELERATOR=npu` to select explicitly, or
+let Accelerator auto-detect the runtime. The explicit aliases `sparse_nccl` (GPU)
+and `sparse_hccl` (NPU, retained for existing launchers) are also supported. An
+alias for another backend is rejected before communication starts. Other
+accelerators must implement both sparse backend and trainer-init-info hooks.
+The installed vLLM must provide `SparseNCCLTrainerInitInfo`,
+`SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`, and the sparse
+checkpoint loader; NPU additionally requires the corresponding vLLM-Ascend engine.
+
+This path requires non-colocated, unquantized floating-point rollout weights (ND format on NPU) and inference
+PP=1 and prefill-context-parallel size 1, with EPLB disabled. Configure `--vllm-pipeline-parallel-size 1`.
 The receiver handles TP/DP/EP loading; inference PP>1 is rejected before
 communication initialization. Training-side PP/TP/EP export remains supported.
 
@@ -77,7 +90,7 @@ Deltas are always zstd-compressed (level 1); profiling showed it dominates lz4 /
 
 ## How it works
 
-### Sparse HCCL
+### Sparse transfer
 
 The first update uses Seed, and subsequent updates use Diff while the baseline is valid.
 On reconnection, VIME resumes Diff only if an explicit
@@ -98,9 +111,9 @@ full Seed. Both Seed and Diff use the same Publish and Apply steps.
    in a consistent directory order. For either Seed or Diff, rank zero validates
    bounds, duplicate indices and NaNs, normalizes device and
    contiguity, and splits payloads by the byte budget. The sender publishes metadata
-   through `send_weight_chunk` and runs receive RPCs and HCCL broadcasts concurrently.
+   through `send_weight_chunk` and runs receive RPCs and NCCL/HCCL broadcasts concurrently.
 4. **Apply.** Rollout workers receive the checkpoint coordinates and target values
-   broadcast through HCCL in Publish. The checkpoint loading path uses the model's
+   broadcast through NCCL/HCCL in Publish. The checkpoint loading path uses the model's
    native loader to map these updates to each worker's TP shards and local experts,
    then overwrites the corresponding weights in place with the received values,
    including zeros.

@@ -39,6 +39,8 @@ SUITES = {
         ("test_vllm_config_mixed_offload_ft.py", 8, "", {}),
     ],
     "megatron": [
+        ("test_sparse_hccl.py", 4, "-m integration", {"VIME_ACCELERATOR": "cuda"}),
+        ("test_sparse_weight_transfer_gpu.py", 3, "", {"VIME_ACCELERATOR": "cuda"}),
         ("test_full_disk_weight_update.py", 4, "", {}),
         ("test_quick_start_glm4_9B.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_glm4.7_30B_A3B_pd_mooncake.py", 8, "", {}),

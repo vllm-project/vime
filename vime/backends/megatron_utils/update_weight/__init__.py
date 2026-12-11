@@ -19,12 +19,12 @@ def create_weight_updater(
     update_weight_mode = args.update_weight_mode
     update_weight_transport = args.update_weight_transport
 
-    if update_weight_transport == "sparse_hccl":
+    if update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
         from vime.utils import accelerator
 
         if update_weight_mode != "delta" or args.colocate:
-            raise ValueError("sparse_hccl requires delta mode without colocate")
-        accelerator.weight_transfer_backend("sparse_hccl")
+            raise ValueError("Sparse transport requires delta mode without colocate")
+        accelerator.weight_transfer_backend(args.update_weight_transport)
 
     if update_weight_mode == "delta":
         assert not args.colocate, "--update-weight-mode=delta is not supported with --colocate"
@@ -32,14 +32,16 @@ def create_weight_updater(
             from .update_weight_from_disk_delta import UpdateWeightFromDiskDelta
 
             update_weight_cls = UpdateWeightFromDiskDelta
-        elif update_weight_transport == "sparse_hccl":
+        elif update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
             if quantization_config:
-                raise NotImplementedError("Sparse HCCL requires unquantized rollout weights")
-            from .update_weight_from_sparse_hccl import UpdateWeightFromSparseHCCL
+                raise NotImplementedError("Sparse transport requires unquantized rollout weights")
+            from .update_weight_from_sparse import UpdateWeightFromSparse
 
-            update_weight_cls = UpdateWeightFromSparseHCCL
+            update_weight_cls = UpdateWeightFromSparse
         else:
-            raise ValueError("--update-weight-mode=delta requires --update-weight-transport=disk or sparse_hccl")
+            raise ValueError(
+                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse (sparse_nccl/sparse_hccl aliases)"
+            )
     elif update_weight_transport == "disk":
         from .update_weight_from_disk import UpdateWeightFromDisk
 

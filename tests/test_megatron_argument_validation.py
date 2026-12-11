@@ -750,15 +750,18 @@ def test_update_weight_delta_disk_is_valid(monkeypatch):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("estimator", ["ppo", "grpo"])
-def test_sparse_hccl_training_offload_requires_actor_only(monkeypatch, estimator):
+@pytest.mark.parametrize(
+    "platform,transport", [("cuda", "sparse"), ("cuda", "sparse_nccl"), ("npu", "sparse"), ("npu", "sparse_hccl")]
+)
+def test_sparse_training_offload_requires_actor_only(monkeypatch, estimator, platform, transport):
     from vime.utils import accelerator
 
     monkeypatch.setattr(accelerator, "_ACCELERATOR", None)
-    monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
     module = load_vime_arguments_module(monkeypatch)
     args = make_vime_validate_args(
         update_weight_mode="delta",
-        update_weight_transport="sparse_hccl",
+        update_weight_transport=transport,
         advantage_estimator=estimator,
         offload_train=True,
     )

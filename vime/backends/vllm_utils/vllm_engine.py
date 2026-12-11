@@ -811,8 +811,8 @@ def _compute_server_args(
         kwargs["max_model_len"] = args.rollout_max_context_len
 
     transport = "ipc" if args.colocate else "distributed"
-    if getattr(args, "update_weight_transport", None) == "sparse_hccl":
-        transport = "sparse_hccl"
+    if getattr(args, "update_weight_transport", None) in {"sparse", "sparse_nccl", "sparse_hccl"}:
+        transport = args.update_weight_transport
     kwargs["weight_transfer_config"] = {"backend": accelerator.weight_transfer_backend(transport)}
 
     if worker_type == "encoder":
