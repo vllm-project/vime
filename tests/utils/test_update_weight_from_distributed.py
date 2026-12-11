@@ -323,6 +323,9 @@ def _updater_for_transfer(update_module, *, mtp=False, dspark=False, fail=False)
     updater.update_weight_metrics = {}
     updater.rollout_engines = [RecordingEngine()]
     client = update_module.VimeRayWeightSyncClient(updater.rollout_engines, lambda: updater.weight_version)
+    # State the real object always carries: nothing is staged for publication.
+    updater._external_draft_named_tensors = None
+    updater._external_draft_version = None
     updater._source = types.SimpleNamespace(draft=False)
     updater._trainer = RecordingTrainer(client, source=updater._source, fail=fail)
     return updater
