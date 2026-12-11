@@ -153,7 +153,8 @@ class RayTrainGroup:
         """Do one rollout training. Returns a list of Ray refs (one per worker).
 
         For critics, each ref resolves to ``{"values": [cpu tensors...]}`` (or ``{}``
-        for non-last-PP-stage workers). Actor refs resolve to ``None``.
+        for non-last-PP-stage workers). Actors return feature manifests during Draft
+        collection and ``None`` otherwise.
 
         ``external_data`` may be a list (one item per worker) or a single dict
         broadcast to all workers.
@@ -179,13 +180,16 @@ class RayTrainGroup:
             self.args.no_load_optim = self.args.no_save_optim
             self.args.no_load_rng = False
 
-    def update_weights(self, *, resume_generation: bool = True) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> bool | None:
         """Publish actor weights; disk reload is coordinated after all ranks save."""
         if not self._full_disk_weight_update_enabled():
-            ray.get(
+            results = ray.get(
                 [actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers]
             )
-            return
+            # Only external Draft publication needs an acknowledgement from every rank.
+            if getattr(self.args, "enable_external_draft_training", False):
+                return bool(results) and all(result is True for result in results)
+            return None
 
         weight_version = self._disk_weight_version + 1
         disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
@@ -195,6 +199,20 @@ class RayTrainGroup:
             self.release()
         self._reload_rollout_weights_from_disk(
             disk_weight_dir, str(weight_version), resume_generation=resume_generation
+        )
+
+    def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
+        """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""
+        if not self._actor_handlers:
+            raise RuntimeError("Cannot stage external Draft weights before Actor creation")
+        ray.get(
+            [
+                actor.set_external_draft_weights.remote(
+                    weights_ref if rank == 0 else None,
+                    draft_version,
+                )
+                for rank, actor in enumerate(self._actor_handlers)
+            ]
         )
 
     def onload(self):

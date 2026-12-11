@@ -19,6 +19,7 @@ from vime.observability.logging_utils import init_tracking
 from vime.observability.profile_utils import TrainProfiler
 from vime.observability.timer import Timer, inverse_timer, timer, with_defer
 from vime.ray.train_actor import TrainRayActor
+from vime.speculative_training.actor import ExternalDraftActorMixin
 from vime.utils import accelerator
 from vime.utils.data import process_rollout_data
 from vime.utils.distributed_utils import get_gloo_group
@@ -57,7 +58,7 @@ logging.getLogger("megatron").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-class MegatronTrainRayActor(TrainRayActor):
+class MegatronTrainRayActor(ExternalDraftActorMixin, TrainRayActor):
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
         self,
@@ -165,7 +166,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
 
         self.rollout_engines = None
-
+        self._init_external_draft(loaded_rollout_id)
         self.rollout_data_postprocess = None
         if self.args.rollout_data_postprocess_path is not None:
             from vime.utils.misc import load_function
@@ -386,17 +387,40 @@ class MegatronTrainRayActor(TrainRayActor):
         num_microbatches: list[int],
         store_prefix: str = "",
         use_rollout_top_p_replay: bool = True,
+        *,
+        collect_draft_features: bool = False,
+        rollout_id: int | None = None,
     ) -> dict[str, list[torch.Tensor]]:
-        with timer(f"{store_prefix}log_probs"):
-            return forward_only(
-                get_log_probs_and_entropy,
+        collector = None
+        if collect_draft_features:
+            if rollout_id is None:
+                raise ValueError("rollout_id is required when collecting external Draft features")
+            from vime.speculative_training.feature_collector import DraftFeatureCollector
+
+            collector = DraftFeatureCollector(
                 self.args,
                 self.model,
-                data_iterator,
-                num_microbatches,
-                store_prefix=store_prefix,
-                use_rollout_top_p_replay=use_rollout_top_p_replay,
+                rollout_id=rollout_id,
+                target_weight_version=str(self.weight_updater.weight_version),
             )
+
+        try:
+            with timer(f"{store_prefix}log_probs"):
+                return forward_only(
+                    get_log_probs_and_entropy,
+                    self.args,
+                    self.model,
+                    data_iterator,
+                    num_microbatches,
+                    store_prefix=store_prefix,
+                    use_rollout_top_p_replay=use_rollout_top_p_replay,
+                    **({"feature_collector": collector} if collector is not None else {}),
+                )
+        finally:
+            if collector is not None:
+                self._draft_feature_payloads.extend(collector.pop_payloads())
+                self._draft_feature_collection_ran = True
+                collector.close()
 
     def train(self, rollout_id: int, rollout_data_ref: Box, external_data=None):
         if self.args.debug_rollout_only:
@@ -411,8 +435,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.role == "critic":
             result = self.train_critic(rollout_id, rollout_data)
         else:
-            self.train_actor(rollout_id, rollout_data, external_data=external_data)
-            result = None
+            result = self.train_actor(rollout_id, rollout_data, external_data=external_data)
 
         if self.args.offload_train:
             del rollout_data
@@ -448,11 +471,19 @@ class MegatronTrainRayActor(TrainRayActor):
             return {"values": tensors_to_cpu(rollout_data["values"])}
         return {}
 
-    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None) -> None:
+    def train_actor(self, rollout_id: int, rollout_data: RolloutBatch, external_data=None):
         # Create data iterator for log_probs and train.
         data_iterator = get_data_iterator(rollout_data)
         num_microbatches = rollout_data["num_microbatches"]
         global_batch_sizes = rollout_data["global_batch_sizes"]
+        from vime.speculative_training.config import external_draft_enabled, should_run_draft_interval
+
+        collect_draft_features = external_draft_enabled(self.args) and should_run_draft_interval(
+            rollout_id,
+            self.args.draft_collect_interval,
+        )
+        self._draft_feature_payloads = []
+        self._draft_feature_collection_ran = False
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
@@ -511,6 +542,8 @@ class MegatronTrainRayActor(TrainRayActor):
                             data_iterator,
                             num_microbatches,
                             store_prefix="",
+                            collect_draft_features=collect_draft_features,
+                            rollout_id=rollout_id,
                         )
                     )
                     if self.args.use_rollout_routing_replay:
@@ -526,8 +559,23 @@ class MegatronTrainRayActor(TrainRayActor):
                 if self._active_model_tag != "actor":
                     self._switch_model("actor")
 
-                # Calculate adv and returns. Need to performed before training (instead of on the fly),
-                # because we may need normalize the whole rollout.
+            # Reuse the Actor log-prob pass when available. Otherwise collect before the optimizer step.
+            if collect_draft_features and not self._draft_feature_collection_ran:
+                if self._active_model_tag != "actor":
+                    self._switch_model("actor")
+                rollout_data.update(
+                    self.compute_log_prob(
+                        data_iterator,
+                        num_microbatches,
+                        store_prefix="",
+                        collect_draft_features=True,
+                        rollout_id=rollout_id,
+                    )
+                )
+            if collect_draft_features:
+                draft_target_head_ref, draft_target_embedding_ref = self._export_draft_targets()
+
+            if self.args.compute_advantages_and_returns:
                 compute_advantages_and_returns(self.args, rollout_data)
 
             if self.rollout_data_postprocess is not None:
@@ -599,6 +647,18 @@ class MegatronTrainRayActor(TrainRayActor):
             extra_metrics=self.weight_updater.pop_metrics(),
         )
 
+        if not collect_draft_features:
+            return None
+        feature_ref = ray.put(self._draft_feature_payloads) if self._draft_feature_payloads else None
+        return {
+            "draft_features_ref": feature_ref,
+            "draft_target_lm_head_ref": draft_target_head_ref,
+            "draft_target_embedding_ref": draft_target_embedding_ref,
+            "target_weight_version": str(self.weight_updater.weight_version),
+            "feature_count": len(self._draft_feature_payloads),
+            "actor_rank": int(dist.get_rank()),
+        }
+
     @timer
     def save_model(self, rollout_id: int, force_sync: bool = False) -> None:
         if self.args.debug_rollout_only:
@@ -627,7 +687,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
 
     @timer
-    def update_weights(self, *, resume_generation: bool = True) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> bool | None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
 
@@ -689,13 +749,23 @@ class MegatronTrainRayActor(TrainRayActor):
                         if ".draft_model." in name:
                             param.data = backup[name].to(param.device)
                 print_memory("before update_weights")
-                self.weight_updater.update_weights(resume_generation=resume_generation)
+                if getattr(self.args, "enable_external_draft_training", False):
+                    self.weight_updater.set_external_draft_weights(
+                        self._pending_external_draft_weights,
+                        self._pending_external_draft_version,
+                    )
+                try:
+                    self.weight_updater.update_weights(resume_generation=resume_generation)
+                finally:
+                    self._pending_external_draft_weights = None
+                    self._pending_external_draft_version = None
                 print_memory("after update_weights")
         finally:
             if wake_actor:
                 self.sleep()
             elif self.args.offload_train:
                 destroy_process_groups()
+        return True if getattr(self.args, "enable_external_draft_training", False) else None
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = (

@@ -68,4 +68,9 @@ vime currently supports online training of the MTP layers during RL, updating th
 
 And note that this requires a torch dist checkpoint with the MTP weight, you need to add `--mtp-num-layers 1` during the checkpoint conversion from huggingface to torch dist.
 
-Training external draft models is still a WIP.
+Training *external* draft models -- a separate DSpark or EAGLE3 draft with its own
+trainer, rather than the target model's MTP layers -- is available behind
+`--enable-external-draft-training`. It requires separate Actor and rollout devices
+and full weight publication. See the
+[package guide](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)
+for the module layout, the supported configurations, and how to add an algorithm.

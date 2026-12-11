@@ -97,6 +97,10 @@ SUITES = {
         Case("test_delta_disk_weight_update_npu.py", A3_4),
         Case("test_qwen3_4B_npu.py", A3_8),
         Case("test_qwen3_4B_npu.py", A5_8, "--sparse-ppo"),
+        # Online draft training: real public draft checkpoints, 3 rounds each,
+        # ending with an automated draft-update evidence check.
+        Case("test_qwen3_4B_external_draft.py", A3_8, "npu eagle3"),
+        Case("test_qwen3_4B_external_draft.py", A3_8, "npu dspark"),
         Case("test_qwen3_30B_A3B_npu.py", A3_16),
         Case("test_qwen3_vl_8B_npu.py", A3_8),
         Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A5_8),

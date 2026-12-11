@@ -58,6 +58,27 @@ class HfWeightIteratorDirect:
             finally:
                 del hf_named_tensors, megatron_full_params
 
+    def iter_hf_manifest(self):
+        """Yield (name, dtype, shape) for the stream get_hf_weight_chunks() emits.
+
+        Computed on the meta device: the HF name/shape mapping depends only on
+        ParamInfo (name/shape/dtype), so no weight is materialised and no CUDA
+        allocation happens.
+        """
+        for bucket in self.megatron_local_param_info_buckets:
+            for info in bucket:
+                fake = torch.empty(info.shape, dtype=info.dtype, device="meta")
+                converted = convert_to_hf(
+                    self.args,
+                    self.model_name,
+                    info.name,
+                    fake,
+                    self.quantization_config,
+                    transform_ue8m0=self.transform_ue8m0,
+                )
+                for name, tensor in converted:
+                    yield name, tensor.dtype, tuple(tensor.shape)
+
     def _convert_to_hf_named_tensors(
         self,
         megatron_full_params: Sequence[torch.Tensor],
@@ -106,7 +127,10 @@ def _get_megatron_full_params(
             if info.src_rank in dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group()):
                 handles.append(
                     torch.distributed.broadcast(
-                        param, src=info.src_rank, group=mpu.get_pipeline_model_parallel_group(), async_op=True
+                        param,
+                        src=info.src_rank,
+                        group=mpu.get_pipeline_model_parallel_group(),
+                        async_op=True,
                     )
                 )
         for handle in handles:
@@ -114,7 +138,12 @@ def _get_megatron_full_params(
 
     # broadcast params across ep ranks
     if ep_size > 1:
-        _broadcast_expert_params(megatron_local_param_infos, params, broadcast_buffer_size, ep_broadcast_src_rank_map)
+        _broadcast_expert_params(
+            megatron_local_param_infos,
+            params,
+            broadcast_buffer_size,
+            ep_broadcast_src_rank_map,
+        )
 
     # Set tp attrs for all params
     for info, param in zip(megatron_local_param_infos, params, strict=False):
@@ -231,7 +260,9 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     if pp_size > 1:
         param_infos_list = [None] * pp_size
         dist.all_gather_object(
-            obj=(rank, param_infos), object_list=param_infos_list, group=mpu.get_pipeline_model_parallel_group()
+            obj=(rank, param_infos),
+            object_list=param_infos_list,
+            group=mpu.get_pipeline_model_parallel_group(),
         )
         for src_rank, infos in param_infos_list:
             if src_rank == rank:
@@ -247,7 +278,9 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     if ep_size > 1:
         param_infos_list = [None] * ep_size
         dist.all_gather_object(
-            obj=(rank, param_infos), object_list=param_infos_list, group=mpu.get_expert_model_parallel_group()
+            obj=(rank, param_infos),
+            object_list=param_infos_list,
+            group=mpu.get_expert_model_parallel_group(),
         )
         for src_rank, infos in param_infos_list:
             for name, info in infos.items():
