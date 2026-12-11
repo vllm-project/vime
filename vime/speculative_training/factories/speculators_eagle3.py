@@ -6,13 +6,11 @@ from pathlib import Path
 from typing import Any
 
 import torch
-
-from .precision import promote_trainable_to_fp32
 from safetensors.torch import load_file
 from transformers import LlamaConfig
 
-
 from ..config import load_draft_checkpoint_config
+from .precision import promote_trainable_to_fp32
 
 # vLLM Eagle3LlamaForCausalLM checkpoints name the single draft decoder
 # layer "midlayer.*" while Speculators (and vLLM after its own load-time

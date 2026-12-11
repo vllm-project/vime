@@ -5,9 +5,9 @@ from argparse import Namespace
 
 import ray
 
-from vime.speculative_training.config import should_run_draft_interval
 from vime.observability.logging_utils import log
 from vime.observability.metric_utils import compute_rollout_step
+from vime.speculative_training.config import should_run_draft_interval
 
 logger = logging.getLogger(__name__)
 
@@ -99,9 +99,7 @@ class ExternalDraftTrainGroup:
     def train_draft(self, rollout_id: int):
         self.last_train_result = ray.get(self._draft_actor.train_external_draft.remote(rollout_id))
         if isinstance(self.last_train_result, dict) and int(self.last_train_result.get("trained", 0)):
-            self.trained_draft_version = max(
-                self.trained_draft_version, int(self.last_train_result["draft_version"])
-            )
+            self.trained_draft_version = max(self.trained_draft_version, int(self.last_train_result["draft_version"]))
         return self.last_train_result
 
     def prepare_publish_snapshot(self, *, force: bool = False):
@@ -203,7 +201,9 @@ class DraftTrainingLoop:
         prepared_snapshot = self._group.prepare_publish_snapshot(force=True)
         if prepared_snapshot is not None:
             self._pending_snapshot = prepared_snapshot
-            logger.info("Restored Draft version %s will be re-published before the first rollout", prepared_snapshot[1])
+            logger.info(
+                "Restored Draft version %s will be re-published before the first rollout", prepared_snapshot[1]
+            )
 
     def should_save(self, rollout_id: int, actor_save_due: bool) -> bool:
         return (

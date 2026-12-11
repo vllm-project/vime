@@ -194,6 +194,7 @@ def test_draft_loop_log_contract(monkeypatch, caplog):
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
 
+
 @pytest.mark.unit
 def test_create_restores_trained_but_unpublished_draft(monkeypatch):
     """A resumed run must still publish a draft that trained but never shipped.
@@ -251,6 +252,7 @@ def test_no_publish_when_nothing_new_was_trained(monkeypatch):
     group.create()
 
     assert group.prepare_publish_snapshot() is None
+
 
 @pytest.mark.unit
 def test_resume_snapshot_forces_publish_before_first_rollout(monkeypatch):

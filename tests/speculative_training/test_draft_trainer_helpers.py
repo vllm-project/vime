@@ -9,15 +9,9 @@ from safetensors.torch import load_file, save_file
 
 # The fake actor lives with the draft-group tests; tests/ is not a package, so
 # import it the same way pytest collects it.
-from test_draft_group import (  # noqa: E402
-    DraftTrainingLoop,
-    ExternalDraftTrainGroup,
-    _Actor,
-)
+from test_draft_group import DraftTrainingLoop, ExternalDraftTrainGroup, _Actor  # noqa: E402
 
 from vime.speculative_training.draft_trainer import (
-
-
     ExternalDraftTrainer,
     _architecture_fingerprint,
     _load_target_embedding,
@@ -34,6 +28,7 @@ class _FakeAccel:
 
     def device(self, index=None):
         import torch
+
         if self.device_type == "cpu":
             return torch.device("cpu")
         return torch.device(self.device_type, self._index if index is None else index)
@@ -44,6 +39,7 @@ class _FakeAccel:
 
 def _fake_accel(device_type="cpu", backend="gloo"):
     return lambda: _FakeAccel(device_type, backend)
+
 
 class _Draft(torch.nn.Module):
     def __init__(self, rows=4, hidden=3):
@@ -164,7 +160,6 @@ def test_actor_colocated_trainer_does_not_join_actor_process_group(monkeypatch):
 
 @pytest.mark.unit
 def test_dspark_train_reports_compound_loss_metrics(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
 
     model = torch.nn.Linear(1, 1, bias=False)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
@@ -423,6 +418,7 @@ def test_dspark_export_rejects_unsafe_output_directory(tmp_path, collision):
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
 
+
 @pytest.mark.unit
 def test_dspark_export_rejects_unmanaged_directory(tmp_path):
     """An existing directory we did not create must never be replaced."""
@@ -494,6 +490,7 @@ def test_dspark_export_may_replace_its_own_output(tmp_path):
     assert (output / ".vime_draft_export").is_file(), "the replacement keeps the marker"
     assert not (output / "stale.txt").exists(), "stale artifacts are pruned"
 
+
 @pytest.mark.unit
 def test_algorithm_registry_contract():
     """Every registered algorithm must satisfy the hook contract."""
@@ -541,7 +538,6 @@ def test_eagle3_algorithm_keeps_trainable_lm_head():
 def test_trainer_sync_passes_hook_heads_to_sync_function(algorithm, monkeypatch):
     """Trainer -> Algorithm -> sync function: the list must arrive intact."""
 
-    import vime.speculative_training.backends as backends
     import vime.speculative_training.backends.dspark as dspark_hooks
     import vime.speculative_training.draft_trainer as module
     from vime.speculative_training.backends import get_algorithm

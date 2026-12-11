@@ -4,10 +4,8 @@ from copy import deepcopy
 
 import torch
 
-from .precision import promote_trainable_to_fp32
-
 from ..config import load_draft_checkpoint_config
-
+from .precision import promote_trainable_to_fp32
 
 _TARGET_OWNED_PREFIXES = (
     "embed_tokens.",
