@@ -58,6 +58,27 @@ class HfWeightIteratorDirect:
             finally:
                 del hf_named_tensors, megatron_full_params
 
+    def iter_hf_manifest(self):
+        """Yield (name, dtype, shape) for the stream get_hf_weight_chunks() emits.
+
+        Computed on the meta device: the HF name/shape mapping depends only on
+        ParamInfo (name/shape/dtype), so no weight is materialised and no CUDA
+        allocation happens.
+        """
+        for bucket in self.megatron_local_param_info_buckets:
+            for info in bucket:
+                fake = torch.empty(info.shape, dtype=info.dtype, device="meta")
+                converted = convert_to_hf(
+                    self.args,
+                    self.model_name,
+                    info.name,
+                    fake,
+                    self.quantization_config,
+                    transform_ue8m0=self.transform_ue8m0,
+                )
+                for name, tensor in converted:
+                    yield name, tensor.dtype, tuple(tensor.shape)
+
     def _convert_to_hf_named_tensors(
         self,
         megatron_full_params: Sequence[torch.Tensor],

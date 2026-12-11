@@ -1,4 +1,5 @@
 import inspect
+import os
 import re
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -218,6 +219,18 @@ def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) 
                 yield f"{prefix}decoder.layers.{layer_idx}.{rest}", buffer
 
 
+class _CallableList(list):
+    """A list that can also be called, returning itself.
+
+    vLLM's weight-transfer engines read a weight source's metadata as an
+    attribute; callers written against the older method interface call it.
+    Iterating works either way.
+    """
+
+    def __call__(self):
+        return self
+
+
 class HfWeightSource:
     def __init__(
         self,
@@ -231,12 +244,43 @@ class HfWeightSource:
         self.draft = False
         self._metadata = {}
 
+    @property
     def metadata(self):
+        # vLLM's weight-transfer engines read this as an attribute
+        # (`meta = source.metadata`, e.g. nccl_engine.py). Older callers wrote
+        # `source.metadata()`, and a plain @property breaks them with
+        # "'list' object is not callable", while a plain method breaks the
+        # attribute readers with "'method' object is not iterable". Returning a
+        # list subclass that is also callable satisfies both.
         if self.draft not in self._metadata:
             from vllm.distributed.weight_transfer.base import ParamMeta
 
-            self._metadata[self.draft] = [ParamMeta(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in self]
+            if self._meta_manifest_available():
+                # Describe the export stream without materialising it. The HF
+                # name/shape mapping depends only on ParamInfo (name, shape,
+                # dtype), so a meta tensor is enough; exporting real weights here
+                # would allocate the whole model during IPC trainer_init.
+                self._metadata[self.draft] = _CallableList(
+                    ParamMeta(name, dtype, shape)
+                    for name, dtype, shape in self.iterator.iter_hf_manifest()
+                )
+            else:
+                self._metadata[self.draft] = _CallableList(
+                    ParamMeta(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in self
+                )
         return self._metadata[self.draft]
+
+    def _meta_manifest_available(self) -> bool:
+        """Whether the manifest can be described without exporting weights.
+
+        Set ``VIME_META_MANIFEST=0`` to fall back to the materialising path.
+        """
+
+        return (
+            not self.draft
+            and os.environ.get("VIME_META_MANIFEST", "1") != "0"
+            and hasattr(self.iterator, "iter_hf_manifest")
+        )
 
     def __iter__(self):
         if self.draft:
@@ -246,6 +290,23 @@ class HfWeightSource:
             return
         for chunk in self.iterator.get_hf_weight_chunks(self.weights_getter()):
             yield from chunk
+
+    def owned_names(self, rank: int) -> list[str]:
+        # vLLM's transfer engines ask the source which names a rank owns.
+        return [
+            m.name for m in self.metadata
+            if getattr(m, 'owners', None) is None or rank in m.owners
+        ]
+
+    def implements_iter_full(self) -> bool:
+        # vLLM's weight-transfer engines probe this before driving the source
+        # through iter_full(); this source does implement it.
+        return True
+
+    def iter_full(self):
+        # Some transfer paths drive the source through `iter_full()` instead of
+        # plain iteration; the full stream is what __iter__ already yields here.
+        return iter(self)
 
 
 class VimeRayWeightSyncClient:

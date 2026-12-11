@@ -1760,6 +1760,123 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
             return parser
 
+        def add_external_draft_training_arguments(parser):
+            """Add online external speculative Draft training arguments."""
+            group = parser.add_argument_group("external draft training")
+            group.add_argument(
+                "--enable-external-draft-training",
+                action="store_true",
+                default=False,
+                help="Train an external EAGLE3 or Qwen DSpark speculative Draft model during RL.",
+            )
+            group.add_argument("--draft-algorithm", choices=["eagle3", "dspark"], default="eagle3")
+            group.add_argument("--draft-model-path", type=str, default=None)
+            group.add_argument(
+                "--draft-target-embedding-path",
+                type=str,
+                default=None,
+                help="Target HF checkpoint used to initialize Draft embeddings; defaults to --hf-checkpoint.",
+            )
+            group.add_argument(
+                "--draft-target-embedding-key",
+                type=str,
+                default="model.embed_tokens.weight",
+            )
+            group.add_argument(
+                "--draft-model-factory-path",
+                type=str,
+                default=None,
+                help=(
+                    "Optional import path to a Draft model factory. The callable receives "
+                    "(args, device) and must return a compatible trainable Draft module. "
+                    "Qwen DSpark uses VIME's Speculators factory by default."
+                ),
+            )
+            # Kept so older launch scripts continue to parse. Actor-colocated
+            # Draft training no longer allocates a separate Draft worker group.
+            group.add_argument(
+                "--draft-num-nodes",
+                type=int,
+                default=1,
+                help="Deprecated and ignored; Draft training runs on Actor rank zero.",
+            )
+            group.add_argument(
+                "--draft-num-gpus-per-node",
+                type=int,
+                default=1,
+                help="Deprecated and ignored; Draft training runs on Actor rank zero.",
+            )
+            group.add_argument(
+                "--draft-feature-layer-ids",
+                type=str,
+                default=None,
+                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+            )
+            group.add_argument("--draft-collect-interval", type=int, default=1)
+            group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)
+            group.add_argument("--draft-max-samples-per-rollout-per-dp", type=int, default=16)
+            group.add_argument("--draft-max-tokens-per-rollout-per-dp", type=int, default=16384)
+            group.add_argument("--draft-hidden-window-mode", choices=["front", "random"], default="front")
+            group.add_argument("--draft-hidden-window-tokens", type=int, default=512)
+            group.add_argument("--draft-train-interval", type=int, default=1)
+            group.add_argument("--draft-train-steps-per-trigger", type=int, default=10)
+            group.add_argument("--draft-batch-size-per-gpu", type=int, default=4)
+            group.add_argument("--draft-learning-rate", type=float, default=1e-5)
+            group.add_argument("--draft-weight-decay", type=float, default=0.0)
+            group.add_argument("--draft-lr-scheduler-type", choices=["constant", "cosine"], default="constant")
+            group.add_argument("--draft-lr-warmup-steps", type=int, default=0)
+            group.add_argument(
+                "--draft-lr-total-steps",
+                type=int,
+                default=0,
+                help="Total Draft optimizer steps for cosine decay; 0 derives it from the rollout schedule.",
+            )
+            group.add_argument("--draft-max-grad-norm", type=float, default=1.0)
+            group.add_argument("--draft-temporal-decay", type=float, default=0.8)
+            group.add_argument("--draft-ttt-length", type=int, default=1)
+            group.add_argument("--draft-eagle3-loss-fn", type=str, default="kl_div")
+            group.add_argument(
+                "--draft-dspark-block-size",
+                type=int,
+                default=None,
+                help="DSpark block size; inferred from the checkpoint config when omitted.",
+            )
+            group.add_argument("--draft-dspark-max-anchors", type=int, default=64)
+            group.add_argument("--draft-dspark-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}')
+            group.add_argument("--draft-dspark-decay-gamma", type=float, default=4.0)
+            group.add_argument("--draft-dspark-confidence-head-alpha", type=float, default=1.0)
+            group.add_argument(
+                "--draft-dspark-per-position-loss-weight",
+                choices=["fixed-exp-decay", "dpace"],
+                default="fixed-exp-decay",
+            )
+            group.add_argument("--draft-dspark-dpace-alpha", type=float, default=0.5)
+            group.add_argument("--draft-publish-interval", type=int, default=1)
+            group.add_argument("--draft-publish-dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
+            group.add_argument("--draft-checkpoint-path", type=str, default=None)
+            group.add_argument("--draft-save-interval", type=int, default=None)
+            group.add_argument(
+                "--draft-save-hf",
+                type=str,
+                default=None,
+                help=(
+                    "Path template used to export a trained DSpark model in HuggingFace/Speculators format "
+                    "with Draft checkpoint saves and at the final rollout. Supports {rollout_id} formatting "
+                    "and must not resolve to "
+                    "--draft-model-path. With vLLM method=dspark, this option also enables the external "
+                    "Draft training replica and infers --draft-model-path from the speculative model."
+                ),
+            )
+            group.add_argument("--draft-queue-max-samples", type=int, default=2048)
+            group.add_argument("--draft-vocab-mapping-path", type=str, default=None)
+            group.add_argument("--draft-random-seed", type=int, default=1234)
+            group.add_argument(
+                "--draft-freeze-embeddings",
+                action=argparse.BooleanOptionalAction,
+                default=True,
+            )
+            return parser
+
         def add_ci_arguments(parser):
             parser.add_argument(
                 "--ci-test",
@@ -1810,6 +1927,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
         parser = add_rollout_buffer_arguments(parser)
         parser = add_mtp_training_arguments(parser)
         parser = add_dspark_training_arguments(parser)
+        parser = add_external_draft_training_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
         reset_arg(
@@ -2035,7 +2153,28 @@ def vime_validate_args(args):
     get_pg_loss_type(args)
     validate_score_centering_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
-    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get("method") == "dspark"
+    # External-draft training owns the draft: with --enable-external-draft-training,
+    # method=dspark in the speculative config only configures vLLM serving, and the
+    # megatron-side DSpark submodule stays off (its draft_model.* params break HF
+    # target loading and would hijack the draft publication path).
+    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get(
+        "method"
+    ) == "dspark" and not getattr(args, "enable_external_draft_training", False)
+
+    if args.dspark_enabled:
+        # Fail here rather than inside the weight loader: a pre-trained DSpark
+        # checkpoint whose MLP width differs from the model the builder derives
+        # otherwise dies much later with
+        # "start (0) + length (9728) exceeds dimension size (7168)".
+        from vime.speculative_training.dspark_geometry import (
+            validate_checkpoint_intermediate_size,
+        )
+
+        validate_checkpoint_intermediate_size(
+            hidden_size=int(getattr(args, "hidden_size", 0) or 0),
+            requested=int(getattr(args, "dspark_intermediate_size", 0) or 0),
+            path=getattr(args, "dspark_pretrained_model", None),
+        )
 
     if args.rollout_temperature <= 0:
         raise ValueError(
@@ -2172,13 +2311,23 @@ def vime_validate_args(args):
             "require advantage normalization. Please add `--normalize-advantages` to your command."
         )
 
-    if args.use_rollout_logprobs and get_pg_loss_type(args) != "reinforce":
-        assert not args.use_tis, "use_rollout_logprobs and use_tis cannot be set at the same time."
+    if args.use_rollout_logprobs and get_pg_loss_type(args) != "reinforce" and args.use_tis:
+        # Both flags are valid alone, but combining rollout logprobs with TIS
+        # reweights tokens that the loss already treats as on-policy.
+        raise ValueError(
+            "--use-rollout-logprobs and --use-tis cannot be set at the same time: "
+            "drop --use-tis to use rollout logprobs, or drop --use-rollout-logprobs "
+            "to keep TIS importance weights."
+        )
 
-    if args.get_mismatch_metrics:
-        assert (
-            args.custom_tis_function_path is not None
-        ), "custom_tis_function_path must be set when get_mismatch_metrics is set"
+    if args.get_mismatch_metrics and args.custom_tis_function_path is None:
+        # --get-mismatch-metrics alone computes nothing: the metric hook lives in
+        # the custom TIS function, which also declares the bounds it needs.
+        raise ValueError(
+            "--get-mismatch-metrics requires --custom-tis-function-path, for example "
+            "examples.train_infer_mismatch_helper.mis.compute_mis_weights_with_cp; "
+            "add --custom-config-path with the matching YAML to supply the bounds."
+        )
 
         if args.use_rollout_logprobs:
             logger.info(
@@ -2333,8 +2482,11 @@ def vime_validate_args(args):
             "num_epoch is not set, but num_rollout is not set, " "please set --num-rollout or --num-epoch"
         )
 
-    if args.enable_mtp_training:
-        assert args.mtp_num_layers, "mtp_num_layers must be set when enable_mtp_training is set"
+    if args.enable_mtp_training and not args.mtp_num_layers:
+        raise ValueError(
+            "--enable-mtp-training requires --mtp-num-layers to be greater than 0; "
+            "the MTP layers are the ones being trained."
+        )
 
     if args.use_rollout_routing_replay:
         args.use_routing_replay = True
@@ -2348,6 +2500,10 @@ def vime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    from vime.speculative_training.config import validate_external_draft_args
+
+    validate_external_draft_args(args)
 
     if args.eval_max_context_len is None:
         logger.info(
