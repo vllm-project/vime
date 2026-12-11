@@ -12,7 +12,21 @@ from typing import Any
 
 import torch
 
+from .base import WeightCheckerWorkerMixin
 from .torch_accelerator import TorchAccelerator
+
+_WEIGHT_CHECKER_WORKER = "AscendWeightCheckerWorker"
+
+
+def __getattr__(name: str) -> type:
+    """Load the native Worker when vLLM resolves the configured class name."""
+    if name != _WEIGHT_CHECKER_WORKER:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    from vllm_ascend.worker.worker import NPUWorker
+
+    checker = type(name, (WeightCheckerWorkerMixin, NPUWorker), {"__module__": __name__})
+    return globals().setdefault(name, checker)
 
 
 def npu_module() -> Any:
@@ -47,6 +61,7 @@ def is_npu_available() -> bool:
 
 class NPUAccelerator(TorchAccelerator):
     name = "npu"
+    weight_checker_worker = f"{__name__}.{_WEIGHT_CHECKER_WORKER}"
     device_type = "npu"
     communication_backend_name = "hccl"
 
