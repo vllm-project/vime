@@ -268,7 +268,6 @@ def _atomic_torch_save(state: dict, path: Path) -> None:
     os.replace(temporary, path)
 
 
-
 class ExternalDraftTrainer:
     def __init__(
         self,
