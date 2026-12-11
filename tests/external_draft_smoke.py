@@ -135,8 +135,7 @@ def build_train_args(platform):
     )
 
     vllm_args = (
-        PLATFORMS[platform]["vllm_extra_args"]
-        + "--rollout-num-gpus-per-engine 4 "
+        PLATFORMS[platform]["vllm_extra_args"] + "--rollout-num-gpus-per-engine 4 "
         # The block-7 DSpark draft with 512 anchors needs a larger CUDA-graph
         # workspace than the EAGLE-3 run; 0.6 and 0.5 both OOM during
         # PIECEWISE capture, 0.4 leaves the capture pool enough headroom.
