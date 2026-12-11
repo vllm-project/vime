@@ -71,7 +71,12 @@ def check_draft_update_evidence(
     min_accept_length,
     last_round_ratio=0.7,
 ):
-    """Assert the log shows the next rollout really used the updated draft.
+    """Assert every rollout trained and published a draft, then kept accepting.
+
+    The checks are indirect on purpose: they prove a training round happened, its
+    publication session completed with 200 responses, and the rollouts afterwards
+    held an acceptable length. They do not prove which draft version a given
+    rollout served - that needs the engine's served-version log.
 
     Review ask: "checking that the next rollout uses the updated Draft".
     Four conditions, all against the captured job log:

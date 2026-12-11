@@ -240,6 +240,35 @@ def _load_target_embedding(model: torch.nn.Module, args: Namespace) -> None:
         weight.copy_(source.to(device=weight.device, dtype=weight.dtype))
 
 
+def draft_checkpoint_for_round(directory: str | Path, rollout_id: int) -> Path:
+    """Path of the Draft checkpoint saved alongside Actor round ``rollout_id``."""
+    return Path(directory) / f"draft_round_{int(rollout_id):05d}.pt"
+
+
+def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -> Path | None:
+    """Pick the Draft checkpoint that belongs to the Actor's committed round.
+
+    The Actor and the Draft save on independent schedules, and a crash between
+    their two saves leaves ``draft_latest.pt`` one round behind the Actor. The
+    round-numbered copies survive that window, so the matching one is preferred;
+    ``draft_latest.pt`` remains the fallback for runs that never wrote them.
+    """
+    directory = Path(directory)
+    if expected_round is not None and int(expected_round) >= 0:
+        candidate = draft_checkpoint_for_round(directory, int(expected_round))
+        if candidate.is_file():
+            return candidate
+    latest = directory / "draft_latest.pt"
+    return latest if latest.is_file() else None
+
+
+def _atomic_torch_save(state: dict, path: Path) -> None:
+    temporary = path.with_name(f".{path.name}.tmp")
+    torch.save(state, temporary)
+    os.replace(temporary, path)
+
+
+
 class ExternalDraftTrainer:
     def __init__(
         self,
@@ -592,23 +621,23 @@ class ExternalDraftTrainer:
             return None
         directory = Path(checkpoint_path)
         directory.mkdir(parents=True, exist_ok=True)
+        state = {
+            "model": _unwrap_model(self.model).state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "optimizer_steps": self.optimizer_steps,
+            "draft_version": self.draft_version,
+            "published_draft_version": self.published_draft_version,
+            "target_weight_version": self.target_weight_version,
+            "rollout_id": int(rollout_id),
+            "architecture_fingerprint": self.architecture_fingerprint,
+        }
+        # Keep the round-numbered copy first: the Actor checkpoints on its own
+        # schedule, so a crash between the two saves must still leave the Draft
+        # version that belongs to the Actor's committed round on disk.
+        _atomic_torch_save(state, draft_checkpoint_for_round(directory, rollout_id))
         final_path = directory / "draft_latest.pt"
-        temporary_path = directory / ".draft_latest.pt.tmp"
-        torch.save(
-            {
-                "model": _unwrap_model(self.model).state_dict(),
-                "optimizer": self.optimizer.state_dict(),
-                "scheduler": self.scheduler.state_dict(),
-                "optimizer_steps": self.optimizer_steps,
-                "draft_version": self.draft_version,
-                "published_draft_version": self.published_draft_version,
-                "target_weight_version": self.target_weight_version,
-                "rollout_id": int(rollout_id),
-                "architecture_fingerprint": self.architecture_fingerprint,
-            },
-            temporary_path,
-        )
-        os.replace(temporary_path, final_path)
+        _atomic_torch_save(state, final_path)
         return str(final_path)
 
     def export_hf_model(self, rollout_id: int) -> str | None:
@@ -743,8 +772,11 @@ class ExternalDraftTrainer:
         checkpoint_path = getattr(self.args, "draft_checkpoint_path", None)
         if not checkpoint_path:
             return
-        path = Path(checkpoint_path) / "draft_latest.pt"
-        if not path.exists():
+        # The Actor restores at its committed round; ask for the Draft version
+        # saved in that round rather than whatever happens to be newest.
+        expected_round = int(getattr(self.args, "start_rollout_id", 0) or 0) - 1
+        path = select_draft_checkpoint(checkpoint_path, expected_round)
+        if path is None:
             return
         state = torch.load(path, map_location=self.device)
         saved_fingerprint = state.get("architecture_fingerprint")
