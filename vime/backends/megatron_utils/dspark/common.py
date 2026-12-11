@@ -23,6 +23,12 @@ from ....speculative_training.dspark_geometry import (
     validate_checkpoint_intermediate_size,
 )
 
+__all__ = [
+    "read_checkpoint_intermediate_size",
+    "resolve_intermediate_size",
+    "validate_checkpoint_intermediate_size",
+]
+
 
 @dataclass
 class DSparkConfig:
@@ -116,7 +122,9 @@ def validate_target_layer_ids(layer_ids, num_target_layers: int):
             f"for num_target_layers={num_target_layers}. "
             "-1 denotes the embedding output."
         )
-        assert previous is None or layer_id > previous, "target_layer_ids must be strictly increasing."
+        assert (
+            previous is None or layer_id > previous
+        ), "target_layer_ids must be strictly increasing."
         previous = layer_id
     return layer_ids
 
@@ -192,7 +200,9 @@ def sample_anchor_positions(
         )
         gathered = torch.cat([gathered, pad], dim=1)
     anchors = gathered[:, :max_n].sort(dim=1).values
-    keep_mask = torch.arange(max_n, device=device).unsqueeze(0) < (valid_counts.unsqueeze(1).clamp(max=max_n))
+    keep_mask = torch.arange(max_n, device=device).unsqueeze(0) < (
+        valid_counts.unsqueeze(1).clamp(max=max_n)
+    )
     anchors = torch.where(keep_mask, anchors, torch.zeros_like(anchors))
     return anchors, keep_mask
 

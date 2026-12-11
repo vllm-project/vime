@@ -25,14 +25,14 @@ from .attention import DSparkParallelAttention
 from .common import (
     AcceptRatePredictor,
     DSparkConfig,
-    resolve_intermediate_size,
-    validate_checkpoint_intermediate_size,
     DSparkForwardOutput,
     build_eval_mask,
     create_dspark_attention_mask,
     create_noise_embed,
     create_position_ids,
+    resolve_intermediate_size,
     sample_anchor_positions,
+    validate_checkpoint_intermediate_size,
 )
 from .markov_head import build_markov_head
 
@@ -129,8 +129,12 @@ class DSparkDecoderLayer(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=_compute_intermediate_size(config),
         )
-        self.input_layernorm = DSparkRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = DSparkRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.input_layernorm = DSparkRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.post_attention_layernorm = DSparkRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
 
     def forward(
         self,
@@ -200,7 +204,9 @@ class DSparkModel(nn.Module):
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
         # Backbone
-        self.layers = nn.ModuleList([DSparkDecoderLayer(config) for _ in range(config.num_draft_layers)])
+        self.layers = nn.ModuleList(
+            [DSparkDecoderLayer(config) for _ in range(config.num_draft_layers)]
+        )
         self.norm = DSparkRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         # FC projection: [num_target_layers * hidden] -> hidden
@@ -334,7 +340,8 @@ class DSparkModel(nn.Module):
                 missing += 1
         total = sum(1 for _, _ in self.named_parameters())
         logger.info(
-            "[DSpark] Loaded %d/%d params from pretrained checkpoint " "(missing=%d, mismatched=%d)",
+            "[DSpark] Loaded %d/%d params from pretrained checkpoint "
+            "(missing=%d, mismatched=%d)",
             loaded,
             total,
             missing,
@@ -366,7 +373,9 @@ class DSparkModel(nn.Module):
         if self.confidence_head_with_markov:
             assert self.markov_head is not None
             assert prev_token_ids is not None
-            prev_embeddings = self.markov_head.get_prev_embeddings(prev_token_ids).to(dtype=hidden_states.dtype)
+            prev_embeddings = self.markov_head.get_prev_embeddings(prev_token_ids).to(
+                dtype=hidden_states.dtype
+            )
             features = torch.cat([hidden_states, prev_embeddings], dim=-1)
             return self.confidence_head(features).float()
         return self.confidence_head(hidden_states).float()
@@ -412,7 +421,9 @@ class DSparkModel(nn.Module):
         )
 
         # 3. Position ids: context + draft
-        context_position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(bsz, -1)
+        context_position_ids = (
+            torch.arange(seq_len, device=device).unsqueeze(0).expand(bsz, -1)
+        )
         draft_position_ids = create_position_ids(anchor_positions, self.block_size)
         full_position_ids = torch.cat([context_position_ids, draft_position_ids], dim=1)
 
@@ -420,7 +431,9 @@ class DSparkModel(nn.Module):
         # Detach: prevent DSpark loss gradient from flowing back through the
         # policy model. The draft model learns to predict the target, not
         # the other way around.
-        target_hidden_projected = self.hidden_norm(self.fc(target_hidden_states.detach()))
+        target_hidden_projected = self.hidden_norm(
+            self.fc(target_hidden_states.detach())
+        )
 
         # 5. Build attention mask
         attn_mask = create_dspark_attention_mask(
@@ -450,8 +463,12 @@ class DSparkModel(nn.Module):
         output_hidden_4d = output_hidden.reshape(bsz, num_blocks, self.block_size, -1)
 
         # 8. Compute target ids (labels for CE loss)
-        label_offsets = torch.arange(1, self.block_size + 1, device=device).view(1, 1, -1)  # [1, 1, block_size]
-        label_indices = anchor_positions.unsqueeze(-1) + label_offsets  # [bsz, num_blocks, block_size]
+        label_offsets = torch.arange(1, self.block_size + 1, device=device).view(
+            1, 1, -1
+        )  # [1, 1, block_size]
+        label_indices = (
+            anchor_positions.unsqueeze(-1) + label_offsets
+        )  # [bsz, num_blocks, block_size]
         safe_label_indices = label_indices.clamp(max=seq_len - 1)
         safe_label_indices = torch.where(
             block_keep_mask.unsqueeze(-1),
@@ -469,9 +486,13 @@ class DSparkModel(nn.Module):
         if target_last_hidden_states is not None:
             target_pred_indices = (safe_label_indices - 1).clamp(min=0)
             aligned_target_hidden = torch.gather(
-                target_last_hidden_states.unsqueeze(1).expand(-1, anchor_positions.size(1), -1, -1),
+                target_last_hidden_states.unsqueeze(1).expand(
+                    -1, anchor_positions.size(1), -1, -1
+                ),
                 2,
-                target_pred_indices.unsqueeze(-1).expand(-1, -1, -1, target_last_hidden_states.size(-1)),
+                target_pred_indices.unsqueeze(-1).expand(
+                    -1, -1, -1, target_last_hidden_states.size(-1)
+                ),
             )  # [bsz, num_blocks, block_size, hidden]
             # Detach target logits: the l1_loss gradient must NOT flow
             # back through the policy model. The draft model is trained to
@@ -488,7 +509,9 @@ class DSparkModel(nn.Module):
         )  # [bsz, num_blocks, block_size] bool
 
         # 11. Compute draft logits
-        anchor_token_ids = torch.gather(input_ids, 1, anchor_positions)  # [bsz, num_blocks]
+        anchor_token_ids = torch.gather(
+            input_ids, 1, anchor_positions
+        )  # [bsz, num_blocks]
         prev_token_ids = torch.cat(
             [anchor_token_ids.unsqueeze(-1), target_ids[:, :, :-1]],
             dim=-1,
@@ -584,8 +607,12 @@ def attach_dspark_model(model, args, config) -> None:
         vocab_size=args.padded_vocab_size,
         org_vocab_size=args.vocab_size,
         num_attention_heads=config.num_attention_heads,
-        num_key_value_heads=getattr(config, "num_query_groups", config.num_attention_heads),
-        head_dim=getattr(config, "kv_channels", config.hidden_size // config.num_attention_heads),
+        num_key_value_heads=getattr(
+            config, "num_query_groups", config.num_attention_heads
+        ),
+        head_dim=getattr(
+            config, "kv_channels", config.hidden_size // config.num_attention_heads
+        ),
         rms_norm_eps=getattr(config, "layernorm_epsilon", 1e-6),
         rotary_base=getattr(config, "rotary_base", 10000.0),
         intermediate_size=args.dspark_intermediate_size,

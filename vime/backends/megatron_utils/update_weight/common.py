@@ -20,7 +20,10 @@ def _merge_param_partitions(name, partitions, partition_dim, partition_sections=
             raise ValueError("Projection sections must be divisible by TP")
         local_sections = tuple(size // tp_size for size in partition_sections)
         split = [part.split(local_sections, dim=partition_dim) for part in partitions]
-        result = torch.cat([part for section in zip(*split, strict=True) for part in section], dim=partition_dim)
+        result = torch.cat(
+            [part for section in zip(*split, strict=True) for part in section],
+            dim=partition_dim,
+        )
         result.partition_sections = partition_sections
         return result
     if "linear_fc1.weight" in name or "linear_fc1.bias" in name:
@@ -41,11 +44,16 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
     if "expert_bias" in name:
         return param
 
-    assert hasattr(param, "tensor_model_parallel"), f"{name} does not have tensor_model_parallel attribute"
+    assert hasattr(
+        param, "tensor_model_parallel"
+    ), f"{name} does not have tensor_model_parallel attribute"
     data = param.data
     if (sections := getattr(param, "partition_sections", None)) is not None:
         data.partition_sections = sections
-    if not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
+    if (
+        not param.tensor_model_parallel
+        or getattr(param, "parallel_mode", None) == "duplicated"
+    ):
         return data
 
     if ".experts." in name:
@@ -67,7 +75,12 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
     assert param.partition_stride == 1 or (
         param.partition_stride == 2 and "linear_fc1" in name
     ), "partition_stride != 1 is not supported"
-    return _merge_param_partitions(name, param_partitions, partition_dim, getattr(param, "partition_sections", None))
+    return _merge_param_partitions(
+        name,
+        param_partitions,
+        partition_dim,
+        getattr(param, "partition_sections", None),
+    )
 
 
 def all_gather_params_async(
@@ -87,7 +100,10 @@ def all_gather_params_async(
         # Prepare async all_gather
         if "expert_bias" in info.name:
             gather_tasks.append((info, param, None, None, None))
-        elif not param.tensor_model_parallel or getattr(param, "parallel_mode", None) == "duplicated":
+        elif (
+            not param.tensor_model_parallel
+            or getattr(param, "parallel_mode", None) == "duplicated"
+        ):
             gather_tasks.append((info, param.data, None, None, None))
         else:
             # Start async all_gather
@@ -106,8 +122,12 @@ def all_gather_params_async(
                 tp_group = mpu.get_tensor_model_parallel_group()
 
             param_partitions = [torch.empty_like(param.data) for _ in range(tp_size)]
-            handle = dist.all_gather(param_partitions, param.data, group=tp_group, async_op=True)
-            gather_tasks.append((info, None, handle, param_partitions, param.partition_dim))
+            handle = dist.all_gather(
+                param_partitions, param.data, group=tp_group, async_op=True
+            )
+            gather_tasks.append(
+                (info, None, handle, param_partitions, param.partition_dim)
+            )
             handles.append(handle)
 
     # Phase 2: Wait for ALL async operations to complete at once
@@ -124,7 +144,10 @@ def all_gather_params_async(
         else:
             assert partition_dim is not None, "partition_stride != 1 is not supported"
             param = _merge_param_partitions(
-                info.name, param_partitions, partition_dim, info.attrs.get("partition_sections")
+                info.name,
+                param_partitions,
+                partition_dim,
+                info.attrs.get("partition_sections"),
             )
 
         if (sections := info.attrs.get("partition_sections")) is not None:
@@ -135,7 +158,9 @@ def all_gather_params_async(
     return gathered_params
 
 
-def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) -> Iterator[tuple[str, torch.Tensor]]:
+def named_params_and_buffers(
+    args: Namespace, model: Sequence[torch.nn.Module]
+) -> Iterator[tuple[str, torch.Tensor]]:
     """
     Yield (global_name, param/buffer) with consistent names across PP/EP. Adjusts indices for
     virtual PP + EP offsets. Handles decoder.layers, mtp.layers (Multi-Token Prediction), expert_bias.
@@ -157,13 +182,21 @@ def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) 
             # for model without ddp wrap
             if not name.startswith("module.module."):
                 name = "module." + name
-            prefix = "module.module.language_model." if ".language_model." in name else "module.module."
+            prefix = (
+                "module.module.language_model."
+                if ".language_model." in name
+                else "module.module."
+            )
 
-            decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
+            decoder_layers_pattern = (
+                r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
+            )
             match = re.match(decoder_layers_pattern, name)
             if not match:
                 # MTP (Multi-Token Prediction) layers for speculative decoding
-                mtp_layers_pattern = r"module\.module\.(?:language_model\.)?mtp\.layers\.(\d+)\.(.+)"
+                mtp_layers_pattern = (
+                    r"module\.module\.(?:language_model\.)?mtp\.layers\.(\d+)\.(.+)"
+                )
                 match = re.match(mtp_layers_pattern, name)
                 if not match:
                     yield name, param
@@ -207,9 +240,15 @@ def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) 
             # for model without ddp wrap
             if not name.startswith("module.module."):
                 name = "module." + name
-            prefix = "module.module.language_model." if ".language_model." in name else "module.module."
+            prefix = (
+                "module.module.language_model."
+                if ".language_model." in name
+                else "module.module."
+            )
 
-            decoder_layers_pattern = r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
+            decoder_layers_pattern = (
+                r"module\.module\.(?:language_model\.)?decoder\.layers\.(\d+)\.(.+)"
+            )
             match = re.match(decoder_layers_pattern, name)
             if not match:
                 yield name, buffer
@@ -236,7 +275,9 @@ class HfWeightSource:
         self,
         iterator,
         weights_getter: Callable[[], Mapping[str, torch.Tensor]],
-        draft_weights_getter: Callable[[], Sequence[tuple[str, torch.Tensor]]] | None = None,
+        draft_weights_getter: (
+            Callable[[], Sequence[tuple[str, torch.Tensor]]] | None
+        ) = None,
     ) -> None:
         self.iterator = iterator
         self.weights_getter = weights_getter
@@ -266,7 +307,8 @@ class HfWeightSource:
                 )
             else:
                 self._metadata[self.draft] = _CallableList(
-                    ParamMeta(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in self
+                    ParamMeta(name, tensor.dtype, tuple(tensor.shape))
+                    for name, tensor in self
                 )
         return self._metadata[self.draft]
 
@@ -285,7 +327,9 @@ class HfWeightSource:
     def __iter__(self):
         if self.draft:
             if self.draft_weights_getter is None:
-                raise RuntimeError("Draft weight update requested without a draft weight source")
+                raise RuntimeError(
+                    "Draft weight update requested without a draft weight source"
+                )
             yield from self.draft_weights_getter()
             return
         for chunk in self.iterator.get_hf_weight_chunks(self.weights_getter()):
@@ -294,8 +338,9 @@ class HfWeightSource:
     def owned_names(self, rank: int) -> list[str]:
         # vLLM's transfer engines ask the source which names a rank owns.
         return [
-            m.name for m in self.metadata
-            if getattr(m, 'owners', None) is None or rank in m.owners
+            m.name
+            for m in self.metadata
+            if getattr(m, "owners", None) is None or rank in m.owners
         ]
 
     def implements_iter_full(self) -> bool:
@@ -331,7 +376,9 @@ class VimeRayWeightSyncClient:
             if self.engine_gpu_counts is not None:
                 engine_info["rank_offset"] = rank_offset
                 rank_offset += self.engine_gpu_counts[index]
-            refs.append(engine.init_weight_transfer_engine.remote({"init_info": engine_info}))
+            refs.append(
+                engine.init_weight_transfer_engine.remote({"init_info": engine_info})
+            )
         ray.get(refs)
 
     def start_weight_update(self) -> None:
@@ -340,7 +387,9 @@ class VimeRayWeightSyncClient:
         method = "start_draft_weight_update" if self.draft else "start_weight_update"
         ray.get([getattr(engine, method).remote() for engine in self.engines])
 
-    def update_weights(self, update_info: dict[str, Any] | list[dict[str, Any]]) -> None:
+    def update_weights(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
         import ray
 
         ray.get([engine.update_weights.remote(update_info) for engine in self.engines])
@@ -348,5 +397,14 @@ class VimeRayWeightSyncClient:
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         import ray
 
-        version = str(self.version_getter()) if weight_version is None else str(weight_version)
-        ray.get([engine.finish_weight_update.remote(weight_version=version) for engine in self.engines])
+        version = (
+            str(self.version_getter())
+            if weight_version is None
+            else str(weight_version)
+        )
+        ray.get(
+            [
+                engine.finish_weight_update.remote(weight_version=version)
+                for engine in self.engines
+            ]
+        )

@@ -39,7 +39,12 @@ def parse_int_list(value: object) -> list[int] | None:
 
 
 def _looks_like_local_path(value: str, path: Path) -> bool:
-    return path.exists() or path.is_absolute() or PurePosixPath(value).is_absolute() or value.startswith(("./", "../"))
+    return (
+        path.exists()
+        or path.is_absolute()
+        or PurePosixPath(value).is_absolute()
+        or value.startswith(("./", "../"))
+    )
 
 
 def load_draft_checkpoint_config(args: Namespace) -> dict:
@@ -62,12 +67,16 @@ def load_draft_checkpoint_config(args: Namespace) -> dict:
             raise ValueError(f"DSpark checkpoint path {model_id!r} must be a directory")
         config_path = local_path / "config.json"
         if not config_path.is_file():
-            raise ValueError(f"DSpark checkpoint directory {model_id!r} does not contain config.json")
+            raise ValueError(
+                f"DSpark checkpoint directory {model_id!r} does not contain config.json"
+            )
         try:
             with config_path.open(encoding="utf-8") as handle:
                 value = json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Unable to read DSpark checkpoint config {config_path}") from exc
+            raise ValueError(
+                f"Unable to read DSpark checkpoint config {config_path}"
+            ) from exc
     else:
         try:
             from transformers import PretrainedConfig
@@ -106,7 +115,9 @@ def eagle3_declared_layer_ids(args: Namespace) -> list[int] | None:
     of truth shared between the engine and VIME.
     """
     return parse_int_list(
-        _draft_config_value(load_draft_checkpoint_config(args), ("eagle_aux_hidden_state_layer_ids",))
+        _draft_config_value(
+            load_draft_checkpoint_config(args), ("eagle_aux_hidden_state_layer_ids",)
+        )
     )
 
 
@@ -135,9 +146,13 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
     if explicit is None:
         if algorithm == "dspark":
             draft_config = load_draft_checkpoint_config(args)
-            explicit = parse_int_list(_draft_config_value(draft_config, _DRAFT_CAPTURE_LAYER_ID_KEYS))
+            explicit = parse_int_list(
+                _draft_config_value(draft_config, _DRAFT_CAPTURE_LAYER_ID_KEYS)
+            )
             if explicit is None:
-                dense_target_layer_ids = parse_int_list(_draft_config_value(draft_config, ("target_layer_ids",)))
+                dense_target_layer_ids = parse_int_list(
+                    _draft_config_value(draft_config, ("target_layer_ids",))
+                )
                 if dense_target_layer_ids is not None:
                     # Dense vLLM/DeepSpec DSpark checkpoints store the decoder
                     # layer preceding each captured hidden state.
@@ -168,7 +183,9 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
                 raise ValueError("Negative Draft layer ids require --num-layers")
             layer_id += num_layers
         if layer_id < 0 or (num_layers > 0 and layer_id >= num_layers):
-            raise ValueError(f"Draft feature layer id {layer_id} is outside Target depth {num_layers}")
+            raise ValueError(
+                f"Draft feature layer id {layer_id} is outside Target depth {num_layers}"
+            )
         normalized.append(layer_id)
     return normalized
 
@@ -271,17 +288,28 @@ def validate_external_draft_args(args: Namespace) -> None:
 
     algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
     if algorithm not in {"eagle3", "dspark"}:
-        raise ValueError("External Draft training supports --draft-algorithm=eagle3 or dspark")
+        raise ValueError(
+            "External Draft training supports --draft-algorithm=eagle3 or dspark"
+        )
     if not getattr(args, "draft_model_path", None):
         raise ValueError("--enable-external-draft-training requires --draft-model-path")
-    if not (getattr(args, "draft_target_embedding_path", None) or getattr(args, "hf_checkpoint", None)):
-        raise ValueError("External Draft training requires --hf-checkpoint or --draft-target-embedding-path")
+    if not (
+        getattr(args, "draft_target_embedding_path", None)
+        or getattr(args, "hf_checkpoint", None)
+    ):
+        raise ValueError(
+            "External Draft training requires --hf-checkpoint or --draft-target-embedding-path"
+        )
     if not str(getattr(args, "draft_target_embedding_key", "") or "").strip():
         raise ValueError("--draft-target-embedding-key must be non-empty")
     if str(getattr(args, "train_backend", "megatron")) != "megatron":
-        raise ValueError("External Draft feature collection currently requires --train-backend=megatron")
+        raise ValueError(
+            "External Draft feature collection currently requires --train-backend=megatron"
+        )
     if bool(getattr(args, "debug_rollout_only", False)):
-        raise ValueError("External Draft training is unavailable with --debug-rollout-only")
+        raise ValueError(
+            "External Draft training is unavailable with --debug-rollout-only"
+        )
     if bool(getattr(args, "colocate", False)):
         # Both flags are valid on their own; the pair is outside what this
         # implementation supports, so the job is rejected before Ray workers and
@@ -299,11 +327,19 @@ def validate_external_draft_args(args: Namespace) -> None:
             "supervising LM Head must come from the same model copy"
         )
     if bool(getattr(args, "enable_mtp_training", False)):
-        raise ValueError("External Draft training and inline MTP training cannot be enabled together")
-    if bool(getattr(args, "use_routing_replay", False)) or bool(getattr(args, "use_rollout_routing_replay", False)):
-        raise ValueError("The external Draft MVP does not yet support MoE routing replay during feature capture")
+        raise ValueError(
+            "External Draft training and inline MTP training cannot be enabled together"
+        )
+    if bool(getattr(args, "use_routing_replay", False)) or bool(
+        getattr(args, "use_rollout_routing_replay", False)
+    ):
+        raise ValueError(
+            "The external Draft MVP does not yet support MoE routing replay during feature capture"
+        )
     if str(getattr(args, "update_weight_mode", "full")) != "full":
-        raise ValueError("External Draft publication requires --update-weight-mode=full")
+        raise ValueError(
+            "External Draft publication requires --update-weight-mode=full"
+        )
     # Config validation runs on CPU-only hosts (and during --help), so it must
     # not select an accelerator.  Both collective backends are accepted here;
     # the accelerator-specific check happens where the backend is live.
@@ -315,11 +351,17 @@ def validate_external_draft_args(args: Namespace) -> None:
             f"one of {_supported}, got {_have!r}"
         )
     if int(getattr(args, "pipeline_model_parallel_size", 1) or 1) != 1:
-        raise ValueError("The external Draft MVP currently requires pipeline model parallel size 1")
+        raise ValueError(
+            "The external Draft MVP currently requires pipeline model parallel size 1"
+        )
     if int(getattr(args, "context_parallel_size", 1) or 1) != 1:
-        raise ValueError("The external Draft MVP currently requires context parallel size 1")
+        raise ValueError(
+            "The external Draft MVP currently requires context parallel size 1"
+        )
     if int(getattr(args, "virtual_pipeline_model_parallel_size", 1) or 1) != 1:
-        raise ValueError("The external Draft MVP currently requires virtual pipeline parallel size 1")
+        raise ValueError(
+            "The external Draft MVP currently requires virtual pipeline parallel size 1"
+        )
 
     spec_config = _speculative_config(args)
     if not spec_config:
@@ -328,7 +370,9 @@ def validate_external_draft_args(args: Namespace) -> None:
     expected_methods = {"eagle", "eagle3"} if algorithm == "eagle3" else {"dspark"}
     if method not in expected_methods:
         expected = "'eagle' or 'eagle3'" if algorithm == "eagle3" else "'dspark'"
-        raise ValueError(f"External {algorithm} training requires vLLM speculative method {expected}")
+        raise ValueError(
+            f"External {algorithm} training requires vLLM speculative method {expected}"
+        )
     configured_model = spec_config.get("model")
     if configured_model and str(configured_model) != str(args.draft_model_path):
         raise ValueError(
@@ -337,7 +381,9 @@ def validate_external_draft_args(args: Namespace) -> None:
         )
     acceptance_method = str(spec_config.get("acceptance_method", "")).strip().lower()
     if acceptance_method in {"typical_acceptance_sampler", "typical", "topk"}:
-        raise ValueError("External Draft RL rollout requires a lossless speculative acceptance method")
+        raise ValueError(
+            "External Draft RL rollout requires a lossless speculative acceptance method"
+        )
 
     layer_ids = resolve_feature_layer_ids(args)
     args.draft_feature_layer_ids = layer_ids
@@ -359,7 +405,9 @@ def validate_external_draft_args(args: Namespace) -> None:
         try:
             str(draft_save_hf).format(rollout_id=0)
         except (IndexError, KeyError, ValueError) as exc:
-            raise ValueError("--draft-save-hf must be a valid path template using only {rollout_id}") from exc
+            raise ValueError(
+                "--draft-save-hf must be a valid path template using only {rollout_id}"
+            ) from exc
         export_path = Path(str(draft_save_hf)).expanduser()
         if not export_path.is_absolute():
             export_path = Path.cwd() / export_path
@@ -392,5 +440,8 @@ def validate_external_draft_args(args: Namespace) -> None:
             f"(got collect={collect_interval}, train={train_interval}): every training "
             "round needs a fresh feature collection"
         )
-    if int(getattr(args, "draft_lr_warmup_steps", 0)) < 0 or int(getattr(args, "draft_lr_total_steps", 0)) < 0:
+    if (
+        int(getattr(args, "draft_lr_warmup_steps", 0)) < 0
+        or int(getattr(args, "draft_lr_total_steps", 0)) < 0
+    ):
         raise ValueError("Draft LR warmup and total steps must be non-negative")
