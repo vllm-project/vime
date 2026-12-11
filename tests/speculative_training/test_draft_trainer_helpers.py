@@ -15,6 +15,8 @@ from vime.speculative_training.draft_trainer import (
     ExternalDraftTrainer,
     _architecture_fingerprint,
     _load_target_embedding,
+    draft_checkpoint_for_round,
+    select_draft_checkpoint,
 )
 
 
@@ -584,3 +586,23 @@ def test_commit_publish_is_a_noop_without_a_staged_snapshot(monkeypatch):
 
     loop.commit_publish(0)  # must not raise
     assert group.last_published_draft_version == -1
+
+
+@pytest.mark.unit
+def test_restore_pairs_the_draft_with_the_actors_committed_round(tmp_path):
+    """A crash between the two saves must not pair round 20 with round 19."""
+    for round_id in (19, 20):
+        draft_checkpoint_for_round(tmp_path, round_id).write_bytes(b"round")
+    (tmp_path / "draft_latest.pt").write_bytes(b"stale")
+
+    # The Actor restored at round 21, so it needs the draft saved in round 20 -
+    # not the newest file, which is the half-written one from the interrupted run.
+    assert select_draft_checkpoint(tmp_path, 20) == draft_checkpoint_for_round(tmp_path, 20)
+    assert select_draft_checkpoint(tmp_path, 19) == draft_checkpoint_for_round(tmp_path, 19)
+
+
+@pytest.mark.unit
+def test_restore_falls_back_to_latest_without_round_files(tmp_path):
+    assert select_draft_checkpoint(tmp_path, 20) is None
+    (tmp_path / "draft_latest.pt").write_bytes(b"only")
+    assert select_draft_checkpoint(tmp_path, 20) == tmp_path / "draft_latest.pt"
