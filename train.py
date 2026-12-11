@@ -2,14 +2,6 @@ import logging
 
 import ray
 
-from vime.utils.accelerator import is_npu_available
-
-# Probe without selecting an accelerator: importing train.py must stay safe on a
-# CPU-only host (the CPU test suite loads this module), where get_accelerator()
-# raises because no backend can be selected.
-if is_npu_available():
-    import vime.backends.megatron_utils  # noqa: F401
-
 from vime.data.checkpoint import save_checkpoint
 from vime.observability.logging_utils import configure_logger, finish_tracking, init_tracking
 from vime.ray.placement_group import create_draft_model, create_rollout_manager, create_training_models
