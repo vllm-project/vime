@@ -24,7 +24,9 @@ def create_weight_updater(
         # deltas into a host-local checkpoint on every host it spans, and the engines reload
         # via vanilla update_weights_from_disk.
         if args.colocate:
-            raise ValueError("--update-weight-mode=delta is not supported with --colocate")
+            raise ValueError(
+                "--update-weight-mode=delta is not supported with --colocate"
+            )
         if update_weight_transport != "disk":
             raise ValueError(
                 "--update-weight-mode=delta requires --update-weight-transport=disk, "

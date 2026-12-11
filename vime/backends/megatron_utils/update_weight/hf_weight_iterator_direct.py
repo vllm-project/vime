@@ -16,13 +16,17 @@ from .common import all_gather_params_async, named_params_and_buffers
 
 
 class HfWeightIteratorDirect:
-    def __init__(self, args, model, model_name, quantization_config, transform_ue8m0=False):
+    def __init__(
+        self, args, model, model_name, quantization_config, transform_ue8m0=False
+    ):
         self.args = args
         self.model = model
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.transform_ue8m0 = transform_ue8m0
-        self.megatron_local_param_info_buckets = _get_megatron_local_param_info_buckets(self.args, self.model)
+        self.megatron_local_param_info_buckets = _get_megatron_local_param_info_buckets(
+            self.args, self.model
+        )
         self.ep_broadcast_src_rank_map = _get_ep_broadcast_src_rank_map()
 
     def get_hf_weight_chunks(
@@ -34,7 +38,9 @@ class HfWeightIteratorDirect:
     ):
         rank = dist.get_rank()
         param_info_buckets = (
-            self.megatron_local_param_info_buckets if param_info_buckets is None else param_info_buckets
+            self.megatron_local_param_info_buckets
+            if param_info_buckets is None
+            else param_info_buckets
         )
 
         for chunk_idx, megatron_local_param_infos in enumerate(
@@ -113,21 +119,32 @@ def _get_megatron_full_params(
         if dist.get_rank() == info.src_rank:
             params.append(
                 torch.nn.Parameter(
-                    megatron_local_weights[info.name].to(device=accelerator.current_device(), non_blocking=True),
+                    megatron_local_weights[info.name].to(
+                        device=accelerator.current_device(), non_blocking=True
+                    ),
                     requires_grad=False,
                 )
             )
         else:
-            params.append(torch.empty(info.shape, dtype=info.dtype, device=accelerator.current_device()))
+            params.append(
+                torch.empty(
+                    info.shape, dtype=info.dtype, device=accelerator.current_device()
+                )
+            )
     accelerator.synchronize()
     # broadcast params across pp ranks
     if pp_size > 1:
         handles = []
         for info, param in zip(megatron_local_param_infos, params, strict=False):
-            if info.src_rank in dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group()):
+            if info.src_rank in dist.get_process_group_ranks(
+                mpu.get_pipeline_model_parallel_group()
+            ):
                 handles.append(
                     torch.distributed.broadcast(
-                        param, src=info.src_rank, group=mpu.get_pipeline_model_parallel_group(), async_op=True
+                        param,
+                        src=info.src_rank,
+                        group=mpu.get_pipeline_model_parallel_group(),
+                        async_op=True,
                     )
                 )
         for handle in handles:
@@ -135,7 +152,12 @@ def _get_megatron_full_params(
 
     # broadcast params across ep ranks
     if ep_size > 1:
-        _broadcast_expert_params(megatron_local_param_infos, params, broadcast_buffer_size, ep_broadcast_src_rank_map)
+        _broadcast_expert_params(
+            megatron_local_param_infos,
+            params,
+            broadcast_buffer_size,
+            ep_broadcast_src_rank_map,
+        )
 
     # Set tp attrs for all params
     for info, param in zip(megatron_local_param_infos, params, strict=False):
@@ -143,7 +165,9 @@ def _get_megatron_full_params(
             setattr(param, key, value)
 
     # Batch async all_gather for all parameters
-    gathered_params = all_gather_params_async(list(zip(megatron_local_param_infos, params, strict=False)))
+    gathered_params = all_gather_params_async(
+        list(zip(megatron_local_param_infos, params, strict=False))
+    )
 
     return gathered_params
 
@@ -171,7 +195,9 @@ def _get_ep_broadcast_src_rank_map() -> dict[int, int]:
     if ep_size == 1:
         return {dist.get_rank(): 0}
 
-    pp_group_ranks = dist.get_process_group_ranks(mpu.get_pipeline_model_parallel_group())
+    pp_group_ranks = dist.get_process_group_ranks(
+        mpu.get_pipeline_model_parallel_group()
+    )
     pp_groups: list[list[int] | None] = [None] * ep_size
     dist.all_gather_object(pp_groups, pp_group_ranks, group=ep_group)
 
@@ -183,7 +209,9 @@ def _get_ep_broadcast_src_rank_map() -> dict[int, int]:
     return src_rank_map
 
 
-def _get_megatron_local_param_info_buckets(args: Namespace, model: Sequence[torch.nn.Module]) -> list[list[ParamInfo]]:
+def _get_megatron_local_param_info_buckets(
+    args: Namespace, model: Sequence[torch.nn.Module]
+) -> list[list[ParamInfo]]:
     """
     Partition params into buckets ≤ update_weight_buffer_size (with TP replication).
     """
@@ -209,7 +237,10 @@ def pack_param_info_buckets(
         param_size = info.size * tp_size
 
         # If adding this param exceeds limit AND current bucket has params: start new bucket
-        if buffer_size + param_size > update_weight_buffer_size and len(param_info_buckets[-1]) > 0:
+        if (
+            buffer_size + param_size > update_weight_buffer_size
+            and len(param_info_buckets[-1]) > 0
+        ):
             param_info_buckets.append([])
             buffer_size = 0
 
@@ -220,7 +251,9 @@ def pack_param_info_buckets(
     return param_info_buckets
 
 
-def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Module]) -> list[ParamInfo]:
+def _get_megatron_local_param_infos(
+    args: Namespace, model: Sequence[torch.nn.Module]
+) -> list[ParamInfo]:
     """
     Build global param metadata: collect → exchange PP/EP → resolve duplicates (MTP virtual PP)
     by min src_rank → validate. Returns sorted ParamInfo identical across all ranks.
@@ -252,7 +285,9 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     if pp_size > 1:
         param_infos_list = [None] * pp_size
         dist.all_gather_object(
-            obj=(rank, param_infos), object_list=param_infos_list, group=mpu.get_pipeline_model_parallel_group()
+            obj=(rank, param_infos),
+            object_list=param_infos_list,
+            group=mpu.get_pipeline_model_parallel_group(),
         )
         for src_rank, infos in param_infos_list:
             if src_rank == rank:
@@ -268,7 +303,9 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     if ep_size > 1:
         param_infos_list = [None] * ep_size
         dist.all_gather_object(
-            obj=(rank, param_infos), object_list=param_infos_list, group=mpu.get_expert_model_parallel_group()
+            obj=(rank, param_infos),
+            object_list=param_infos_list,
+            group=mpu.get_expert_model_parallel_group(),
         )
         for src_rank, infos in param_infos_list:
             for name, info in infos.items():
@@ -289,7 +326,9 @@ def _get_megatron_local_param_infos(args: Namespace, model: Sequence[torch.nn.Mo
     )
     for i, param_info in enumerate(param_infos):
         for infos in all_param_info_list:
-            assert infos[i].name == param_info.name, f"Parameter name mismatch: {infos[i].name} != {param_info.name}"
+            assert (
+                infos[i].name == param_info.name
+            ), f"Parameter name mismatch: {infos[i].name} != {param_info.name}"
             assert (
                 infos[i].shape == param_info.shape
             ), f"Parameter shape mismatch: {infos[i].shape} != {param_info.shape}"
