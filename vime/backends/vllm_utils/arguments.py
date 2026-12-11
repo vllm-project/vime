@@ -1,7 +1,7 @@
 import argparse
 import json
 import logging
-from dataclasses import fields
+from dataclasses import fields, is_dataclass
 
 from vllm.engine.arg_utils import AsyncEngineArgs, _expand_json_human_readable_numbers
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -10,6 +10,22 @@ from vllm_router.launch_router import RouterArgs
 from vime.utils.http_utils import _wrap_ipv6
 
 logger = logging.getLogger(__name__)
+
+
+def _watchdog_abort_on_timeout_supported() -> bool:
+    """Whether the installed vLLM still models ``abort_on_timeout``.
+
+    Recent releases dropped the field, and passing it then fails engine startup
+    with a validation error, so the default is only set when it exists.
+    """
+    try:
+        from vllm.config import WatchdogConfig
+    except Exception:
+        return False
+    if is_dataclass(WatchdogConfig):
+        return any(field.name == "abort_on_timeout" for field in fields(WatchdogConfig))
+    model_fields = getattr(WatchdogConfig, "model_fields", None) or {}
+    return "abort_on_timeout" in model_fields
 
 
 # TODO: use all vllm router arguments with `--vllm-router` prefix
@@ -143,10 +159,10 @@ def add_vllm_arguments(parser):
     parser.add_argument = _wrap_add_argument(old_add_argument)
     parser.add_argument_group = patched_add_argument_group
     AsyncEngineArgs.add_cli_args(parser)
-    # Recent vLLM WatchdogConfig dropped `abort_on_timeout`; passing it fails
-    # engine startup with a pydantic ValidationError. Leave the config unset and
-    # let vLLM apply its own defaults unless the caller asks for something.
-    # parser.set_defaults(vllm_watchdog_config={"abort_on_timeout": True})
+    # Abort on watchdog timeout by default, on the vLLM versions that still
+    # model the field; newer ones reject it and apply their own defaults.
+    if _watchdog_abort_on_timeout_supported():
+        parser.set_defaults(vllm_watchdog_config={"abort_on_timeout": True})
     from vllm.entrypoints.common.cli_args import FrontendArgs
 
     FrontendArgs.add_cli_args(parser)
