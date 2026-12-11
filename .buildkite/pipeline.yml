@@ -261,7 +261,9 @@ steps:
             tests/speculative_training/test_weight_source_metadata.py \
             tests/speculative_training/test_precision.py \
             tests/speculative_training/test_dspark_checkpoint_geometry.py; do
+            echo "=== running $${test_file} ==="
             python -m pytest "$$test_file"
+            echo "=== done $${test_file} ==="
           done
         '
 
