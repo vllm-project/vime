@@ -2,9 +2,12 @@ import logging
 
 import ray
 
-from vime.utils.accelerator import get_accelerator
+from vime.utils.accelerator import is_npu_available
 
-if get_accelerator().device_type == "npu":
+# Probe without selecting an accelerator: importing train.py must stay safe on a
+# CPU-only host (the CPU test suite loads this module), where get_accelerator()
+# raises because no backend can be selected.
+if is_npu_available():
     import vime.backends.megatron_utils  # noqa: F401
 
 from vime.data.checkpoint import save_checkpoint
