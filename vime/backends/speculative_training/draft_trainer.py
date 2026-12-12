@@ -19,6 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 from vime.platforms import current_platform
 from vime.utils.misc import load_function
 
+from .backends.dflash2 import collate_dflash2_samples, compute_dflash2_loss, dflash2_trainer_kwargs
 from .backends.dspark import (
     collate_dspark_samples,
     compute_dspark_loss,
@@ -55,23 +56,35 @@ def _publish_dtype(name: str) -> torch.dtype:
     }[name]
 
 
-def _dspark_training_only_tensor(name: str) -> bool:
-    """Return whether a Speculators tensor has no vLLM DSpark counterpart."""
+_TRAINING_ONLY_PARTS = {"verifier_lm_head", "verifier_norm", "t2d", "d2t"}
+_TARGET_SHARED_PARTS = {"embed_tokens", "lm_head"}
 
-    parts = name.split(".")
-    return "verifier_lm_head" in parts or "verifier_norm" in parts or "t2d" in parts
+
+def _training_only_tensor(name: str, algorithm: str) -> bool:
+    """Return whether a Speculators tensor has no vLLM draft counterpart."""
+
+    parts = set(name.split("."))
+    if parts & _TRAINING_ONLY_PARTS:
+        return True
+    # DFlash2 shares the Target embedding and LM head inside every engine, so
+    # publishing them would overwrite the Target's own weights.
+    return algorithm == "dflash2" and bool(parts & _TARGET_SHARED_PARTS)
+
+
+def _publish_tensor_sort_key(name: str) -> int:
+    return 0 if ".self_attn." in name else 1
 
 
 def _load_draft_model(args: Namespace, device: torch.device) -> torch.nn.Module:
     factory_path = getattr(args, "draft_model_factory_path", None)
     algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
-    builtin_factory = not factory_path and algorithm in ("eagle3", "dspark")
+    builtin_factory = not factory_path and algorithm in ("eagle3", "dspark", "dflash2")
     if builtin_factory:
-        factory_path = (
-            "vime.backends.speculative_training.factories.speculators_eagle3.build_model"
-            if algorithm == "eagle3"
-            else "vime.backends.speculative_training.factories.speculators_dspark.build_model"
-        )
+        factory_path = {
+            "eagle3": "vime.backends.speculative_training.factories.speculators_eagle3.build_model",
+            "dspark": "vime.backends.speculative_training.factories.speculators_dspark.build_model",
+            "dflash2": "vime.backends.speculative_training.factories.speculators_dflash2.build_model",
+        }[algorithm]
     if factory_path:
         model = load_function(factory_path)(args, device)
     else:
@@ -93,7 +106,7 @@ def _load_draft_model(args: Namespace, device: torch.device) -> torch.nn.Module:
     signature = inspect.signature(model.forward)
     accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
     required = {"input_ids", "hidden_states", "loss_mask"}
-    if algorithm in ("dspark", "eagle3"):
+    if algorithm in ("dspark", "eagle3", "dflash2"):
         required.update({"verifier_last_hidden_states", "document_ids"})
     missing = required - set(signature.parameters)
     if missing and not accepts_kwargs:
@@ -278,6 +291,8 @@ class ExternalDraftTrainer:
                 )
         if self.algorithm == "dspark":
             self.algorithm_train_kwargs = dspark_trainer_kwargs(raw_model, args)
+        elif self.algorithm == "dflash2":
+            self.algorithm_train_kwargs = dflash2_trainer_kwargs(raw_model, args)
         elif self.algorithm == "eagle3":
             self.algorithm_train_kwargs = eagle3_trainer_kwargs(raw_model, args)
         else:
@@ -387,9 +402,13 @@ class ExternalDraftTrainer:
         accept_len_sum = 0.0
         accept_len_total = 0.0
         loss_metric_names: tuple[str, ...] = ()
-        if self.algorithm == "dspark":
+        if self.algorithm in ("dspark", "dflash2"):
             loss_config = self.algorithm_train_kwargs.get("loss_config", {})
-            loss_metric_names = tuple(sorted(f"{name}_loss" for name in loss_config)) + ("confidence_loss",)
+            loss_metric_names = tuple(sorted(f"{name}_loss" for name in loss_config))
+            if self.algorithm == "dspark":
+                loss_metric_names += ("confidence_loss",)
+            else:
+                loss_metric_names += ("unary_loss", "selector_loss")
         loss_metric_sums = dict.fromkeys(loss_metric_names, 0.0)
         loss_metric_totals = dict.fromkeys(loss_metric_names, 0.0)
         grad_norm_sum = 0.0
@@ -404,6 +423,12 @@ class ExternalDraftTrainer:
                     self.device,
                     block_size=int(self.args.draft_dspark_block_size),
                 )
+            elif self.algorithm == "dflash2":
+                batch = collate_dflash2_samples(
+                    samples,
+                    self.device,
+                    block_size=int(self.args.draft_dflash2_block_size),
+                )
             else:
                 batch = collate_eagle3_samples(
                     samples,
@@ -414,6 +439,8 @@ class ExternalDraftTrainer:
             with torch.autocast(device_type=self.device_type, dtype=torch.bfloat16):
                 if self.algorithm == "dspark":
                     loss, metrics = compute_dspark_loss(self.model, batch, self.algorithm_train_kwargs)
+                elif self.algorithm == "dflash2":
+                    loss, metrics = compute_dflash2_loss(self.model, batch, self.algorithm_train_kwargs)
                 else:
                     loss, metrics = compute_eagle3_loss(self.model, batch, self.algorithm_train_kwargs)
 
@@ -551,7 +578,7 @@ class ExternalDraftTrainer:
                 # vLLM's Eagle3LlamaForCausalLM names the draft decoder layer
                 # "midlayer.*"; publish in the checkpoint's own layout.
                 name = "midlayer." + name[len("layers.0.") :]
-            if self.algorithm == "dspark" and _dspark_training_only_tensor(name):
+            if self.algorithm in ("dspark", "dflash2") and _training_only_tensor(name, self.algorithm):
                 continue
             parts = name.split(".")
             if not tensor.is_floating_point():
@@ -563,18 +590,18 @@ class ExternalDraftTrainer:
             normalized_tensors.append((name, tensor.detach().to(device="cpu", dtype=tensor_dtype).contiguous()))
         if not normalized_tensors:
             raise RuntimeError("Draft publication snapshot is empty")
-        if self.algorithm == "dspark":
+        if self.algorithm in ("dspark", "dflash2"):
             # vllm-ascend's packed broadcast chunks the payload at 1 GiB and
-            # invokes the engine's load_weights once per chunk; the Qwen3DSpark
-            # load_weights rebuilds the fused KV buffers by cat-ing every
-            # layer's qkv weights at the end of each call. Layers whose tensors
-            # have not been broadcast yet are still on the meta device, so a
-            # chunk boundary that materializes only part of the layers makes
-            # that cat fail on mixed npu/meta devices. The self_attn tensors of
-            # all layers (~53 MB per layer) fit in the first chunk, so putting
-            # them first materializes every layer's qkv before the first
-            # rebuild; later chunks contain no self_attn tensors and are safe.
-            normalized_tensors.sort(key=lambda item: 0 if ".self_attn." in item[0] else 1)
+            # invokes the engine's load_weights once per chunk; both the DSpark
+            # and DFlash load_weights rebuild the fused KV buffers by cat-ing
+            # every layer's qkv weights at the end of each call. Layers whose
+            # tensors have not been broadcast yet are still on the meta device,
+            # so a chunk boundary that materializes only part of the layers
+            # makes that cat fail on mixed npu/meta devices. The self_attn
+            # tensors of all layers fit in the first chunk, so putting them
+            # first materializes every layer's qkv before the first rebuild;
+            # later chunks contain no self_attn tensors and are safe.
+            normalized_tensors.sort(key=lambda item: _publish_tensor_sort_key(item[0]))
         return {
             "named_tensors": normalized_tensors,
             "draft_version": str(self.draft_version),
