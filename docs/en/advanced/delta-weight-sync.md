@@ -45,11 +45,12 @@ adding a model layout.
 --update-weight-delta-batch-gather 32
 ```
 
-Use `VIME_ACCELERATOR=cuda` or `VIME_ACCELERATOR=npu` to select explicitly, or
-let Accelerator auto-detect the runtime. The explicit aliases `sparse_nccl` (GPU)
-and `sparse_hccl` (NPU, retained for existing launchers) are also supported. An
-alias for another backend is rejected before communication starts. Other
-accelerators must implement both sparse backend and trainer-init-info hooks.
+Use `sparse` on both platforms. Accelerator selects the vLLM backend and the
+matching trainer init info. Set `VIME_ACCELERATOR=cuda` or `VIME_ACCELERATOR=npu`
+to select the platform explicitly, or let Accelerator detect it.
+For compatibility, the CLI accepts `sparse_nccl` on GPU and `sparse_hccl` on NPU.
+It checks the platform and converts the name to `sparse` before training starts.
+
 The installed vLLM must provide `SparseNCCLTrainerInitInfo`,
 `SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`, and the sparse
 checkpoint loader; NPU additionally requires the corresponding vLLM-Ascend engine.

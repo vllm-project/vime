@@ -26,6 +26,7 @@ from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
 from vime.utils.model_config import vllm_model_config_overrides
+from vime.utils.weight_sync import normalize_weight_transport
 
 logger = logging.getLogger(__name__)
 
@@ -811,8 +812,8 @@ def _compute_server_args(
         kwargs["max_model_len"] = args.rollout_max_context_len
 
     transport = "ipc" if args.colocate else "distributed"
-    if getattr(args, "update_weight_transport", None) in {"sparse", "sparse_nccl", "sparse_hccl"}:
-        transport = args.update_weight_transport
+    if normalize_weight_transport(getattr(args, "update_weight_transport", "nccl")) == "sparse":
+        transport = "sparse"
     kwargs["weight_transfer_config"] = {"backend": accelerator.weight_transfer_backend(transport)}
 
     if worker_type == "encoder":

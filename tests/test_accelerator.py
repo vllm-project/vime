@@ -571,21 +571,13 @@ def test_function_factory_requires_runtime_selection_before_describing_backend(m
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "platform,transport,backend",
-    [
-        ("cuda", "sparse", "sparse_nccl"),
-        ("cuda", "sparse_nccl", "sparse_nccl"),
-        ("npu", "sparse", "sparse_hccl"),
-        ("npu", "sparse_hccl", "sparse_hccl"),
-    ],
-)
-def test_sparse_transport_description_is_lazy(monkeypatch, no_local_backend, platform, transport, backend):
+@pytest.mark.parametrize("platform,backend", [("cuda", "sparse_nccl"), ("npu", "sparse_hccl")])
+def test_sparse_transport_description_is_lazy(monkeypatch, no_local_backend, platform, backend):
     cls = accelerator.CUDAAccelerator if platform == "cuda" else accelerator.NPUAccelerator
     accelerator.register_accelerator(platform, cls, lambda: False)
     monkeypatch.setenv("VIME_ACCELERATOR", platform)
-    assert accelerator.weight_transfer_backend(transport) == backend
-    assert "sparse" in cls.weight_transfer_init_info_qualname(transport).lower()
+    assert accelerator.weight_transfer_backend("sparse") == backend
+    assert backend in cls.weight_transfer_init_info_qualname("sparse")
     assert accelerator._ACCELERATOR is None
 
 
@@ -620,8 +612,9 @@ def test_sparse_npu_init_registers_vendor_engines_before_construction(monkeypatc
 
     module.SparseHCCLTrainerInitInfo = init_info
     monkeypatch.setitem(sys.modules, module.__name__, module)
-    result = weight_transfer.sparse_hccl_trainer_init_info(
-        master_address="localhost", master_port=1234, world_size=3, rank=0
+    monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+    result = accelerator.weight_transfer_init_info(
+        "sparse", master_address="localhost", master_port=1234, world_size=3, rank=0
     )
     assert result.backend == "sparse_hccl" and result.world_size == 3
     assert events == ["plugins", "init"]

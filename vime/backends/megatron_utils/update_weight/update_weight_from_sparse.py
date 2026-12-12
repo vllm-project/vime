@@ -116,6 +116,8 @@ class _SparseFlushBucket:
 class UpdateWeightFromSparse:
     """Full-coordinate seed and sparse deltas using the same public engine API."""
 
+    requires_live_weights = True
+
     def __init__(
         self,
         args: Namespace,
@@ -198,7 +200,7 @@ class UpdateWeightFromSparse:
         master_address, master_port = rendezvous[0]
         if dist.get_rank() == 0:
             init_info = accelerator.weight_transfer_init_info(
-                getattr(self.args, "update_weight_transport", "sparse"),
+                "sparse",
                 master_address=master_address,
                 master_port=master_port,
                 world_size=sum(gpu_counts) + 1,

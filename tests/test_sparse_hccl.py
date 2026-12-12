@@ -483,17 +483,8 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "mode,transport,release",
-    [
-        ("delta", "sparse", None),
-        ("delta", "sparse_nccl", "suspend"),
-        ("delta", "sparse_hccl", None),
-        ("delta", "sparse_hccl", "suspend"),
-        ("full", "nccl", "disconnect"),
-    ],
-)
-def test_actor_offload_sleep_wake_order(monkeypatch, mode, transport, release):
+@pytest.mark.parametrize("release", [None, "suspend", "disconnect"])
+def test_actor_offload_sleep_wake_order(monkeypatch, release):
     module = importlib.import_module("vime.backends.megatron_utils.actor")
     events = []
     for name in ("clear_memory", "print_memory", "reset_cuda_stack_size"):
@@ -511,20 +502,14 @@ def test_actor_offload_sleep_wake_order(monkeypatch, mode, transport, release):
     monkeypatch.setattr(module.mpu, "get_pipeline_model_parallel_world_size", lambda: 4)
     monkeypatch.setattr(module.accelerator, "current_device", lambda: 0)
     monkeypatch.setattr(module.dist, "barrier", lambda **kw: events.append("barrier"))
+    updater = SimpleNamespace(disconnect_rollout_engines=lambda: events.append("disconnect"))
+    if release != "disconnect":
+        updater.suspend_rollout_engines = lambda: events.append("suspend")
     actor = SimpleNamespace(
-        args=SimpleNamespace(
-            offload_train=True,
-            use_critic=release is not None,
-            colocate=False,
-            update_weight_mode=mode,
-            update_weight_transport=transport,
-        ),
+        args=SimpleNamespace(offload_train=True, use_critic=release is not None, colocate=False),
         role="actor",
         _switch_model=lambda name: events.append(name),
-        weight_updater=SimpleNamespace(
-            suspend_rollout_engines=lambda: events.append("suspend"),
-            disconnect_rollout_engines=lambda: events.append("disconnect"),
-        ),
+        weight_updater=updater,
     )
     module.MegatronTrainRayActor.sleep.__wrapped__(actor)
     module.MegatronTrainRayActor.wake_up.__wrapped__(actor)
@@ -1588,8 +1573,6 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     args.use_critic = False
     args.colocate = False
     args.dspark_enabled = False
-    args.update_weight_mode = "delta"
-    args.update_weight_transport = "sparse"
     actor.rollout_manager = SimpleNamespace(
         get_updatable_engines_and_lock=SimpleNamespace(remote=lambda: ([object()], None, 0, [1], [0], [{}]))
     )
@@ -1601,7 +1584,7 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
             raise RuntimeError("sparse update failed")
         sent.append(live.detach().clone())
 
-    actor.weight_updater = SimpleNamespace(update_weights=send)
+    actor.weight_updater = SimpleNamespace(update_weights=send, requires_live_weights=True)
 
     def wake():
         events.append("wake")

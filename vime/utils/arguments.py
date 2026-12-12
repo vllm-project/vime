@@ -13,8 +13,16 @@ from vime.backends.vllm_utils.arguments import vllm_parse_args
 from vime.backends.vllm_utils.external import apply_external_engine_info_to_args
 from vime.observability.logging_utils import configure_logger
 from vime.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
+from vime.utils.weight_sync import normalize_weight_transport, validate_weight_transport
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_weight_transport(value: str) -> str:
+    try:
+        return normalize_weight_transport(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def reset_arg(parser, name, **kwargs):
@@ -159,7 +167,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument(
                 "--update-weight-transport",
-                choices=["nccl", "disk", "sparse", "sparse_nccl", "sparse_hccl"],
+                type=_parse_weight_transport,
+                choices=["nccl", "disk", "sparse"],
                 default="nccl",
                 help=(
                     "Carrier for weight sync. In full mode, 'nccl' broadcasts chunks and "
@@ -2383,6 +2392,7 @@ def vime_validate_args(args):
     if args.only_train_params_name_list and args.freeze_params_name_list:
         raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")
 
+    args.update_weight_transport = validate_weight_transport(args)
     # disk-backed sync (full or delta) writes on the trainer and reads on the engines: needs a shared dir
     if args.update_weight_transport == "disk" and not args.update_weight_disk_dir:
         raise ValueError(
@@ -2398,26 +2408,7 @@ def vime_validate_args(args):
             args.save_interval = 1
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
             raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
-    if args.update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
-        from vime.utils import accelerator
-
-        accelerator.weight_transfer_backend(args.update_weight_transport)
-        if args.update_weight_mode != "delta" or args.colocate:
-            raise ValueError("Sparse transport requires --update-weight-mode=delta without --colocate.")
-        if args.use_critic:
-            raise ValueError("Sparse transport does not support critic training (--advantage-estimator ppo).")
     if args.update_weight_mode == "delta":
-        if args.update_weight_transport not in {"disk", "sparse", "sparse_nccl", "sparse_hccl"}:
-            raise ValueError(
-                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse (sparse_nccl/sparse_hccl aliases), "
-                f"got {args.update_weight_transport!r}."
-            )
-        if args.colocate:
-            raise ValueError(
-                "--update-weight-mode=delta is not supported with --colocate. Colocate transfers "
-                "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
-                "(snapshot + diff + encode) is pure overhead."
-            )
         if args.update_weight_transport == "disk" and not args.update_weight_local_checkpoint_dir:
             raise ValueError(
                 "--update-weight-mode=delta requires --update-weight-local-checkpoint-dir "

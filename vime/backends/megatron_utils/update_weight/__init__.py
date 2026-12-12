@@ -6,6 +6,8 @@ from typing import Any
 
 import torch
 
+from vime.utils.weight_sync import validate_weight_transport
+
 
 def create_weight_updater(
     args: Namespace,
@@ -16,33 +18,19 @@ def create_weight_updater(
     quantization_config: dict[str, Any] | None,
 ):
     """Select and construct the weight updater for the configured transport."""
-    update_weight_mode = args.update_weight_mode
-    update_weight_transport = args.update_weight_transport
+    transport = validate_weight_transport(args)
 
-    if update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
-        from vime.utils import accelerator
+    if transport == "sparse":
+        if quantization_config is not None:
+            raise NotImplementedError("Sparse transport requires unquantized rollout weights")
+        from .update_weight_from_sparse import UpdateWeightFromSparse
 
-        if update_weight_mode != "delta" or args.colocate:
-            raise ValueError("Sparse transport requires delta mode without colocate")
-        accelerator.weight_transfer_backend(args.update_weight_transport)
+        update_weight_cls = UpdateWeightFromSparse
+    elif transport == "disk" and args.update_weight_mode == "delta":
+        from .update_weight_from_disk_delta import UpdateWeightFromDiskDelta
 
-    if update_weight_mode == "delta":
-        assert not args.colocate, "--update-weight-mode=delta is not supported with --colocate"
-        if update_weight_transport == "disk":
-            from .update_weight_from_disk_delta import UpdateWeightFromDiskDelta
-
-            update_weight_cls = UpdateWeightFromDiskDelta
-        elif update_weight_transport in {"sparse", "sparse_nccl", "sparse_hccl"}:
-            if quantization_config:
-                raise NotImplementedError("Sparse transport requires unquantized rollout weights")
-            from .update_weight_from_sparse import UpdateWeightFromSparse
-
-            update_weight_cls = UpdateWeightFromSparse
-        else:
-            raise ValueError(
-                "--update-weight-mode=delta requires --update-weight-transport=disk or sparse (sparse_nccl/sparse_hccl aliases)"
-            )
-    elif update_weight_transport == "disk":
+        update_weight_cls = UpdateWeightFromDiskDelta
+    elif transport == "disk":
         from .update_weight_from_disk import UpdateWeightFromDisk
 
         update_weight_cls = UpdateWeightFromDisk
@@ -51,10 +39,9 @@ def create_weight_updater(
 
         update_weight_cls = UpdateWeightFromTensor
     else:
-        assert update_weight_mode == "full"
         assert (
-            update_weight_transport == "nccl"
-        ), f"unsupported weight sync mode/transport: {update_weight_mode!r}/{update_weight_transport!r}"
+            args.update_weight_mode == "full" and transport == "nccl"
+        ), f"unsupported weight sync mode/transport: {args.update_weight_mode!r}/{transport!r}"
         from .update_weight_from_distributed import UpdateWeightFromDistributed
 
         update_weight_cls = UpdateWeightFromDistributed

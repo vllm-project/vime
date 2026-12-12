@@ -98,7 +98,7 @@ VLLM_ARGS=(
 
 UPDATE_WEIGHT_ARGS=(
    --update-weight-mode delta
-   --update-weight-transport sparse_hccl
+   --update-weight-transport sparse
 )
 
 MISC_ARGS=(

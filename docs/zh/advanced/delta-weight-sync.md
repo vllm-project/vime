@@ -32,9 +32,10 @@ VIME 将权重导出为 HF checkpoint
 --update-weight-delta-batch-gather 32
 ```
 
-可用 `VIME_ACCELERATOR=cuda` 或 `VIME_ACCELERATOR=npu` 显式选择平台，也可由 Accelerator 自动探测。
-支持显式别名 `sparse_nccl`（GPU）和 `sparse_hccl`（NPU，兼容原有启动脚本）；
-跨平台误用别名会在通信初始化前报错。其他 Accelerator 需实现 sparse 后端和 trainer-init-info 两个 hook。
+两个平台都使用 `sparse`。Accelerator 自动探测平台，也可以通过 `VIME_ACCELERATOR=cuda`
+或 `VIME_ACCELERATOR=npu` 显式指定。旧脚本仍可在 GPU 上传入 `sparse_nccl`，在 NPU 上传入
+`sparse_hccl`。CLI 会检查名称是否匹配当前平台，匹配后统一转换为 `sparse`。
+
 vLLM 依赖需包含 `SparseNCCLTrainerInitInfo`、`SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`
 及 sparse checkpoint loader；NPU 还需对应的 vLLM-Ascend 引擎。
 

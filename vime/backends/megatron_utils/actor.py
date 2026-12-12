@@ -188,11 +188,7 @@ class MegatronTrainRayActor(TrainRayActor):
             and not self.args.colocate
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
-            if self.args.update_weight_mode == "delta" and self.args.update_weight_transport in {
-                "sparse",
-                "sparse_nccl",
-                "sparse_hccl",
-            }:
+            if hasattr(self.weight_updater, "suspend_rollout_engines"):
                 self.weight_updater.suspend_rollout_engines()
             else:
                 self.weight_updater.disconnect_rollout_engines()
@@ -658,24 +654,17 @@ class MegatronTrainRayActor(TrainRayActor):
                 logger.info("No updatable vLLM engines are running; skip weight update.")
             return
 
-        sparse_update = self.args.update_weight_mode == "delta" and self.args.update_weight_transport in {
-            "sparse",
-            "sparse_nccl",
-            "sparse_hccl",
-        }
-        sparse_live_weights = self.args.offload_train and sparse_update
-        # Sparse conversion reads live model shards rather than the CPU backup
-        # used by full export. Resume model allocations before probing/diffing,
-        # then restore the offloaded state after the synchronous update.
-        if reconnect_rollout_engines or sparse_live_weights:
+        # Updaters that read live shards need model allocations back before export.
+        requires_live_weights = getattr(self.weight_updater, "requires_live_weights", False)
+        wake_actor = reconnect_rollout_engines or (self.args.offload_train and requires_live_weights)
+        if wake_actor:
             self.wake_up()
         elif self.args.offload_train:
             reload_process_groups()
 
         try:
-            # Sparse export reads the live model, which may still hold ref/teacher weights.
-            # Preserve live actor updates; restore the backup only when switching roles.
-            if sparse_update and self._active_model_tag != "actor":
+            # The active actor can be newer than its backup. Only restore when switching roles.
+            if requires_live_weights and self._active_model_tag != "actor":
                 self._switch_model("actor")
 
             if num_new_engines > 0 or reconnect_rollout_engines:
@@ -703,7 +692,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 self.weight_updater.update_weights()
                 print_memory("after update_weights")
         finally:
-            if reconnect_rollout_engines or sparse_live_weights:
+            if wake_actor:
                 self.sleep()
             elif self.args.offload_train:
                 destroy_process_groups()

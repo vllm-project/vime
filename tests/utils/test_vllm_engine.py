@@ -604,20 +604,12 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "platform,transport,backend",
-    [
-        ("cuda", "sparse", "sparse_nccl"),
-        ("cuda", "sparse_nccl", "sparse_nccl"),
-        ("npu", "sparse", "sparse_hccl"),
-        ("npu", "sparse_hccl", "sparse_hccl"),
-    ],
-)
-def test_compute_server_args_selects_sparse_receiver(vllm_args, monkeypatch, platform, transport, backend):
+@pytest.mark.parametrize("platform,backend", [("cuda", "sparse_nccl"), ("npu", "sparse_hccl")])
+def test_compute_server_args_selects_sparse_receiver(vllm_args, monkeypatch, platform, backend):
     monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
     monkeypatch.setenv("VIME_ACCELERATOR", platform)
     vllm_args.update_weight_mode = "delta"
-    vllm_args.update_weight_transport = transport
+    vllm_args.update_weight_transport = "sparse"
     server_args, check_fields = mod._compute_server_args(
         vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000
     )

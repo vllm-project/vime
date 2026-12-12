@@ -79,7 +79,7 @@ class NPUAccelerator(TorchAccelerator):
 
     @classmethod
     def weight_transfer_backend(cls, transport: str) -> str:
-        names = {"ipc": "npu_ipc", "distributed": "hccl", "sparse": "sparse_hccl", "sparse_hccl": "sparse_hccl"}
+        names = {"ipc": "npu_ipc", "distributed": "hccl", "sparse": "sparse_hccl"}
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
         return names[transport]
@@ -90,7 +90,6 @@ class NPUAccelerator(TorchAccelerator):
             "ipc": "vime_plugins.ascend.weight_transfer.npu_ipc_trainer_init_info",
             "distributed": "vime_plugins.ascend.weight_transfer.hccl_trainer_init_info",
             "sparse": "vime_plugins.ascend.weight_transfer.sparse_hccl_trainer_init_info",
-            "sparse_hccl": "vime_plugins.ascend.weight_transfer.sparse_hccl_trainer_init_info",
         }
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")

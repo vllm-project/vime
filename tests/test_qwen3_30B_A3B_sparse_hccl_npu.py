@@ -149,7 +149,7 @@ def execute(*, offload_train=False):
         """--vllm-additional-config '{"weight_nz_mode":0}' """
     )
 
-    update_weight_args = "--update-weight-mode delta --update-weight-transport sparse_hccl --update-weight-delta-batch-diff 32 --update-weight-delta-batch-gather 32 "
+    update_weight_args = "--update-weight-mode delta --update-weight-transport sparse --update-weight-delta-batch-diff 32 --update-weight-delta-batch-gather 32 "
 
     model_args = "--attention-dropout 0.0 --hidden-dropout 0.0 --accumulate-allreduce-grads-in-fp32 --attention-softmax-in-fp32 --attention-backend flash --use-flash-attn --no-gradient-accumulation-fusion "
 
@@ -658,7 +658,7 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
         assert "ray start --head" in commands[0]
     assert "-- python3 tests/test_qwen3_30B_A3B_sparse_hccl_npu.py --e2e-worker " in commands[-1]
     assert "-- python3 train.py " not in commands[-1]
-    assert "--update-weight-transport sparse_hccl" in commands[-1]
+    assert "--update-weight-transport sparse " in commands[-1]
     assert "SPARSE_HCCL_RESULT_DIR" in commands[-1]
     runtime_env = next(arg for arg in shlex.split(commands[-1]) if arg.startswith("--runtime-env-json="))
     assert json.loads(runtime_env.split("=", 1)[1])["env_vars"]["CUDA_DEVICE_MAX_CONNECTIONS"] == "1"
