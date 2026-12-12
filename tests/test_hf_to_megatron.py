@@ -550,6 +550,7 @@ def test_loader_scope_stays_explicit():
         "qwen3_next",
         "qwen3_omni_moe",
         "qwen3_vl",
+        "qwen4_exp",
     }
 
 

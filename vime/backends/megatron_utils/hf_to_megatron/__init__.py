@@ -10,6 +10,7 @@ from .nemotron_h import nemotron_h_hf_tensor
 from .nemotron_h_vl import nemotron_h_vl_hf_tensor
 from .qwen import mimo_hf_tensor, minimax_m2_hf_tensor, qwen_hf_tensor, qwen_moe_hf_tensor
 from .qwen3_5 import qwen3_5_hf_tensor
+from .qwen3_8_next import qwen3_8_next_hf_tensor
 from .qwen3_next import qwen3_next_hf_tensor
 from .qwen3_omni import qwen3_omni_hf_tensor
 from .qwen3_vl import qwen3_vl_hf_tensor
@@ -33,25 +34,36 @@ _LOADERS = {
     "qwen3": qwen_hf_tensor,
     "qwen3_5": qwen3_5_hf_tensor,
     "qwen3_5_moe": qwen3_5_hf_tensor,
+    "qwen4_exp": qwen3_8_next_hf_tensor,
     "qwen3_moe": qwen_moe_hf_tensor,
     "qwen3_next": qwen3_next_hf_tensor,
     "qwen3_omni_moe": qwen3_omni_hf_tensor,
     "qwen3_vl": qwen3_vl_hf_tensor,
 }
 
-# Source HF weight key prefixes that the model's Megatron spec does NOT build,
-# and which must therefore be copied verbatim from the source checkpoint into
-# the saved checkpoint. Matched with str.startswith. Mirrors Megatron-Bridge's
-# per-bridge _HF_PASSTHROUGH_PREFIXES.
+# Source HF weight key prefixes that the Megatron spec does not build; they are
+# copied verbatim from the source checkpoint into the saved one. Keys are the
+# top-level model_type of the HF config; matched with str.startswith.
 _PASSTHROUGH_PREFIXES: dict[str, tuple[str, ...]] = {
     "qwen3_5": ("model.visual.", "mtp."),
     "qwen3_5_moe": ("model.visual.", "mtp."),
+    "qwen4_exp": ("model.visual.", "mtp."),
 }
 
 
 def _get_passthrough_prefixes(config) -> tuple[str, ...]:
-    """Return the source HF weight key prefixes the spec does not build."""
-    return _PASSTHROUGH_PREFIXES.get(config.model_type, ())
+    """Return the source HF weight key prefixes the spec does not build.
+
+    Also appends one ``model.language_model.layers.{id-1}.ple.ple_embedding.``
+    prefix per ``ple_layer_ids`` entry (1-based, text_config or top level): the
+    PLE n-gram table is a frozen non-state_dict asset whose hosting layer id
+    changes across trimmed checkpoints, so it is derived from the config.
+    """
+    prefixes = list(_PASSTHROUGH_PREFIXES.get(config.model_type, ()))
+    text = getattr(config, "text_config", config)
+    for layer_id in getattr(text, "ple_layer_ids", None) or []:
+        prefixes.append(f"model.language_model.layers.{layer_id - 1}.ple.ple_embedding.")
+    return tuple(prefixes)
 
 
 def supports_hf_weight_loading(path: str | Path) -> bool:
