@@ -55,11 +55,11 @@ def load_draft_checkpoint_config(args: Namespace) -> dict:
     if _looks_like_local_path(model_id, local_path):
         if not local_path.exists():
             raise ValueError(
-                f"DSpark checkpoint path {model_id!r} does not exist on the VIME driver. "
+                f"Draft checkpoint path {model_id!r} does not exist on the VIME driver. "
                 "Mount the checkpoint at the same path used by the rollout workers, or use a Hugging Face model ID."
             )
         if not local_path.is_dir():
-            raise ValueError(f"DSpark checkpoint path {model_id!r} must be a directory")
+            raise ValueError(f"Draft checkpoint path {model_id!r} must be a directory")
         config_path = local_path / "config.json"
         if not config_path.is_file():
             raise ValueError(f"DSpark checkpoint directory {model_id!r} does not contain config.json")
@@ -67,7 +67,7 @@ def load_draft_checkpoint_config(args: Namespace) -> dict:
             with config_path.open(encoding="utf-8") as handle:
                 value = json.load(handle)
         except (OSError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Unable to read DSpark checkpoint config {config_path}") from exc
+            raise ValueError(f"Unable to read Draft checkpoint config {config_path}") from exc
     else:
         try:
             from transformers import PretrainedConfig
@@ -75,7 +75,7 @@ def load_draft_checkpoint_config(args: Namespace) -> dict:
             value, _ = PretrainedConfig.get_config_dict(model_id)
         except Exception as exc:
             raise ValueError(
-                f"Unable to load config.json for DSpark checkpoint {model_id!r}. "
+                f"Unable to load config.json for Draft checkpoint {model_id!r}. "
                 "If this is a local checkpoint, pass an existing path visible to the VIME driver."
             ) from exc
     if not isinstance(value, dict):
@@ -85,7 +85,7 @@ def load_draft_checkpoint_config(args: Namespace) -> dict:
 
 
 def _draft_config_value(config: dict, keys: Sequence[str]) -> object | None:
-    """Read a DSpark field across Speculators and vLLM checkpoint schemas."""
+    """Read a Draft field across Speculators and vLLM checkpoint schemas."""
 
     for key in keys:
         if config.get(key) is not None:
@@ -133,7 +133,7 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
     num_layers = int(getattr(args, "num_layers", 0) or 0)
     algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
     if explicit is None:
-        if algorithm == "dspark":
+        if algorithm in ("dspark", "dflash2"):
             draft_config = load_draft_checkpoint_config(args)
             explicit = parse_int_list(_draft_config_value(draft_config, _DRAFT_CAPTURE_LAYER_ID_KEYS))
             if explicit is None:
@@ -188,6 +188,21 @@ def resolve_dspark_block_size(args: Namespace) -> int:
     return value
 
 
+def resolve_dflash2_block_size(args: Namespace) -> int:
+    value = getattr(args, "draft_dflash2_block_size", None)
+    if value is None:
+        value = _draft_config_value(load_draft_checkpoint_config(args), ("block_size",))
+    if value is None:
+        raise ValueError(
+            f"DFlash2 checkpoint {args.draft_model_path!r} config.json does not define block_size; "
+            "pass --draft-dflash2-block-size explicitly"
+        )
+    value = int(value)
+    if value < 2:
+        raise ValueError("DFlash2 block size must be at least 2")
+    return value
+
+
 def should_run_draft_interval(rollout_id: int, interval: int | None) -> bool:
     if interval is None or int(interval) <= 0:
         return False
@@ -234,8 +249,8 @@ def validate_external_draft_args(args: Namespace) -> None:
         return
 
     algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
-    if algorithm not in {"eagle3", "dspark"}:
-        raise ValueError("External Draft training supports --draft-algorithm=eagle3 or dspark")
+    if algorithm not in {"eagle3", "dspark", "dflash2"}:
+        raise ValueError("External Draft training supports --draft-algorithm=eagle3, dspark, or dflash2")
     if not getattr(args, "draft_model_path", None):
         raise ValueError("--enable-external-draft-training requires --draft-model-path")
     if not (getattr(args, "draft_target_embedding_path", None) or getattr(args, "hf_checkpoint", None)):
@@ -274,9 +289,9 @@ def validate_external_draft_args(args: Namespace) -> None:
     if not spec_config:
         raise ValueError("External Draft training requires --vllm-speculative-config")
     method = str(spec_config.get("method", "")).strip().lower()
-    expected_methods = {"eagle", "eagle3"} if algorithm == "eagle3" else {"dspark"}
+    expected_methods = {"eagle3": {"eagle", "eagle3"}, "dspark": {"dspark"}, "dflash2": {"dflash"}}[algorithm]
     if method not in expected_methods:
-        expected = "'eagle' or 'eagle3'" if algorithm == "eagle3" else "'dspark'"
+        expected = ", ".join(sorted(expected_methods))
         raise ValueError(f"External {algorithm} training requires vLLM speculative method {expected}")
     configured_model = spec_config.get("model")
     if configured_model and str(configured_model) != str(args.draft_model_path):
@@ -303,6 +318,10 @@ def validate_external_draft_args(args: Namespace) -> None:
             )
     if algorithm == "dspark":
         args.draft_dspark_block_size = resolve_dspark_block_size(args)
+    elif algorithm == "dflash2":
+        args.draft_dflash2_block_size = resolve_dflash2_block_size(args)
+        if getattr(args, "draft_save_hf", None):
+            raise ValueError("--draft-save-hf is not supported for --draft-algorithm=dflash2")
     draft_save_hf = getattr(args, "draft_save_hf", None)
     if draft_save_hf:
         try:
@@ -321,8 +340,8 @@ def validate_external_draft_args(args: Namespace) -> None:
         "draft_batch_size_per_gpu",
         "draft_hidden_window_tokens",
     )
-    if algorithm == "dspark":
-        positive_names += ("draft_dspark_max_anchors",)
+    if algorithm in ("dspark", "dflash2"):
+        positive_names += (f"draft_{algorithm}_max_anchors",)
     for name in positive_names:
         if int(getattr(args, name, 0) or 0) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
