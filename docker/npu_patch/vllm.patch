@@ -7018,3 +7018,71 @@ diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/mo
          self._rope_is_neox = attn0.rotary_emb.is_neox_style
          # Validation that RoPE params are the same across all layers
          for attn in layers_attn[1:]:
+diff --git a/vllm/models/qwen4_exp/amd/mtp.py b/vllm/models/qwen4_exp/amd/mtp.py
+index e9d68d9..f58f122 100644
+--- a/vllm/models/qwen4_exp/amd/mtp.py
++++ b/vllm/models/qwen4_exp/amd/mtp.py
+@@ -21,7 +21,12 @@ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+
+ from vllm.compilation.decorators import support_torch_compile
+-from vllm.config import VllmConfig, replace, set_current_vllm_config
++from vllm.config import (
++    AuxOutputConfig,
++    VllmConfig,
++    replace,
++    set_current_vllm_config,
++)
+ from vllm.distributed import get_pp_group
+ from vllm.model_executor.layers.fused_moe.utils import (
+     is_model_fused_shared_expert_compatible,
+@@ -157,6 +162,10 @@ def _make_draft_vllm_config(
+     draft_vllm_config = replace(
+         vllm_config,
+         model_config=speculative_config.draft_model_config,
++        # The drafter never captures aux outputs; an inherited enabled
++        # aux_output_config would fail the generate-runner check when the
++        # replacement re-validates the full VllmConfig.
++        aux_output_config=AuxOutputConfig(),
+     )
+     # VllmConfig post-init derives the target quant config, so restore the
+     # independently resolved draft quant config after replacement.
+@@ -483,3 +492,4 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+
+
+ __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
++
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index e9aa876..3e535ff 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -21,7 +21,12 @@ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+
+ from vllm import envs
+-from vllm.config import VllmConfig, replace, set_current_vllm_config
++from vllm.config import (
++    AuxOutputConfig,
++    VllmConfig,
++    replace,
++    set_current_vllm_config,
++)
+ from vllm.distributed import get_pp_group
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fused_moe.utils import (
+@@ -162,6 +167,10 @@ def _make_draft_vllm_config(
+     draft_vllm_config = replace(
+         vllm_config,
+         model_config=speculative_config.draft_model_config,
++        # The drafter never captures aux outputs; an inherited enabled
++        # aux_output_config would fail the generate-runner check when the
++        # replacement re-validates the full VllmConfig.
++        aux_output_config=AuxOutputConfig(),
+     )
+     # VllmConfig post-init derives the target quant config, so restore the
+     # independently resolved draft quant config after replacement.
+@@ -485,3 +494,4 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+
+
+ __all__ = ["Qwen4ExpMTP", "Qwen4ExpMultiTokenPredictor"]
++

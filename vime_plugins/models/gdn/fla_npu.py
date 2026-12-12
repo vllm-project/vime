@@ -31,9 +31,7 @@ Layout contract (matches the upstream example):
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
 import torch_npu  # noqa: F401  # registers the NPU backend; used by QwenStyleRMSNormGated
-
 from fla_npu.ops import ascendc as ascendc_ops
 from fla_npu.ops.ascendc import causal_conv1d_bwd as ascendc_causal_conv1d_bwd
 from fla_npu.ops.ascendc import causal_conv1d_fn as ascendc_causal_conv1d_fn
@@ -46,6 +44,7 @@ from fla_npu.ops.ascendc import prepare_wy_repr_bwd_da as ascendc_prepare_wy_rep
 from fla_npu.ops.ascendc import prepare_wy_repr_bwd_full as ascendc_prepare_wy_repr_bwd_full
 from fla_npu.ops.ascendc import recompute_w_u_fwd as ascendc_recompute_w_u_fwd
 from fla_npu.ops.triton import autocast_custom_bwd, autocast_custom_fwd, input_guard, l2norm_bwd, l2norm_fwd
+from transformers.activations import ACT2FN
 
 _disable_compile = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
 _DEFAULT_VARLEN_CHUNK_SIZES = (16, 32, 64, 128, 608 * 2)
@@ -713,8 +712,10 @@ class QwenStyleRMSNormGated(nn.Module):
     Mirrors the upstream ``fla`` constructor signature
     ``(hidden_size, eps, activation, device, dtype)`` so it is a drop-in
     replacement, but only ``hidden_size`` and ``eps`` affect the computation.
-    The gate activation is always SiLU, matching the Qwen3.5 reference path;
-    any other requested activation is rejected instead of silently ignored.
+    Named transformers activations are accepted like ``fla`` does: the
+    Qwen3.5/3.6 GDN gates with SiLU (``hidden_act``) while Qwen3.8-Next gates
+    with sigmoid (``output_gate_type``) with ``hidden_act`` staying silu;
+    anything else is rejected instead of silently ignored.
     """
 
     def __init__(
@@ -726,8 +727,12 @@ class QwenStyleRMSNormGated(nn.Module):
         dtype=None,
     ):
         super().__init__()
-        if activation not in (None, "", "silu", "swish"):
-            raise ValueError(f"QwenStyleRMSNormGated only supports silu, got {activation!r}.")
+        if activation in (None, "", "silu", "swish"):
+            self.gate_activation = F.silu
+        elif activation in ACT2FN:
+            self.gate_activation = ACT2FN[activation]
+        else:
+            raise ValueError(f"QwenStyleRMSNormGated does not support activation {activation!r}.")
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.variance_epsilon = eps
 
@@ -735,5 +740,5 @@ class QwenStyleRMSNormGated(nn.Module):
         weight = self.weight
         inp_dtype = hidden_states.dtype
         hidden_states = torch_npu.npu_rms_norm(hidden_states, weight, self.variance_epsilon)[0]
-        hidden_states = hidden_states * F.silu(gate.to(hidden_states.dtype))
+        hidden_states = hidden_states * self.gate_activation(gate.to(hidden_states.dtype))
         return hidden_states.to(inp_dtype)

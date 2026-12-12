@@ -147,6 +147,10 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.layer_idx = layer_idx
         self.activation = config.hidden_act
         self.act = ACT2FN[config.hidden_act]
+        # Qwen3.8-Next gates the output norm with sigmoid (output_gate_type)
+        # while hidden_act stays silu; Qwen3.5/3.6 have no output_gate_type and
+        # keep gating with hidden_act.
+        self.output_gate_activation = getattr(config, "output_gate_type", None) or config.hidden_act
         self.layer_norm_epsilon = config.rms_norm_eps
 
         # --- TP-sharding (tensor parallel) ---
@@ -225,6 +229,12 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.dt_bias.partition_stride = 1
 
         A = torch.empty(self.num_v_heads_local_tp).uniform_(0, 16)
+        # Qwen3.8-Next holds A_log in fp32 to match its rollout
+        # implementation, which keeps A_log in fp32 regardless of the HF
+        # dtype (same policy as the replicated Qwen3.8 GDN);
+        # Qwen3.5/3.6 keep the default dtype.
+        if getattr(config, "output_gate_type", None) is not None:
+            A = A.to(torch.float32)
         self.A_log = nn.Parameter(torch.log(A))
         self.A_log.tensor_model_parallel = True
         self.A_log.partition_dim = 0
@@ -233,7 +243,7 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.norm = norm_module(
             self.head_v_dim,
             eps=self.layer_norm_epsilon,
-            activation=self.activation,
+            activation=self.output_gate_activation,
             device=accelerator.current_device(),
             dtype=config.dtype if config.dtype is not None else torch.get_default_dtype(),
         )

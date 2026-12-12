@@ -138,6 +138,390 @@ index b9e0cfb7dab536b2a4f1b554186b0cc32473292b..158a402f921c5bcf867fab16dad8480f
          yield {
              "names": names,
              "shapes": shapes,
+diff --git a/vllm_ascend/models/qwen4_exp/ple.py b/vllm_ascend/models/qwen4_exp/ple.py
+index 0d03065..1e2df62 100644
+--- a/vllm_ascend/models/qwen4_exp/ple.py
++++ b/vllm_ascend/models/qwen4_exp/ple.py
+@@ -23,8 +23,10 @@ from typing import Any, Literal
+ import torch
+ import torch.nn.functional as F
+ import torch_npu
++from vllm.forward_context import get_forward_context
+ from vllm.logger import logger
+ from vllm.models.qwen4_exp.common.ops.ple import ple_conv as upstream_ple_conv
++from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+ from vllm_ascend.attention.utils import wait_for_kv_layer_from_connector
+@@ -67,6 +69,44 @@ def _set_allow_internal_format(enabled: bool) -> None:
+ _PLE_PREFILL_CONV_CHUNK_SIZE = 4
+
+
++def _ple_layer_forward(
++    hidden_states: torch.Tensor,
++    input_ids: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    ngram_context: torch.Tensor,
++    output: torch.Tensor,
++    layer_name: str,
++) -> None:
++    """Run the whole PLE layer eagerly (splitting op, see platform.py)."""
++    layer = get_forward_context().no_compile_layers[layer_name]
++    original = getattr(layer, "_ascend_ple_layer_original_forward", None)
++    if original is None:
++        raise RuntimeError(f"{layer_name} has no stashed PLE forward to run")
++    output.copy_(
++        original(hidden_states, input_ids, query_start_loc, ngram_context)
++    )
++
++
++def _ple_layer_forward_fake(
++    hidden_states: torch.Tensor,
++    input_ids: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    ngram_context: torch.Tensor,
++    output: torch.Tensor,
++    layer_name: str,
++) -> None:
++    return None
++
++
++direct_register_custom_op(
++    op_name="ascend_ple_layer_forward",
++    op_func=_ple_layer_forward,
++    mutates_args=["output"],
++    fake_impl=_ple_layer_forward_fake,
++    dispatch_key="PrivateUse1",
++)
++
++
+ def _accumulate_compact_prefill_output(
+     conv_output: torch.Tensor,
+     output: torch.Tensor,
+@@ -234,6 +274,38 @@ def _wrap_ple_short_conv(original: Callable[..., Any]) -> Callable[..., Any]:
+     return wrapped
+
+
++def _patch_ple_layer_opaque(ple_layer_cls: type[Any]) -> None:
++    """Run the whole PLE layer through the opaque ``ascend_ple_layer_forward``
++    op: the body runs the stashed original forward eagerly.
++    """
++    original_attr = "_ascend_ple_layer_original_forward"
++    if hasattr(ple_layer_cls, original_attr):
++        return
++    original_forward = ple_layer_cls.forward
++
++    @wraps(original_forward)
++    def forward(
++        self: Any,
++        hidden_states: torch.Tensor,
++        input_ids: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        ngram_context: torch.Tensor,
++    ) -> torch.Tensor:
++        output = torch.empty_like(hidden_states)
++        torch.ops.vllm.ascend_ple_layer_forward(
++            hidden_states,
++            input_ids,
++            query_start_loc,
++            ngram_context,
++            output,
++            self.prefix,
++        )
++        return output
++
++    setattr(ple_layer_cls, original_attr, original_forward)
++    ple_layer_cls.forward = forward
++
++
+ def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
+     """Install the bounded legacy prefill path when upstream still exposes it.
+
+@@ -251,6 +323,78 @@ def _patch_legacy_prefill(ple_layer_cls: type[Any]) -> None:
+     setattr(ple_layer_cls, method_name, _short_conv_dilated_prefill_batched)
+
+
++def _patch_pinned_host_embedding() -> None:
++    """Give the pinned-host PLE table an Ascend-registered memory lookup.
++
++    Upstream keeps the cpu-offloaded PLE table in pinned host memory and
++    gathers its rows through a CUDA UVA view of that memory.  The NPU has no
++    such view, so the table is allocated in CANN-registered host memory
++    instead (``aclrtHostRegisterV2`` + a device pointer table, the DeepSeek
++    V4.1 Engram ``HostUvaBuffer`` mechanism) and the lookup reads the
++    published device addresses from one device-side kernel.  No host round
++    trip happens, so ACLGraph capture and replay keep working unchanged.
++    """
++    from vllm.models.qwen4_exp.common import ngram_embedding as upstream_ngram_embedding
++    from vllm.models.qwen4_exp.common.ngram_embedding import (
++        Qwen4ExpPLEEmbeddingMethod,
++        Qwen4ExpPLEPinnedHostEmbedding,
++    )
++
++    from vllm_ascend.models.deepseek_v41.engram.npu import CHUNK_ROWS, HostUvaBuffer
++
++    if getattr(Qwen4ExpPLEPinnedHostEmbedding, "_ascend_ple_host_lookup", False):
++        return
++
++    def _accelerator_view(cpu_tensor: torch.Tensor) -> torch.Tensor:
++        # The upstream UVA view only feeds the pinned lookup this patch
++        # replaces (the AMD path never starts the prefetch stream).  The NPU
++        # gather reads the registered range through the allocation's own
++        # device pointer table instead.
++        return torch.empty(0, dtype=cpu_tensor.dtype, device="npu")
++
++    def _allocate_host_uva_weight(self, num_embeddings, embedding_dim, dtype):
++        buffer = HostUvaBuffer(
++            (num_embeddings, embedding_dim),
++            dtype,
++            torch.device("npu", torch.npu.current_device()),
++        )
++        # The engine profiles the model before the checkpoint is read;
++        # aclrtMallocHost hands back whatever was in the pages, and
++        # uninitialised rows poison the layers above the lookup.
++        buffer.tensor.zero_()
++        self._ascend_ple_host_buffer = buffer
++        return buffer.tensor
++
++    def _lookup_from_pinned(self, layer, ids, output) -> None:
++        from vllm_ascend.ops.triton.qwen4_exp.ple import lookup_ple_host_rows
++
++        if layer.weight.dtype != torch.bfloat16:
++            raise NotImplementedError(
++                "Ascend PLE cpu offload only supports BF16 tables, got "
++                f"{layer.weight.dtype}"
++            )
++        buffer = getattr(layer, "_ascend_ple_host_buffer", None)
++        if buffer is None:
++            raise RuntimeError("the Ascend PLE host table was not allocated")
++        lookup_ple_host_rows(
++            buffer.ptrs,
++            ids,
++            output,
++            int(layer.shard_indices.org_vocab_start_index),
++            int(layer.shard_indices.org_vocab_end_index),
++            CHUNK_ROWS,
++        )
++
++    # Qwen4ExpPLEPinnedHostEmbedding.__init__ resolves this module global to
++    # publish the UVA view, which the npu-less helper below would crash on.
++    upstream_ngram_embedding.get_accelerator_view_from_cpu_tensor = _accelerator_view
++    Qwen4ExpPLEPinnedHostEmbedding.allocate_embedding_weight = _allocate_host_uva_weight
++    # Replaces the raw-pinned-pointer Triton gather in the base embedding
++    # method; FP8 tables inherit it and fail loudly on the dtype check.
++    Qwen4ExpPLEEmbeddingMethod.lookup_from_pinned = _lookup_from_pinned
++    Qwen4ExpPLEPinnedHostEmbedding._ascend_ple_host_lookup = True
++
++
+ def patch_upstream_ple_short_conv() -> None:
+     """Install Ascend PLE runtime adaptations on the upstream classes."""
+     from vllm.models.qwen4_exp.amd import ple_layer as upstream_ple_layer
+@@ -299,6 +443,8 @@ def patch_upstream_ple_short_conv() -> None:
+         Qwen4ExpPLEEmbeddingMethod.from_quant_config = staticmethod(from_quant_config)
+
+     _patch_legacy_prefill(Qwen4ExpPLELayer)
++    _patch_ple_layer_opaque(Qwen4ExpPLELayer)
++    _patch_pinned_host_embedding()
+
+
+ __all__ = ["patch_upstream_ple_short_conv"]
+diff --git a/vllm_ascend/models/qwen4_exp/qsa.py b/vllm_ascend/models/qwen4_exp/qsa.py
+index b40be76..ab30bb3 100644
+--- a/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -14,6 +14,7 @@
+
+ """Ascend QSA owner for Qwen3.8-Flash-Next."""
+
++import os
+ from dataclasses import replace
+ from typing import Protocol, TypeAlias, cast
+
+@@ -40,6 +41,12 @@ from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadat
+ from vllm.v1.kv_cache_interface import AttentionSpec
+ from vllm.v1.kv_cache_layout import KVCacheLayout
+
++from vllm_ascend.attention.attention_v1 import (
++    AscendAttentionBackendImpl,
++    AscendAttentionMetadataBuilder,
++    AscendAttentionState,
++    AscendMetadata,
++)
+ from vllm_ascend.attention.utils import (
+     maybe_save_kv_layer_to_connector,
+     wait_for_kv_layer_from_connector,
+@@ -108,6 +115,88 @@ def _qsa_cache_is_bound(kv_cache: QSAKVCache) -> bool:
+     return isinstance(kv_cache, tuple) and all(cache.numel() for cache in kv_cache)
+
+
++def qsa_full_attention_enabled() -> bool:
++    """Full-attention fallback switch (vllm-ascend issue 20117, default on).
++
++    The GBSA aclnn kernel supports headDim 128 only, while Qwen3.8-Flash-Next
++    runs head_dim 256: fall back to standard FIA over the repaged QSA main
++    K/V cache instead of the GBSA sparse selection (upstream PR #20201,
++    ported from the vllm-ascend 0.26 patch attached to issue #20117).
++    """
++    return os.environ.get("VLLM_ASCEND_QSA_FULL_ATTENTION", "1") != "0"
++
++
++def _expand_full_attention_block_table(block_table: torch.Tensor, block_size: int) -> torch.Tensor:
++    """Pass the GBSA-sized QSA block table to FIA as-is."""
++    if block_size != GBSA_PAGE_SIZE:
++        raise ValueError(
++            f"QSA cache block size must be {GBSA_PAGE_SIZE} for the full-attention fallback, got {block_size}"
++        )
++    return block_table.contiguous()
++
++
++def _prepare_full_attention_cache(
++    kv_cache: QSAKVCache,
++    head_size: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Expose the QSA pair-view main cache as standard GBSA-sized FIA pages.
++
++    The bound QSA main cache is already the interleaved K/V kernel-page pair
++    views (``[num_pairs, GBSA_PAGE_SIZE, num_kv_heads, head_size]``); the FIA
++    block-table path consumes those strided views as-is, so only the shape
++    contract is checked here.
++    """
++    key_cache, value_cache = kv_cache
++    if key_cache.shape[1] != GBSA_PAGE_SIZE:
++        raise NotImplementedError(
++            f"Full-attention fallback expects {GBSA_PAGE_SIZE}-token QSA kernel pages, got {key_cache.shape[1]}"
++        )
++    if key_cache.shape[-1] != head_size:
++        raise ValueError("Full-attention fallback head size does not match the bound QSA cache")
++    return key_cache, value_cache
++
++
++class AscendQSAFullAttentionMetadataBuilder(AscendAttentionMetadataBuilder):
++    """Build FIA lengths and repaged block tables before entering the captured model."""
++
++    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
++        metadata = super().build(common_prefix_len, common_attn_metadata, fast_build)
++        num_input_tokens = getattr(common_attn_metadata, "num_input_tokens", 0)
++        query_tokens = metadata.actual_seq_lengths_q[-1] if metadata.actual_seq_lengths_q else 0
++        if num_input_tokens > query_tokens:
++            padding_tokens = num_input_tokens - query_tokens
++            metadata.actual_seq_lengths_q = [*metadata.actual_seq_lengths_q, num_input_tokens]
++            metadata.seq_lens_list = [*metadata.seq_lens_list, padding_tokens]
++            metadata.seq_lens = torch.cat([metadata.seq_lens, metadata.seq_lens.new_tensor([padding_tokens])])
++            metadata.seq_lens_cpu = metadata.seq_lens
++            metadata.query_start_loc = torch.cat(
++                [
++                    metadata.query_start_loc,
++                    metadata.query_start_loc.new_tensor([num_input_tokens]),
++                ]
++            )
++            if metadata.block_tables is not None:
++                metadata.block_tables = torch.cat(
++                    [
++                        metadata.block_tables[: len(metadata.seq_lens_list) - 1],
++                        metadata.block_tables.new_zeros((1, metadata.block_tables.shape[1])),
++                    ]
++                )
++        if metadata.block_tables is not None:
++            metadata.block_tables = _expand_full_attention_block_table(
++                metadata.block_tables, self.kv_cache_spec.block_size
++            )
++        metadata.attn_state = AscendAttentionState.PrefillCacheHit
++        return metadata
++
++    def build_for_graph_capture(self, common_attn_metadata, attn_state=None, **kwargs):
++        return self.build(0, common_attn_metadata)
++
++    def build_for_drafting(self, common_attn_metadata, draft_index=0, **kwargs):
++        del draft_index, kwargs
++        return self.build(0, common_attn_metadata)
++
++
+ def apply_qsa_rope(
+     rotary_emb: torch.nn.Module,
+     positions: torch.Tensor,
+@@ -390,6 +479,27 @@ class AscendQSAImpl:
+         self.sinks = None
+         self.sliding_window = (-1, -1)
+         self.supports_quant_query_input = False
++        # Full-attention fallback (vllm-ascend issue 20117): a standard FIA
++        # impl that attends over the repaged QSA main K/V cache, because the
++        # GBSA aclnn kernel supports headDim 128 only. Built with explicit
++        # positional arguments because this constructor drops **kwargs.
++        if qsa_full_attention_enabled():
++            self.full_attention_impl = AscendAttentionBackendImpl(
++                self.num_heads,
++                self.head_size,
++                self.scale,
++                self.num_kv_heads,
++                None,  # alibi_slopes
++                None,  # sliding_window
++                self.kv_cache_dtype,
++                None,  # logits_soft_cap
++                self.attn_type,
++                None,  # kv_sharing_target_layer_name
++            )
++            self.full_attention_impl._use_layer_aware_fia_graph_replay = True
++            self.full_attention_impl._use_max_workspace_for_fia_graph = True
++        else:
++            self.full_attention_impl = None
+
+     def do_kv_cache_update(
+         self,
+@@ -522,7 +632,11 @@ class AscendQSABackend(upstream_qsa.Qwen4ExpQSAFlashAttentionBackend):
+         return AscendQSAImpl
+
+     @staticmethod
+-    def get_builder_cls() -> type[AscendQSAMetadataBuilder]:
++    def get_builder_cls():
++        # Full-attention fallback (vllm-ascend issue 20117): repage block
++        # tables and force PrefillCacheHit so FIA attends densely.
++        if qsa_full_attention_enabled():
++            return AscendQSAFullAttentionMetadataBuilder
+         return AscendQSAMetadataBuilder
+
+     @classmethod
+@@ -613,6 +727,41 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
+                 raise RuntimeError("Fused QSA preparation requires an output gate")
+             gate.copy_(projected_gate.view_as(gate))
+
++        full_attention_impl = getattr(self.impl, "full_attention_impl", None)
++        if full_attention_impl is not None:
++            # Full-attention fallback (vllm-ascend issue 20117): run standard
++            # FIA over the repaged QSA main K/V cache instead of the GBSA
++            # sparse selection. The side caches are not written on this path;
++            # they are stale but also never consumed while the fallback is on.
++            num_query_tokens = main_metadata.actual_seq_lengths_q[-1]
++            if num_query_tokens > query.shape[0]:
++                raise ValueError("Full-attention query offsets exceed the input buffer")
++            self.impl.do_kv_cache_update(
++                self,
++                key,
++                value,
++                self.kv_cache,
++                main_metadata.slot_mapping,
++            )
++            full_cache = _prepare_full_attention_cache(self.kv_cache, self.impl.head_size)
++            full_attention_impl.key_cache, full_attention_impl.value_cache = full_cache
++            try:
++                with attention_transfer_window():
++                    full_attention_impl.forward(
++                        self,
++                        query[:num_query_tokens].contiguous(),
++                        None,
++                        None,
++                        full_cache,
++                        main_metadata,
++                        output=output[:num_query_tokens],
++                    )
++            finally:
++                full_attention_impl.key_cache = None
++                full_attention_impl.value_cache = None
++            maybe_save_kv_layer_to_connector(self.layer_name, list(self.kv_cache))
++            return
++
+         selected = self.indexer(
+             hidden_states,
+             positions,
 diff --git a/vllm_ascend/ops/causal_conv1d.py b/vllm_ascend/ops/causal_conv1d.py
 index bcfd117ec920fd1c8f523680444ee36e02fa11de..ef8b151de1116cc6b6518b6b66a0beef2d1eec47 100644
 --- a/vllm_ascend/ops/causal_conv1d.py
@@ -145,7 +529,7 @@ index bcfd117ec920fd1c8f523680444ee36e02fa11de..ef8b151de1116cc6b6518b6b66a0beef
 @@ -35,11 +35,14 @@ def causal_conv1d_ref(
      seqlen = x.shape[-1]
      dim, width = weight.shape
- 
+
 +    # F.conv1d performs cross-correlation; flip the kernel to get true
 +    # causal convolution matching fla.ShortConvolution semantics.
 +    flipped_weight = weight.flip(-1).unsqueeze(1)
@@ -157,7 +541,7 @@ index bcfd117ec920fd1c8f523680444ee36e02fa11de..ef8b151de1116cc6b6518b6b66a0beef
 -        out = F.conv1d(x, weight.unsqueeze(1), bias, padding=0, groups=dim)
 +        out = F.conv1d(x, flipped_weight, bias, padding=0, groups=dim)
      out = out[..., :seqlen]
- 
+
      if return_final_states:
 diff --git a/vllm_ascend/ops/gdn.py b/vllm_ascend/ops/gdn.py
 index 85a0b1db220456131a9c5b8b5fd9a35f957d5c89..a28cd8c0511db996617442dcfc1b1703141fa675 100644
@@ -166,13 +550,104 @@ index 85a0b1db220456131a9c5b8b5fd9a35f957d5c89..a28cd8c0511db996617442dcfc1b1703
 @@ -124,6 +124,9 @@ def initialize_packed_conv_weight(layer: nn.Module) -> None:
              ),
          )
- 
+
 +    # Derived during post-load processing, not received from the checkpoint.
 +    conv1d.get_parameter(_PACKED_CONV_WEIGHT_NAME).weight_loader_numel = 0
 +
      quant_method = getattr(conv1d, "quant_method", None)
      if quant_method is None:
          return
+diff --git a/vllm_ascend/ops/triton/qwen4_exp/ple.py b/vllm_ascend/ops/triton/qwen4_exp/ple.py
+new file mode 100644
+index 0000000..ef66689
+--- /dev/null
++++ b/vllm_ascend/ops/triton/qwen4_exp/ple.py
+@@ -0,0 +1,85 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++# http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Pinned-host PLE row gather for Qwen4Exp on Ascend NPU.
++
++The cpu-offloaded PLE table lives in CANN-registered host memory; the NPU
++reads its rows through the device addresses the registration published
++(the DeepSeek V4.1 Engram ``HostUvaBuffer`` mechanism). One program copies
++one (token, hash-head) row; ids outside this rank's vocabulary shard
++produce zeros, which the ETP reduction after the gather combines into the
++full embedding. The gather is a pure device-side launch over a device
++pointer table, so ACLGraph capture and replay work unchanged.
++"""
++
++import torch
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _lookup_ple_host_uva_kernel(
++    table_ptrs,
++    # int64 [num_chunks]: the device base address of every CHUNK-row slice
++    ids_ptr,
++    # int64 [rows]: global n-gram table row ids
++    output_ptr,
++    # [rows, WIDTH] bf16 rows
++    vocab_start,
++    vocab_end,
++    width,
++    CHUNK: tl.constexpr,
++    BLOCK_D: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    index = tl.load(ids_ptr + row).to(tl.int64)
++    # Global ids have exactly one shard owner: rows outside [vocab_start,
++    # vocab_end) read nothing and store zeros; the ETP all-reduce after the
++    # gather fills them from the owning rank.
++    in_range = (index >= vocab_start) & (index < vocab_end)
++    local = tl.where(in_range, index - vocab_start, 0)
++    base = tl.load(table_ptrs + local // CHUNK).to(tl.pointer_type(tl.bfloat16))
++    offsets = tl.arange(0, BLOCK_D)
++    mask = offsets < width
++    values = tl.load(base + (local % CHUNK) * width + offsets, mask=mask & in_range, other=0.0)
++    tl.store(output_ptr + row * width + offsets, values, mask=mask)
++
++
++def lookup_ple_host_rows(
++    table_ptrs: torch.Tensor,
++    ids: torch.Tensor,
++    output: torch.Tensor,
++    vocab_start: int,
++    vocab_end: int,
++    chunk_rows: int,
++) -> None:
++    """Gather owned rows of a registered host PLE table into ``output``.
++
++    ``ids`` is a flat int64 tensor of global row ids, ``output`` the matching
++    ``[rows, width]`` view in the table dtype, and ``chunk_rows`` the pointer
++    table's slice size the allocation published (HostUvaBuffer CHUNK_ROWS).
++    """
++    width = output.shape[-1]
++    rows = ids.numel()
++    if rows == 0:
++        return
++    _lookup_ple_host_uva_kernel[(rows,)](
++        table_ptrs,
++        ids,
++        output.view(-1, width),
++        vocab_start,
++        vocab_end,
++        width,
++        CHUNK=chunk_rows,
++        BLOCK_D=triton.next_power_of_2(width),
++    )
 diff --git a/vllm_ascend/ops/triton/sample/sampling_mask.py b/vllm_ascend/ops/triton/sample/sampling_mask.py
 index 1133400e7ac44a5c614d3ba9285f20aea16ca0e0..54c286aaec528dcc2aa7d35ee1f31cad998f508f 100644
 --- a/vllm_ascend/ops/triton/sample/sampling_mask.py
@@ -184,7 +659,7 @@ index 1133400e7ac44a5c614d3ba9285f20aea16ca0e0..54c286aaec528dcc2aa7d35ee1f31cad
 +    return_logprobs: bool = False,
  ) -> SamplingMaskTensors:
      """Pack committed supports into fixed request-major output slots.
- 
+
 @@ -117,4 +118,14 @@ def sampling_mask_from_logits_npu(
          scope="process",
      )
@@ -201,6 +676,205 @@ index 1133400e7ac44a5c614d3ba9285f20aea16ca0e0..54c286aaec528dcc2aa7d35ee1f31cad
 +        else:
 +            logprobs = torch.empty((num_output_rows, vocab_size), dtype=torch.float32, device=logits.device)
 +    return cls(token_ids, packed_mask, counts, vocab_size, rows_per_request, logprobs)
+diff --git a/vllm_ascend/ops/triton_ple.py b/vllm_ascend/ops/triton_ple.py
+index 632a46e..89ffec7 100644
+--- a/vllm_ascend/ops/triton_ple.py
++++ b/vllm_ascend/ops/triton_ple.py
+@@ -8,7 +8,11 @@ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+-PLE_BLOCK_C = 2048
++# 910_9392 AIV UB is 192 KiB. At BLOCK_C=2048 the KERNEL_SIZE taps (bf16
++# state/input + fp32 tap/weight, auto-multi-buffered) need 448 KiB and fail
++# BiShengIR compilation ("ub overflow"). All tile buffers are [BLOCK_C], so UB
++# scales linearly: 512 keeps the peak at ~112 KiB.
++PLE_BLOCK_C = 512
+ PLE_NUM_WARPS = 8
+
+
+diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
+index af4fd20..4e7aab9 100644
+--- a/vllm_ascend/platform.py
++++ b/vllm_ascend/platform.py
+@@ -1392,6 +1392,35 @@ def _setup_compile_backend(
+         compilation_config.max_cudagraph_capture_size = None
+         delattr(compilation_config, "reduced_cg_cap")
+
++    # Spec-decode uniform steps (target verify + draft prefill) carry
++    # uniform_decode_query_len tokens per request, up to max_num_seqs *
++    # uniform_decode_query_len tokens per step. Upstream's platform-default
++    # capture ceiling (512 unless the platform reports a 10.x capability, which
++    # Ascend does not) truncates the capture sizes below that, so those steps
++    # dispatch to eager and the host-side per-op launch overhead dominates the
++    # step time on NPU. Raise the ceiling so the uniform steps stay covered.
++    speculative_config = vllm_config.speculative_config
++    if (
++        speculative_config is not None
++        and speculative_config.num_speculative_tokens
++        and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
++        and not vllm_config.model_config.enforce_eager
++    ):
++        uniform_query_len = vllm_config.uniform_decode_query_len
++        max_step = min(
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            vllm_config.scheduler_config.max_num_seqs * uniform_query_len,
++        )
++        current_max = compilation_config.max_cudagraph_capture_size or 0
++        if max_step > current_max:
++            extended_sizes = sorted(
++                set(compilation_config.cudagraph_capture_sizes or [])
++                | set(range(256, max_step + 1, 16))
++                | {max_step}
++            )
++            compilation_config.cudagraph_capture_sizes = extended_sizes
++            compilation_config.max_cudagraph_capture_size = extended_sizes[-1]
++
+     # Recompute cudagraph sizes before extending splitting_ops (honors the
+     # current max / size inputs after the mode adjustments above).
+     compilation_config.cudagraph_num_of_warmups = 1
+@@ -1450,6 +1479,7 @@ def _setup_compile_backend(
+                 "vllm::dsa_forward",
+                 "vllm::minimax_m3_fused_sparse_forward",
+                 "vllm::glm5next_kda_forward_with_output",
++                "vllm::ascend_ple_layer_forward",
+             ]
+         )
+         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
+diff --git a/vllm_ascend/worker/v2/aclgraph_utils.py b/vllm_ascend/worker/v2/aclgraph_utils.py
+index 3943bfa..3ea0c0b 100644
+--- a/vllm_ascend/worker/v2/aclgraph_utils.py
++++ b/vllm_ascend/worker/v2/aclgraph_utils.py
+@@ -64,9 +64,9 @@ def collect_sorted_captured_token_sizes(capture_descs: dict) -> list[int]:
+     return sorted({desc.num_tokens for descs in capture_descs.values() for desc in descs})
+
+
+-def _get_graph_update_backend(
++def _try_get_graph_update_backend(
+     attn_groups: list[list[AttentionGroup]],
+-) -> type[AttentionBackend]:
++) -> type[AttentionBackend] | None:
+     for groups in attn_groups:
+         for group in groups:
+             backend = group.backend
+@@ -77,7 +77,18 @@ def _get_graph_update_backend(
+                 continue
+             if impl_cls is not None:
+                 return backend
+-    raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
++    # All groups are metadata-only (e.g. a GDN-only trimmed model): the graph
++    # holds no executable attention op whose per-size params need updating.
++    return None
++
++
++def _get_graph_update_backend(
++    attn_groups: list[list[AttentionGroup]],
++) -> type[AttentionBackend]:
++    backend = _try_get_graph_update_backend(attn_groups)
++    if backend is None:
++        raise RuntimeError("No executable attention backend is available for full-graph parameter updates.")
++    return backend
+
+
+ class ModelAclGraphManager(ModelCudaGraphManager):
+@@ -121,7 +132,7 @@ class ModelAclGraphManager(ModelCudaGraphManager):
+         num_tokens = desc.num_tokens
+         assert self.update_stream is not None
+         with set_current_vllm_config(self.vllm_config):
+-            attn_backend = _get_graph_update_backend(self.model_runner.attn_groups)
++            attn_backend = _try_get_graph_update_backend(self.model_runner.attn_groups)
+         attn_metadata = self.model_runner.model_state.attn_metadata
+
+         metadata = getattr(self.model_runner.model_state, "device_metadata", None)
+@@ -142,6 +153,22 @@ class ModelAclGraphManager(ModelCudaGraphManager):
+                     ),
+                 ):
+                     prepare_engram()
++            graph = self.graphs.get(desc)
++            if isinstance(graph, UpdatableGraph) and graph.tasks:
++                # Replay-time task rebinding must follow the graph's own
++                # registered task groups, not the backend-class proxy in
++                # use_updatable_graph(): the QSA full-attention fallback
++                # registers FIA ops through a nested
++                # AscendAttentionBackendImpl whose group backend is
++                # AscendQSABackend, which the proxy does not match. Replaying
++                # such graphs without rebinding leaves capture-time dummy
++                # FIA params in the task groups and hangs the device.
++                return self._updatable_graph_replay(desc, attn_metadata)
++            if attn_backend is None:
++                # No executable attention backend (e.g. GDN-only model): the
++                # captured graph contains no FA-style op whose per-size params
++                # (events/workspaces/handles) need updating on replay.
++                return super().run_fullgraph(desc)
+             if use_updatable_graph(attn_backend):
+                 return self._updatable_graph_replay(desc, attn_metadata)
+             else:
+diff --git a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
+index 5da8df3..f167db6 100644
+--- a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
++++ b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/aclgraph.py
+@@ -153,6 +153,12 @@ class AutoRegressiveAclGraphManager(SpeculatorCudaGraphManager):
+             desc.num_tokens,
+             self.is_draft_model_prefill,
+         )
++        graph = self.graphs.get(desc)
++        if isinstance(graph, UpdatableGraph) and graph.tasks:
++            # Replay-time task rebinding must follow the graph's own registered
++            # task groups, not the backend-class proxy (see
++            # ModelAclGraphManager.run_fullgraph for the full rationale).
++            return self._updatable_graph_replay(desc, draft_attn_metadatas)
+         if use_updatable_graph(attn_backend):
+             return self._updatable_graph_replay(desc, draft_attn_metadatas)
+         else:
+diff --git a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py
+index a0d2379..8cf0ec7 100644
+--- a/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py
++++ b/vllm_ascend/worker/v2/spec_decode/target_dependent_ar/speculator.py
+@@ -41,7 +41,7 @@ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+ from vllm.v1.worker.utils import AttentionGroup
+
+ from vllm_ascend.ascend_config import get_ascend_config
+-from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
++from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState, AscendMetadata
+ from vllm_ascend.attention.context_parallel.attention_cp import build_dcp_fia_params
+ from vllm_ascend.attention.context_parallel.common_cp import CPKVScope
+ from vllm_ascend.attention.dsa_v1 import AscendDSABackend
+@@ -810,7 +810,16 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
+         """Build all draft steps' FIA parameters for a single graph update."""
+         if self.use_dcp:
+             return self.build_fia_params_dcp(num_reqs_padded, draft_attn_metadata, is_draft_model_prefill)
+-        block_table = next(iter(draft_attn_metadata.values())).block_tables
++        # Side/indexer state caches (e.g. the QSA raw key cache) are draft
++        # attention layers too, but they register no FIA graph task: their
++        # QSAForwardMetadata carries neither block tables nor Ascend seq-lens
++        # lists. Keep only the layers that own an Ascend FIA task.
++        fia_metadata = {
++            layer_name: metadata
++            for layer_name, metadata in draft_attn_metadata.items()
++            if isinstance(metadata, AscendMetadata)
++        }
++        block_table = next(iter(fia_metadata.values())).block_tables
+         if is_draft_model_prefill:
+             return [
+                 {
+@@ -819,7 +828,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
+                     "actual_seq_lengths_kv": metadata.seq_lens_list,
+                     "block_table": metadata.block_tables,
+                 }
+-                for layer_name, metadata in draft_attn_metadata.items()
++                for layer_name, metadata in fia_metadata.items()
+             ]
+         assert self.input_batch is not None
+         num_reqs = self.input_batch.num_reqs
+@@ -830,7 +839,7 @@ class AscendTargetDependentARSpeculator(LmheadTPDraftSamplingMixin, TargetDepend
+                 min(int(seq_len) + step, self.max_model_len) for seq_len in self.input_batch.seq_lens_np[:num_reqs]
+             ]
+             seq_lens.extend([0] * (num_reqs_padded - num_reqs))
+-            for layer_name in self.draft_attn_layer_names:
++            for layer_name in fia_metadata:
+                 fia_params.append(
+                     {
+                         "layer_name": layer_name,
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
 index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48ffe12e010 100644
 --- a/vllm_ascend/worker/worker.py
@@ -211,12 +885,12 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          self._sleep_saved_parameters: dict[str, torch.Tensor] = {}
 +        self._sleep_saved_draft_buffers: dict[str, torch.Tensor] = {}
          self.sleep_wakeup_manager = SleepWakeupManager(vllm_config, self, lambda: getattr(self, "model_runner", None))
- 
+
          # Weight transfer engine is created in `load_model` once the model
 @@ -293,17 +294,29 @@ class NPUWorker(WorkerBase):
                  except Exception:
                      return
- 
+
 +    def _get_sleep_parameters(self, model: nn.Module) -> dict[str, nn.Parameter]:
 +        parameters = dict(model.named_parameters())
 +        draft = self.get_draft_model()
@@ -246,7 +920,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
              names.update(matches)
          self._sleep_saved_parameters = {
 @@ -312,8 +325,9 @@ class NPUWorker(WorkerBase):
- 
+
      @torch.no_grad()
      def _restore_sleep_parameters(self, model: nn.Module) -> None:
 +        parameters = self._get_sleep_parameters(model)
@@ -254,7 +928,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 -            model.get_parameter(name).copy_(value)
 +            parameters[name].copy_(value)
          self._sleep_saved_parameters.clear()
- 
+
      def sleep(self, level: int = 1) -> None:
 @@ -325,11 +339,16 @@ class NPUWorker(WorkerBase):
          if level == 1:
@@ -270,13 +944,13 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +            self._sleep_saved_draft_buffers = (
 +                {name: buffer.cpu().clone() for name, buffer in draft.named_buffers()} if draft is not None else {}
 +            )
- 
+
          rl_config = get_ascend_config().rl_config
          cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
 @@ -378,6 +397,14 @@ class NPUWorker(WorkerBase):
                      buffer.data.copy_(self._sleep_saved_buffers[name].data)
              self._sleep_saved_buffers = {}
- 
+
 +        if wake_weights and self._sleep_saved_draft_buffers:
 +            draft = self.get_draft_model()
 +            if draft is not None:
@@ -291,7 +965,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 @@ -397,6 +424,13 @@ class NPUWorker(WorkerBase):
          typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
          self.weight_transfer_engine.init_transfer_engine(typed_init_info)
- 
+
 +    def shutdown_weight_transfer_engine(self) -> None:
 +        """Release a trainer connection without shutting down inference."""
 +        if self._weight_update_active:
@@ -303,7 +977,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          if get_ascend_config().weight_nz_mode:
              raise ValueError(
 @@ -408,7 +442,48 @@ class NPUWorker(WorkerBase):
- 
+
      def start_weight_update(self) -> None:
          """Begin a new weight update; prepares the model for layerwise reload."""
 +        with set_current_vllm_config(self.vllm_config):
@@ -348,13 +1022,13 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +            raise RuntimeError(
 +                f"{type(self.weight_transfer_engine).__name__} does not support draft model weight updates."
 +            )
- 
+
          if self._weight_update_active:
              raise RuntimeError(
 @@ -417,11 +492,16 @@ class NPUWorker(WorkerBase):
- 
+
          self._check_nz_disabled()
- 
+
 -        assert self.weight_transfer_engine is not None
 -        self.weight_transfer_engine.start_weight_update()
 +        try:
@@ -365,7 +1039,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +            self.weight_transfer_engine.reset_weight_update_target()
 +            raise
          self._weight_update_active = True
- 
+
 -    def update_weights(self, update_info: dict) -> None:
 +    def update_weights(self, update_info: dict | list[dict]) -> None:
          """Receive a chunk of weights from the trainer and load them in place."""
@@ -374,7 +1048,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 @@ -430,11 +510,19 @@ class NPUWorker(WorkerBase):
          if not self._weight_update_active:
              raise RuntimeError("start_weight_update must be called before update_weights.")
- 
+
 -        try:
 -            self.weight_transfer_engine.update_weights(update_info)
 -        except BaseException:
@@ -393,12 +1067,12 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +                self._weight_update_active = False
 +                self.weight_transfer_engine.reset_weight_update_target()
 +                raise
- 
+
      def finish_weight_update(self) -> None:
          """Finish the current weight update; runs layerwise postprocessing."""
 @@ -444,9 +532,13 @@ class NPUWorker(WorkerBase):
              raise RuntimeError("start_weight_update must be called before finish_weight_update.")
- 
+
          assert self.weight_transfer_engine is not None
 -        self.weight_transfer_engine.finish_weight_update()
 -        self.model_runner.reset_lora_state()
@@ -410,7 +1084,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +            finally:
 +                self._weight_update_active = False
 +                self.weight_transfer_engine.reset_weight_update_target()
- 
+
      def shutdown(self) -> None:
          state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
 @@ -544,7 +636,9 @@ class NPUWorker(WorkerBase):
@@ -426,7 +1100,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
                  f"Free memory on device "
 @@ -722,7 +816,9 @@ class NPUWorker(WorkerBase):
          self.non_torch_memory = profile_result.non_torch_increase
- 
+
          free_gpu_memory = profile_result.after_profile.free_memory
 -        assert self.init_snapshot.free_memory > free_gpu_memory, (
 +        weight_transfer_config = self.vllm_config.weight_transfer_config
@@ -438,7 +1112,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 @@ -1474,6 +1570,23 @@ class NPUWorker(WorkerBase):
      def reload_weights(self, *args, **kwargs) -> None:
          self.model_runner.reload_weights(*args, **kwargs)
- 
+
 +    def pull_weights(
 +        self,
 +        local_checkpoint_dir: str,
@@ -458,53 +1132,14 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
 +
      def check_health(self) -> None:
          import subprocess
- 
-diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
---- a/vllm_ascend/platform.py
-+++ b/vllm_ascend/platform.py
-@@ -1392,6 +1392,35 @@
-         compilation_config.max_cudagraph_capture_size = None
-         delattr(compilation_config, "reduced_cg_cap")
- 
-+    # Spec-decode uniform steps (target verify + draft prefill) carry
-+    # uniform_decode_query_len tokens per request, up to max_num_seqs *
-+    # uniform_decode_query_len tokens per step. Upstream's platform-default
-+    # capture ceiling (512 unless the platform reports a 10.x capability, which
-+    # Ascend does not) truncates the capture sizes below that, so those steps
-+    # dispatch to eager and the host-side per-op launch overhead dominates the
-+    # step time on NPU. Raise the ceiling so the uniform steps stay covered.
-+    speculative_config = vllm_config.speculative_config
-+    if (
-+        speculative_config is not None
-+        and speculative_config.num_speculative_tokens
-+        and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-+        and not vllm_config.model_config.enforce_eager
-+    ):
-+        uniform_query_len = vllm_config.uniform_decode_query_len
-+        max_step = min(
-+            vllm_config.scheduler_config.max_num_batched_tokens,
-+            vllm_config.scheduler_config.max_num_seqs * uniform_query_len,
-+        )
-+        current_max = compilation_config.max_cudagraph_capture_size or 0
-+        if max_step > current_max:
-+            extended_sizes = sorted(
-+                set(compilation_config.cudagraph_capture_sizes or [])
-+                | set(range(256, max_step + 1, 16))
-+                | {max_step}
-+            )
-+            compilation_config.cudagraph_capture_sizes = extended_sizes
-+            compilation_config.max_cudagraph_capture_size = extended_sizes[-1]
-+
-     # Recompute cudagraph sizes before extending splitting_ops (honors the
-     # current max / size inputs after the mode adjustments above).
-     compilation_config.cudagraph_num_of_warmups = 1
+
 diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py
 --- a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py
 +++ b/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py
 @@ -445,10 +445,17 @@ class MooncakeBaseConnectorWorker:
          """Return local block IDs whose KV load failed."""
          raise NotImplementedError
- 
+
      def get_kv_connector_stats(self) -> KVConnectorStats | None:
 -        """Return and reset transfer statistics for the current interval."""
 -        if self.xfer_stats.is_empty():
@@ -520,5 +1155,5 @@ diff --git a/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/base_worker.py 
 +        ``/sleep`` between steps.
 +        """
          return self.xfer_stats.clone_and_reset()
- 
+
      def start_load_kv(self, metadata: MooncakeConnectorMetadata) -> None:
