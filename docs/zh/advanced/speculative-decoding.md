@@ -68,4 +68,59 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 注意 MTP 训练需要一个包含了 MTP 权重的 checkpoint，所以在将 huggingface checkpoint 转为 torch dist 时，也需要加上 `--mtp-num-layers 1`。
 
-外部 draft model 的训练还在 WIP。
+## 训练外部 draft model
+
+vime 可以在 RL 过程中在线训练单独导出的投机 draft model，让它跟随不断变化的 Target，而不是停留在训练它时的那个 checkpoint。这条管线与算法无关，`--draft-algorithm` 目前支持 `eagle3`、`dspark`、`dflash2`。
+
+在每个采集间隔，Actor 会在计算 reference log-prob 的同一趟前向里，采集指定的 Target 层 hidden、final norm 之后的 hidden、token、position 和 loss mask。样本按 Target 权重版本打标，汇总到 Actor rank 0，在 rollout 之间做一小段优化。每次更新后，新权重通过 draft weight-update 会话发布进正在运行的 rollout 引擎，引擎不需要重启。
+
+```bash
+--enable-external-draft-training
+--draft-algorithm eagle3            # 或 dspark、dflash2
+--draft-model-path /path/to/draft
+--draft-checkpoint-path /path/to/draft-checkpoints
+--vllm-speculative-config '{"method":"eagle","model":"/path/to/draft","num_speculative_tokens":3}'
+--update-weight-mode full
+--update-weight-transport nccl
+```
+
+约束：
+
+- 只支持分离式 rollout（拒绝 `--colocate`），Megatron 训练后端，PP=CP=VPP=1；
+- speculative method 必须与后端匹配（`eagle`/`eagle3`、`dspark`、`dflash2`）；
+- 必须 `--update-weight-mode full` + `--update-weight-transport nccl`；
+- 只支持无损的投机接受方式（typical/top-k 会被拒绝），否则 draft 学到的是有偏的 target；
+- draft 训练目前只在 Actor rank 0 上执行；分片 / 多卡 draft 训练是单独的 follow-up。
+
+### 接入新算法
+
+接入一个算法需要补五个注册点；如果 vLLM 已经能服务该算法，引擎侧不需要改。
+
+| # | 位置 | 需要做什么 |
+|---|---|---|
+| 1 | `vime/utils/arguments.py` | `--draft-algorithm` 的 choices 加名字，注册算法专属参数 |
+| 2 | `speculative_training/feature_schema.py` | `_ALGORITHMS` 加名字 |
+| 3 | `speculative_training/config.py` | 解析采集层与 block size，校验 method / checkpoint 一致性 |
+| 4 | `speculative_training/draft_trainer.py` | 分派 collate / loss / trainer kwargs，定义发布张量 |
+| 5 | `backends/<algo>.py` + `factories/speculators_<algo>.py` | 模型工厂与数据 / 损失适配器 |
+
+模型接口。内置后端由工厂 `build_model(args, device)` 创建。自定义工厂返回的模块必须：
+
+- 实现 `forward(input_ids=..., hidden_states=..., loss_mask=..., ...)` 并返回 `(_, loss, metrics)`；
+- 损失需要解析参数时实现 `get_trainer_kwargs()`；
+- 可选实现 `load_embedding()` / `load_vocab_mapping()`。
+
+`metrics` 必须包含 `loss_sum`、`token_count`、`top1_correct`、`top5_correct`；额外损失项只要给出 `<term>_loss_sum` / `<term>_loss_total` 就会自动记录。
+
+数据钩子。`collate_<algo>_samples(samples, device, ...)` 把按版本打标的 feature sample 组装成模型需要的 batch。block-parallel 算法还必须把每个文档末尾 `block_size` 行的 loss_mask 清零，避免 anchor 跨文档。
+
+损失钩子。`compute_<algo>_loss(model, batch, train_kwargs)` 返回到 loss 与上面的归一化指标。vime 用全局有效 token 数去除累计 loss，因此适配器给出的 `token_count` 就是归一化单位。
+
+发布约定。`prepare_publish_snapshot()` 只发布引擎 draft 模块真正拥有的张量：
+
+- 只发可训 / 后端自有张量，名字用引擎 draft 模块的命名；
+- 绝不发布引擎与 Target 共享的张量（embedding、LM head）或纯训练张量（verifier 头、词表映射）——写进去会污染 Target，或翻转引擎的权重归属标记；
+- 所有 `self_attn` 张量排在最前：打包权重同步会分块传输，引擎每块末尾都会重建 fused KV buffer，某块只 materialize 了部分层时会在 meta device 上报错；
+- 快照携带 `draft_version`、`trained_against_target_version`、`architecture_fingerprint`、`algorithm`；引擎在 `start_draft_weight_update` / `update_weights` / `finish_weight_update` 中原子替换。
+
+送审前自检：collate / 损失 / 发布过滤的单测，一轮 NPU smoke（采集、训练、保存、发布），再用 `tests/draft_update_checks.py` 跑 3 轮 E2E，确认 acceptance 不塌且引擎从未重启。

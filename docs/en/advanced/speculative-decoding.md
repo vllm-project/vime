@@ -68,4 +68,59 @@ vime currently supports online training of the MTP layers during RL, updating th
 
 And note that this requires a torch dist checkpoint with the MTP weight, you need to add `--mtp-num-layers 1` during the checkpoint conversion from huggingface to torch dist.
 
-Training external draft models is still a WIP.
+## Training an External Draft Model
+
+vime can train a separately exported speculative draft model online while RL runs, so the draft follows the moving Target instead of staying at the checkpoint it was trained on. The pipeline is algorithm-agnostic; `--draft-algorithm` currently supports `eagle3`, `dspark`, and `dflash2`.
+
+During every collection interval the Actor captures selected Target layer hidden states, the final normalized hidden state, tokens, positions and the loss mask in the same forward pass that computes reference log-probs. Samples are versioned by Target weight version, moved to Actor rank 0, and trained with a short optimizer loop between rollouts. After each update the Draft weights are published into the running rollout engines through the draft weight-update session; engines are not restarted.
+
+```bash
+--enable-external-draft-training
+--draft-algorithm eagle3            # or dspark, dflash2
+--draft-model-path /path/to/draft
+--draft-checkpoint-path /path/to/draft-checkpoints
+--vllm-speculative-config '{"method":"eagle","model":"/path/to/draft","num_speculative_tokens":3}'
+--update-weight-mode full
+--update-weight-transport nccl
+```
+
+Requirements and constraints:
+
+- disaggregated rollout only (`--colocate` is rejected), Megatron training backend, PP=CP=VPP=1;
+- the speculative method must match the backend (`eagle`/`eagle3`, `dspark`, `dflash2`);
+- `--update-weight-mode full` and `--update-weight-transport nccl`;
+- lossless speculative acceptance (typical/top-k samplers are rejected), otherwise the draft learns from a biased target;
+- draft training currently runs on Actor rank 0 only; sharded / multi-rank draft training is a separate follow-up.
+
+### Integrating a new draft algorithm
+
+Adding an algorithm means filling five registration points; no engine change is required when vLLM already serves the algorithm.
+
+| # | Where | What to provide |
+|---|---|---|
+| 1 | `vime/utils/arguments.py` | add the name to `--draft-algorithm` choices and any algorithm-specific flags |
+| 2 | `speculative_training/feature_schema.py` | add the name to `_ALGORITHMS` |
+| 3 | `speculative_training/config.py` | resolve capture layers and block size, and validate method/checkpoint consistency |
+| 4 | `speculative_training/draft_trainer.py` | dispatch collate / loss / trainer kwargs, and define which tensors are published |
+| 5 | `backends/<algo>.py` + `factories/speculators_<algo>.py` | the model factory and the data/loss adapters |
+
+Model interface. A built-in backend is created by its factory as `build_model(args, device)`. For custom factories, the returned module must:
+
+- implement `forward(input_ids=..., hidden_states=..., loss_mask=..., ...)` and return `(_, loss, metrics)`;
+- expose `get_trainer_kwargs()` when the loss needs resolved options;
+- optionally implement `load_embedding()` / `load_vocab_mapping()`.
+
+`metrics` must contain `loss_sum`, `token_count`, `top1_correct`, `top5_correct`; extra terms are logged when present as `<term>_loss_sum` / `<term>_loss_total` pairs.
+
+Data hooks. `collate_<algo>_samples(samples, device, ...)` packs the versioned feature samples into the model's expected batch. A block-parallel algorithm must also clear the trailing `block_size` rows of each document so an anchor cannot cross a document boundary.
+
+Loss hooks. `compute_<algo>_loss(model, batch, train_kwargs)` returns the loss and the normalized metrics above. VIME divides the accumulated loss by the global valid-token count, so the adapter's `token_count` defines that unit.
+
+Publish expectations. `prepare_publish_snapshot()` publishes exactly the tensors the engine's draft module owns:
+
+- publish only trainable / backend-owned tensors, in the engine's draft module namespace;
+- never publish tensors the engine shares with the Target (embeddings, LM head) or training-only tensors (verifier heads, vocab mappings) — writing them corrupts the Target or flips the engine's weight-ownership flags;
+- keep all `self_attn` tensors first: packed weight sync chunks the payload, and the engine rebuilds fused KV buffers at the end of every chunk, so a chunk that materializes only part of the layers fails on meta-device tensors;
+- the snapshot carries `draft_version`, `trained_against_target_version`, `architecture_fingerprint`, and `algorithm`; the engine applies it atomically inside `start_draft_weight_update` / `update_weights` / `finish_weight_update`.
+
+Self-check before sending a backend for review: unit tests for collate / loss / publish filtering, one NPU smoke round (collection, training, save, publish), then a 3-round E2E with `tests/draft_update_checks.py`, and confirm that acceptance does not collapse and engines are never restarted.
