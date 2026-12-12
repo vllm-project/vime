@@ -127,7 +127,7 @@ class DraftFeatureCollector:
         self.target_weight_version = str(target_weight_version)
         self.algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
         self.layer_ids = tuple(resolve_feature_layer_ids(args))
-        self.block_size = int(getattr(args, "draft_dspark_block_size", 0) or 0)
+        self.block_size = int(getattr(args, f"draft_{self.algorithm}_block_size", 0) or 0)
         self.sample_rate = float(getattr(args, "draft_collection_sample_rate", 1.0))
         self.max_samples = int(getattr(args, "draft_max_samples_per_rollout_per_dp", 16))
         self.max_tokens = int(getattr(args, "draft_max_tokens_per_rollout_per_dp", 16384))
@@ -262,8 +262,8 @@ class DraftFeatureCollector:
         if len(self._payloads) >= self.max_samples or self._collected_tokens >= self.max_tokens:
             return
         prompt_length = total_length - response_length
-        min_rows = self.block_size + 2 if self.algorithm == "dspark" else 3
-        min_response = self.block_size + 1 if self.algorithm == "dspark" else 2
+        min_rows = self.block_size + 2 if self.algorithm in ("dspark", "dflash2") else 3
+        min_response = self.block_size + 1 if self.algorithm in ("dspark", "dflash2") else 2
         if response_length < min_response or total_length < min_rows:
             return
         sample_id = f"dp{self._dp_rank()}-sample{original_index}"

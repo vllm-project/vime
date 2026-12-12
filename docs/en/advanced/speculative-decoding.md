@@ -68,4 +68,358 @@ vime currently supports online training of the MTP layers during RL, updating th
 
 And note that this requires a torch dist checkpoint with the MTP weight, you need to add `--mtp-num-layers 1` during the checkpoint conversion from huggingface to torch dist.
 
-Training external draft models is still a WIP.
+## Training an External Draft Model
+
+vime can train a separately exported speculative draft model online while RL runs, so the draft follows the moving Target instead of staying at the checkpoint it was trained on. The pipeline is algorithm-agnostic; `--draft-algorithm` currently supports `eagle3`, `dspark`, and `dflash2`.
+
+During collection the Actor captures selected Target layer hidden states, the final hidden state entering the LM Head, tokens, positions and the loss mask in the same forward pass that computes reference log-probs, using forward hooks. Samples are versioned by Target weight version, moved to Actor rank 0, and trained with a short optimizer loop between rollouts. After each update the Draft weights are published into the running rollout engines through the draft weight-update session; engines are not restarted.
+
+```text
+rollout engines ──tokens / logprobs──► Actor reference-logprob forward
+                                             │ forward hooks (selected Target layers)
+                                             ▼
+                                     DraftFeatureCollector
+                                             │ DraftFeatureSample
+                                             │ + target_weight_version
+                                             ▼
+                           VersionedFeatureQueue (Actor rank 0)
+                                             │ take(batch)
+                                             ▼
+                         ExternalDraftTrainer (collate → loss → step)
+                                             │ draft_version
+                                             ▼
+                         prepare_publish_snapshot() (filter + sort)
+                                             │
+                                             ▼
+               draft weight-update session ──► live rollout engines
+```
+
+| Stage | Trigger | Input | Output / side effect |
+|---|---|---|---|
+| Collect | every `--draft-collect-interval` rollouts | hidden states from the reference forward, tokens, mask | versioned samples enter the Actor-rank-0 queue |
+| Train | every `--draft-train-interval` rollouts, if this round collected | queued samples of the current Target version | N optimizer steps; `draft_version` increments |
+| Publish | every `--draft-publish-interval` rollouts, if training succeeded | the result of `prepare_publish_snapshot()` | atomic Draft replacement inside the engines |
+| Save | every `--draft-save-interval` rollouts or the last round | model / optimizer / scheduler state | `draft_latest.pt`, restored automatically on the next start |
+
+### Quick start
+
+```bash
+--enable-external-draft-training
+--draft-algorithm dflash2
+--draft-model-path /path/to/draft
+--draft-checkpoint-path /path/to/draft-checkpoints
+--vllm-speculative-config '{"method":"dflash","model":"/path/to/draft","num_speculative_tokens":7}'
+--update-weight-mode full
+--update-weight-transport nccl
+```
+
+- `--draft-model-path` and the `model` field in `--vllm-speculative-config` must identify the same checkpoint: training reads config and weights from the former, the engines load the Draft from the latter.
+- the speculative method must be the serving implementation of the algorithm: `eagle` / `eagle3`, `dspark`, `dflash`. A mismatch fails fast at startup.
+- disaggregated rollout only (`--colocate` is rejected), Megatron training backend, `PP=CP=VPP=1`;
+- lossless speculative acceptance (typical / top-k samplers are rejected), otherwise the Draft learns from a biased Target;
+- Draft training currently runs on Actor rank 0 only; sharded / multi-rank Draft training is a separate follow-up;
+- mutually exclusive with inline MTP training (`--enable-mtp-training`), `--keep-old-actor`, `--release-train`, and routing replay.
+
+### Parameter reference
+
+#### Switches and model
+
+| Parameter | Default | Applies to | Meaning |
+|---|---|---|---|
+| `--enable-external-draft-training` | off | all | master switch; requires `--draft-model-path` and `--vllm-speculative-config` |
+| `--draft-algorithm` | `eagle3` | all | `eagle3` / `dspark` / `dflash2` |
+| `--draft-model-path` | required | all | initial Draft checkpoint, local directory or HF ID; must equal the speculative config's `model` |
+| `--draft-model-factory-path` | empty | custom | import path of `callable(args, device)`; not needed by built-in algorithms |
+| `--draft-target-embedding-path` | `--hf-checkpoint` | all | Target checkpoint used to initialize the Draft embedding |
+| `--draft-target-embedding-key` | `model.embed_tokens.weight` | all | key read from the Target checkpoint for the embedding |
+| `--draft-vocab-mapping-path` | empty | reduced vocab | `t2d` / `d2t` mapping file; DFlash2 requires the full vocabulary and does not need it |
+| `--draft-freeze-embeddings` | frozen | all | pass `--no-draft-freeze-embeddings` to train the embedding |
+| `--draft-num-nodes` | 1 | compatibility | deprecated and ignored |
+| `--draft-num-gpus-per-node` | 1 | compatibility | deprecated and ignored |
+
+#### Feature collection
+
+| Parameter | Default | Applies to | Meaning |
+|---|---|---|---|
+| `--draft-feature-layer-ids` | inferred from the checkpoint | all | zero-based Target layer ids, comma-separated or JSON; negative values count from the end. eagle3 must match the checkpoint's `eagle_aux_hidden_state_layer_ids`; dspark / dflash2 read `aux_hidden_state_layer_ids` or `target_layer_ids` |
+| `--draft-collect-interval` | 1 | all | collect every N rollouts, decided by `(rollout_id + 1) % N == 0` |
+| `--draft-collection-sample-rate` | 1.0 | all | per-sample inclusion probability, deterministic hash, in `(0, 1]` |
+| `--draft-max-samples-per-rollout-per-dp` | 16 | all | sample cap per rollout and per DP rank |
+| `--draft-max-tokens-per-rollout-per-dp` | 16384 | all | token cap per rollout and per DP rank |
+| `--draft-hidden-window-mode` | `front` | all | `front` starts the window at the end of the prompt; `random` picks the offset by hash |
+| `--draft-hidden-window-tokens` | 512 | all | window row cap per sample |
+| `--draft-random-seed` | 1234 | all | hash seed for sampling and window offsets |
+
+#### Training schedule and optimizer
+
+| Parameter | Default | Applies to | Meaning |
+|---|---|---|---|
+| `--draft-train-interval` | 1 | all | run training every N rollouts |
+| `--draft-train-steps-per-trigger` | 10 | all | optimizer steps per training trigger |
+| `--draft-batch-size-per-gpu` | 4 | all | samples per step; the queue is cycled when there are fewer |
+| `--draft-learning-rate` | 1e-5 | all | AdamW learning rate |
+| `--draft-weight-decay` | 0.0 | all | AdamW weight decay |
+| `--draft-lr-scheduler-type` | `constant` | all | `constant` / `cosine` |
+| `--draft-lr-warmup-steps` | 0 | all | linear warmup steps |
+| `--draft-lr-total-steps` | 0 | cosine | total steps; 0 estimates it as `num_rollout / train_interval * steps_per_trigger` |
+| `--draft-max-grad-norm` | 1.0 | all | gradient clipping threshold |
+| `--draft-queue-max-samples` | 2048 | all | versioned queue capacity; older versions are dropped when the Target changes |
+| `--draft-temporal-decay` | 0.8 | eagle3 only | per-TTT-step loss decay |
+| `--draft-ttt-length` | 1 | eagle3 only | number of TTT steps, also used as the proposal speculative token count |
+
+#### Algorithm-specific parameters
+
+| Parameter | Default | Applies to | Meaning |
+|---|---|---|---|
+| `--draft-eagle3-loss-fn` | `kl_div` | eagle3 | loss name passed to Speculators |
+| `--draft-dspark-block-size` | inferred from the checkpoint | dspark | block size; required when the checkpoint does not declare it |
+| `--draft-dspark-max-anchors` | 64 | dspark | anchor cap sampled per forward |
+| `--draft-dspark-loss-fn` | `{"ce":0.1,"tv":0.9}` | dspark | loss terms and weights |
+| `--draft-dspark-decay-gamma` | 4.0 | dspark | positional decay factor |
+| `--draft-dspark-confidence-head-alpha` | 1.0 | dspark | confidence-head loss weight |
+| `--draft-dspark-per-position-loss-weight` | `fixed-exp-decay` | dspark | `fixed-exp-decay` / `dpace` |
+| `--draft-dspark-dpace-alpha` | 0.5 | dspark | `dpace` alpha |
+| `--draft-dflash2-block-size` | inferred from the checkpoint | dflash2 | block size; required when the checkpoint does not declare it |
+| `--draft-dflash2-max-anchors` | 64 | dflash2 | anchor cap sampled per forward |
+| `--draft-dflash2-loss-fn` | `{"ce":0.1,"tv":0.9}` | dflash2 | loss terms and weights |
+| `--draft-dflash2-decay-gamma` | 4.0 | dflash2 | positional decay factor |
+| `--draft-dflash2-selector-loss-alpha` | 0.1 | dflash2 | candidate-selector loss weight |
+| `--draft-dflash2-per-position-loss-weight` | `fixed-exp-decay` | dflash2 | `fixed-exp-decay` / `dpace` |
+| `--draft-dflash2-dpace-alpha` | 0.5 | dflash2 | `dpace` alpha |
+
+#### Publishing and saving
+
+| Parameter | Default | Applies to | Meaning |
+|---|---|---|---|
+| `--draft-publish-interval` | 1 | all | publish every N rollouts |
+| `--draft-publish-dtype` | `bf16` | all | `bf16` / `fp16` / `fp32`; integer tensors keep their dtype |
+| `--draft-checkpoint-path` | empty | all | directory for `draft_latest.pt`; restored automatically when present |
+| `--draft-save-interval` | follows the Actor | all | save every N rollouts; when unset, follows the Actor save cadence and always saves the last round |
+| `--draft-save-hf` | empty | dspark only | HF directory template supporting `{rollout_id}`; must not equal `--draft-model-path` or the Actor `--save-hf`. Under `method=dspark` it also enables external draft training automatically and infers `--draft-model-path` from the speculative config |
+
+#### Required companion parameters
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `--vllm-speculative-config` | none | required; `method` must match the algorithm (`eagle`/`eagle3`, `dspark`, `dflash`) and `model` must equal `--draft-model-path` |
+| `--update-weight-mode` | `full` | only `full` is supported |
+| `--update-weight-transport` | `nccl` | only `nccl` is supported (HCCL on NPU) |
+
+### Integrating a new draft algorithm
+
+This section is for the case where vLLM can already serve a draft architecture but vime has no training backend for it. There are two kinds of integration:
+
+- **A. Speculators already has a training implementation** (`DSparkDraftModel`, `DFlash2DraftModel`, and similar): wire the seven points below and reuse `backends/common.py`. The DFlash2 integration works as the template.
+- **B. Only a HuggingFace checkpoint or custom training code exists**: provide `build_model(args, device)` through `--draft-model-factory-path`, then implement collate / loss adapters against the same interface; the rest of the wiring is identical to A.
+
+#### Understand the interface contract first
+
+The trainer does not know the algorithm internals. It only requires:
+
+1. collate turns a list of `DraftFeatureSample` into the batch your model expects;
+2. `model(**batch, **train_kwargs)` returns `(_, loss, raw_metrics)`; the first value is unused;
+3. `compute_<algo>_loss` normalizes `raw_metrics` into the trainer's metrics, which must contain at least `loss_sum`, `token_count`, `top1_correct`, `top5_correct`.
+
+Common batch fields for block-parallel algorithms:
+
+| Field | Shape | Meaning |
+|---|---|---|
+| `input_ids` | `[1, rows]` int64 | packed token stream |
+| `hidden_states` | `[1, rows, aux_width]` bf16 | concatenated captured-layer hidden states, `aux_width = len(layer_ids) * hidden` |
+| `loss_mask` | `[1, rows]` fp32 | 1 trains the row, 0 masks it |
+| `verifier_last_hidden_states` | `[1, rows, hidden]` bf16 | final hidden entering the Target LM Head, already normalized |
+| `document_ids` | `[1, rows]` int64 | document id per row, preventing cross-document pairing |
+| `position_ids` | `[1, rows]` int64 | contiguous position ids |
+
+`verifier_last_hidden_states` is already normalized, so the factory must replace the verifier norm with `Identity`; otherwise RMSNorm is applied twice.
+
+Optional interfaces:
+
+- `get_trainer_kwargs()`: resolve CLI options into the kwargs the model loss needs;
+- `load_embedding(path, embedding_key=...)` / `load_vocab_mapping(path)`: custom embedding and `t2d` / `d2t` loading;
+- `export_for_vllm(dtype=..., device="cpu")`: custom publication snapshot; without it the trainer walks `named_parameters()`.
+
+#### Step 1: register CLI arguments
+
+File: `vime/utils/arguments.py`, function `add_external_draft_training_arguments`.
+
+```python
+group.add_argument("--draft-algorithm", choices=["eagle3", "dspark", "dflash2", "foo"], default="eagle3")
+group.add_argument("--draft-foo-block-size", type=int, default=None)  # only for block-parallel algorithms
+group.add_argument("--draft-foo-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}')
+```
+
+Prefix new options with `--draft-<algorithm>-`. `feature_collector.py` reads `args.draft_<algorithm>_block_size` directly and `config.py` registers parameters under the same name, so following the convention avoids extra branches.
+
+#### Step 2: register the sample algorithm name
+
+File: `vime/backends/speculative_training/feature_schema.py`.
+
+```python
+_ALGORITHMS = {"eagle3", "dspark", "dflash2", "foo"}
+```
+
+Every `DraftFeatureSample` carries `algorithm`, validated on enqueue and deserialization; without the name it fails with `Unsupported Draft feature algorithm`.
+
+#### Step 3: resolve configuration and fail early
+
+File: `vime/backends/speculative_training/config.py`.
+
+Add three pieces in `validate_external_draft_args`:
+
+```python
+if algorithm not in {"eagle3", "dspark", "dflash2", "foo"}:
+    raise ValueError(...)
+
+expected_methods = {
+    "eagle3": {"eagle", "eagle3"},
+    "dspark": {"dspark"},
+    "dflash2": {"dflash"},
+    "foo": {"foo"},
+}[algorithm]
+```
+
+```python
+elif algorithm == "foo":
+    args.draft_foo_block_size = resolve_foo_block_size(args)
+```
+
+Model the block-size resolver on `resolve_dflash2_block_size`:
+
+```python
+def resolve_foo_block_size(args):
+    value = getattr(args, "draft_foo_block_size", None)
+    if value is None:
+        value = _draft_config_value(load_draft_checkpoint_config(args), ("block_size",))
+    if value is None:
+        raise ValueError(
+            f"foo checkpoint {args.draft_model_path!r} config.json does not define block_size; "
+            "pass --draft-foo-block-size explicitly"
+        )
+    value = int(value)
+    if value < 2:
+        raise ValueError("foo block size must be at least 2")
+    return value
+```
+
+If the algorithm does not support `--draft-save-hf`, reject it here as well; for a block-parallel algorithm, add `--draft-foo-max-anchors` to `positive_names`. If the checkpoint declares capture layers under a new key, add it to `_DRAFT_CAPTURE_LAYER_ID_KEYS`, or parse it in a dedicated branch like `dspark` / `dflash2` in `resolve_feature_layer_ids`. Validate at startup so the error names the offending parameter.
+
+#### Step 4: update the collection window rules
+
+File: `vime/backends/speculative_training/feature_collector.py`, `_maybe_collect_sample`.
+
+```python
+min_rows = self.block_size + 2 if self.algorithm in ("dspark", "dflash2", "foo") else 3
+min_response = self.block_size + 1 if self.algorithm in ("dspark", "dflash2", "foo") else 2
+```
+
+A block-parallel algorithm needs at least `block_size + 2` rows and a response of at least `block_size + 1` rows. Forgetting this does not raise: every sample is silently dropped as too short, and the log shows `collect accepted=0`. Sequence-level algorithms such as eagle3 do not need this change.
+
+#### Step 5: wire the trainer dispatch
+
+File: `vime/backends/speculative_training/draft_trainer.py`. Five places:
+
+```python
+from .backends.foo import collate_foo_samples, compute_foo_loss, foo_trainer_kwargs
+
+# 1) built-in factory table, _load_draft_model
+"foo": "vime.backends.speculative_training.factories.speculators_foo.build_model",
+
+# 2) trainer kwargs, ExternalDraftTrainer.__init__
+elif self.algorithm == "foo":
+    self.algorithm_train_kwargs = foo_trainer_kwargs(raw_model, args)
+
+# 3) collate dispatch, ExternalDraftTrainer.train
+elif self.algorithm == "foo":
+    batch = collate_foo_samples(samples, self.device, block_size=int(self.args.draft_foo_block_size))
+
+# 4) loss dispatch, ExternalDraftTrainer.train
+loss, metrics = compute_foo_loss(self.model, batch, self.algorithm_train_kwargs)
+
+# 5) extra loss metric names, ExternalDraftTrainer.train
+loss_config = self.algorithm_train_kwargs.get("loss_config", {})
+loss_metric_names = tuple(sorted(f"{name}_loss" for name in loss_config))
+```
+
+Two more places depend on algorithm semantics:
+
+- `_training_only_tensor()`: filter verifier heads, `t2d` / `d2t`, and tensors shared with the Target (embedding, LM head) out of the publication snapshot;
+- `prepare_publish_snapshot()`: for block-parallel algorithms whose engine rebuilds fused KV buffers, put all `.self_attn.` tensors first.
+
+#### Step 6: implement the data and loss adapters
+
+File: `vime/backends/speculative_training/backends/foo.py`.
+
+A block-parallel algorithm can reuse `common.py`; the DFlash2 backend is only 50 lines:
+
+```python
+def collate_foo_samples(samples, device, *, block_size):
+    return collate_block_samples(samples, device, block_size=block_size, algorithm="foo")
+
+
+def foo_trainer_kwargs(model, args):
+    train_kwargs, _ = model.get_trainer_kwargs(
+        loss_fn=str(args.draft_foo_loss_fn),
+        loss_implementation="eager" if current_platform().is_npu else "fused",
+    )
+    return train_kwargs
+
+
+compute_foo_loss = compute_block_loss
+```
+
+Also add `"foo": "Foo"` to `_LABELS` in `common.py` and export the new functions from `backends/__init__.py`.
+
+A sequence-level algorithm (eagle3, for example) implements its own token alignment and metric normalization: `align_eagle3_sample` shows the p / p+1 / p+2 alignment, and `compute_eagle3_loss` shows how to convert Speculators' `full_acc_*` metrics into the trainer's `loss_sum` / `token_count`.
+
+#### Step 7: provide the model factory
+
+File: `vime/backends/speculative_training/factories/speculators_foo.py`, signature `build_model(args, device)`.
+
+```python
+def build_model(args, device):
+    config = FooSpeculatorConfig.from_dict(...)  # translate the checkpoint config
+    model, info = FooDraftModel.from_pretrained(
+        args.draft_model_path,
+        config=config,
+        output_loading_info=True,
+    )
+    if info.get("missing_keys") or info.get("mismatched_keys"):
+        raise ValueError(...)
+    model.verifier_norm = torch.nn.Identity()  # the Actor already captured the normalized tensor
+    model = model.to(device=device, dtype=torch.bfloat16)
+    return model
+```
+
+Validate at least: hidden size matches the Target, capture layers and block size match the checkpoint declaration, and the checkpoint weights are complete. The DFlash2 factory also enforces dense Qwen3, the full vocabulary, `selector_top_k`, and `conv_group_size`; copy its structure.
+
+If you do not want a factory, point `--draft-model-factory-path` at any `callable(args, device)`. The trainer checks that the returned module's `forward` accepts the common batch fields.
+
+#### DFlash2 as a complete example
+
+| Integration point | Actual DFlash2 code |
+|---|---|
+| CLI options | the seven `--draft-dflash2-*` flags in `vime/utils/arguments.py` |
+| Sample algorithm name | `feature_schema.py::_ALGORITHMS` |
+| Config and block size | `config.py::resolve_dflash2_block_size`, `validate_external_draft_args` |
+| Collection window | the block-parallel branch in `feature_collector.py` |
+| Trainer dispatch | the dflash2 branches and publication filtering/sorting in `draft_trainer.py` |
+| Data / loss | `backends/dflash2.py`, reusing `backends/common.py` |
+| Model factory | `factories/speculators_dflash2.py` |
+| Tests | `tests/speculative_training/test_dflash2_backend.py`, `tests/test_qwen3_4B_dflash2_npu.py` |
+
+#### Validation checklist
+
+1. **Unit tests**: collate (cross-document tail masking, foreign-algorithm rejection, short-window rejection), loss / metric normalization, publish filtering and sorting.
+2. **One-round smoke**: collect logs `accepted > 0`, train logs `trained=1`, `draft_latest.pt` is written, and every publish session returns 200.
+3. **Three-round E2E**: run `tests/draft_update_checks.py` and confirm `draft_version` increments, every publish session returns 200, each round's `spec_accept_length` stays above the floor, and the last round keeps at least 70% of the first (the DFlash2 floor is 2.0).
+4. Confirm the engines never restart and the next rollout serves the new `draft_version`.
+
+#### Common pitfalls
+
+- **Mismatched capture layers**: an eagle3 checkpoint must declare `eagle_aux_hidden_state_layer_ids`; dspark / dflash2 prefer the checkpoint declaration. Without it vLLM silently falls back to its own layers and training no longer matches serving.
+- **Missing block tail mask**: block-parallel anchors must not cross documents. `common.collate_block_samples` clears the trailing `block_size` rows of every document; do not omit this in a custom collator.
+- **Publishing shared tensors**: never publish the embedding, LM head, verifier heads, or `t2d` / `d2t`; they overwrite the Target or flip the engine's weight-ownership flags.
+- **`self_attn` ordering**: packed weight sync chunks at 1 GiB and the engine rebuilds fused KV buffers at the end of every chunk; `.self_attn.` must come first or the rebuild fails on meta-device tensors.
+- **Fused loss on NPU**: Triton kernels do not run on Ascend; force `loss_implementation="eager"` in the factory and confirm the installed Speculators provides an explicit `tv_loss_fn`.
+- **Changing the sample format without a version bump**: `FEATURE_SCHEMA_VERSION` rejects incompatible cached and queued samples; increment it when field shapes change.
