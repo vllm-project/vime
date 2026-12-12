@@ -50,6 +50,9 @@ matching trainer init info. Set `VIME_ACCELERATOR=cuda` or `VIME_ACCELERATOR=npu
 to select the platform explicitly, or let Accelerator detect it.
 For compatibility, the CLI accepts `sparse_nccl` on GPU and `sparse_hccl` on NPU.
 It checks the platform and converts the name to `sparse` before training starts.
+When using `--vllm-config`, omit `weight_transfer_config` from server group overrides
+to use automatic selection. An explicit `backend` must match the one selected by
+Accelerator or startup will fail.
 
 The installed vLLM must provide `SparseNCCLTrainerInitInfo`,
 `SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`, and the sparse

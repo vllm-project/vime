@@ -43,6 +43,7 @@ def _patch_vllm_server_fields(monkeypatch):
                 "per_request_spec_decode_metrics",
                 "max_num_seqs",
                 "kv_transfer_config",
+                "weight_transfer_config",
                 "logprobs_mode",
             }
         ),
@@ -605,16 +606,42 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
 
 @pytest.mark.unit
 @pytest.mark.parametrize("platform,backend", [("cuda", "sparse_nccl"), ("npu", "sparse_hccl")])
-def test_compute_server_args_selects_sparse_receiver(vllm_args, monkeypatch, platform, backend):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_compute_server_args_selects_sparse_receiver(vllm_args, monkeypatch, platform, backend, explicit):
     monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
     monkeypatch.setenv("VIME_ACCELERATOR", platform)
     vllm_args.update_weight_mode = "delta"
     vllm_args.update_weight_transport = "sparse"
     server_args, check_fields = mod._compute_server_args(
-        vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000
+        vllm_args,
+        rank=0,
+        dist_init_addr=None,
+        host="127.0.0.1",
+        port=8000,
+        vllm_overrides={"weight_transfer_config": {"backend": backend}} if explicit else None,
     )
     assert "weight_transfer_config" in check_fields
     assert server_args["weight_transfer_config"] == {"backend": backend}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "platform,override", [("cuda", {"backend": "nccl"}), ("npu", {"backend": "sparse_nccl"}), ("cuda", None)]
+)
+def test_sparse_receiver_rejects_conflicting_group_config(vllm_args, monkeypatch, platform, override):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
+    vllm_args.update_weight_mode = "delta"
+    vllm_args.update_weight_transport = "sparse"
+    with pytest.raises(ValueError, match=r"weight_transfer_config\.backend"):
+        mod._compute_server_args(
+            vllm_args,
+            rank=0,
+            dist_init_addr=None,
+            host="127.0.0.1",
+            port=8000,
+            vllm_overrides={"weight-transfer-config": override},
+        )
 
 
 @pytest.mark.unit

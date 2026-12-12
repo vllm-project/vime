@@ -35,6 +35,8 @@ VIME 将权重导出为 HF checkpoint
 两个平台都使用 `sparse`。Accelerator 自动探测平台，也可以通过 `VIME_ACCELERATOR=cuda`
 或 `VIME_ACCELERATOR=npu` 显式指定。旧脚本仍可在 GPU 上传入 `sparse_nccl`，在 NPU 上传入
 `sparse_hccl`。CLI 会检查名称是否匹配当前平台，匹配后统一转换为 `sparse`。
+使用 `--vllm-config` 时，建议省略各服务组的 `weight_transfer_config`。
+如果显式指定，`backend` 必须与 Accelerator 选择的后端一致，否则启动前会报错。
 
 vLLM 依赖需包含 `SparseNCCLTrainerInitInfo`、`SparseNCCLTrainerWeightTransferEngine.send_weight_chunk`
 及 sparse checkpoint loader；NPU 还需对应的 vLLM-Ascend 引擎。

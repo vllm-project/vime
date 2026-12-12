@@ -460,6 +460,7 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
     monkeypatch.setattr(updater_module.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr(updater_module.dist, "broadcast_object_list", lambda *a, **kw: None)
     monkeypatch.setattr(updater_module.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(updater_module.accelerator, "weight_transfer_init_info", lambda transport, **kwargs: kwargs)
     monkeypatch.setattr(
         updater_module.WeightTransferTrainerFactory,
         "trainer_init",
