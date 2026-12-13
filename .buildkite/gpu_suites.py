@@ -114,7 +114,6 @@ SUITES = {
         ("test_qwen2.5_0.5B_score_centering.py", 2, "", {}),
         ("test_qwen2.5_0.5B_debug_train_dump_e2e.py", 8, "", {}),
         ("test_qwen3_4B_external_pd.py", 6, "", {"VIME_TEST_UPDATE_MODE": "delta"}),
-        ("test_agent_sunabako_codex_e2e.py", 8, "", {}),
     ],
     "vime-customized": [
         ("test_qwen2_5_0_5B_non_colocate_pp.py", 4, "", {}),
@@ -132,6 +131,11 @@ SUITES = {
         ("test_qwen3_4B_ckpt.py", 8, "--save-optimizer cpu --load-optimizer cpu", {}),
         ("test_qwen3_4B_ckpt.py", 8, "--save-optimizer cpu --load-optimizer gpu", {}),
         ("test_qwen3_4B_ckpt.py", 8, "--async-save", {}),
+    ],
+    # Opt-in: requires a privileged or user-namespace-enabled cluster queue
+    # (rejected by h100-isolated Pod Security Admission).
+    "agent-e2e": [
+        ("test_agent_sunabako_codex_e2e.py", 8, "", {}),
     ],
 }
 
