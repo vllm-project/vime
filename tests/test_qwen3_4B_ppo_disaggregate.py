@@ -140,10 +140,6 @@ megatron:
     role: critic
     overrides:
       lr: 0.00001
-  - name: default
-    role: actor
-    overrides:
-      lr: 0.000001
 """
         )
         config.flush()

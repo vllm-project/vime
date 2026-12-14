@@ -128,7 +128,6 @@ class UpdateWeightFromSparse:
         quantization_config: dict[str, int | str | list[str]] | None,
     ) -> None:
         self.args = args
-        self.model = model
         self.weight_version = 0
         self._iterator = SparseHFExporter(
             args,
@@ -227,6 +226,10 @@ class UpdateWeightFromSparse:
         self.disconnect_rollout_engines()
         self._suspended_baseline = baseline
 
+    @staticmethod
+    def _receiver_versions(engines: Sequence[ActorHandle]) -> list[str | None]:
+        return ray.get([engine.get_weight_version.remote() for engine in engines])
+
     def _can_resume_baseline(self, engines) -> bool:
         decision = [False]
         baseline = getattr(self, "_suspended_baseline", None)
@@ -234,7 +237,7 @@ class UpdateWeightFromSparse:
             try:
                 identities, version = baseline
                 if tuple(engine._actor_id for engine in engines) == identities and version == self.weight_version:
-                    versions = ray.get([engine.get_weight_version.remote() for engine in engines])
+                    versions = self._receiver_versions(engines)
                     decision[0] = bool(versions) and all(value == str(version) for value in versions)
             except Exception:
                 logger.warning("Cannot verify suspended sparse baseline; sending a fresh seed", exc_info=True)
@@ -245,34 +248,34 @@ class UpdateWeightFromSparse:
         return {}
 
     def _ensure_export_index(self) -> None:
-        if self._index is not None:
-            if self.args.offload_train:
-                # Layout is static across sleep; reacquire live parameter objects
-                # without repeating conversion probes or the slot-table exchange.
-                error = None
-                try:
-                    local_weights = self._iterator.local_weights()
-                    for record in self._index:
-                        param = local_weights.get(record.megatron_name)
-                        if (param is None) != (record.param is None) or (
-                            param is not None
-                            and (param.shape != record.param.shape or param.dtype != record.param.dtype)
-                        ):
-                            raise ValueError(f"Sparse export layout changed after offload: {record.megatron_name}")
-                except BaseException as exc:
-                    error = exc
-                failed, _ = self._sync_update_state(error)
-                if failed:
-                    self._raise_synchronized_error(error, "export-index refresh")
-                if any(record.gather_group is not dist.group.WORLD for record in self._index):
-                    self._gather_workspaces.clear()
-                for record in self._index:
-                    record.param = local_weights.get(record.megatron_name)
-                    # None means local-only to _GatherQueue, so retain an
-                    # explicit group and refresh it after wake_up recreates WORLD.
-                    record.gather_group = dist.group.WORLD
+        if self._index is None:
+            self._index = build_export_index(self._iterator)
             return
-        self._index = build_export_index(self._iterator, self.model)
+        if not self.args.offload_train:
+            return
+
+        # Validate the restored layout on every rank before replacing live references.
+        error = None
+        try:
+            local_weights = self._iterator.local_weights()
+            for record in self._index:
+                param = local_weights.get(record.megatron_name)
+                if (param is None) != (record.param is None) or (
+                    param is not None and (param.shape != record.param.shape or param.dtype != record.param.dtype)
+                ):
+                    raise ValueError(f"Sparse export layout changed after offload: {record.megatron_name}")
+        except BaseException as exc:
+            error = exc
+        failed, _ = self._sync_update_state(error)
+        if failed:
+            self._raise_synchronized_error(error, "export-index refresh")
+
+        if any(record.gather_group is not dist.group.WORLD for record in self._index):
+            self._gather_workspaces.clear()
+        for record in self._index:
+            record.param = local_weights.get(record.megatron_name)
+            # Wake-up can recreate WORLD. None would route the row to the local-only path.
+            record.gather_group = dist.group.WORLD
 
     def _begin_update(self) -> None:
         if dist.get_rank() != 0:
@@ -288,7 +291,7 @@ class UpdateWeightFromSparse:
         assert self._client is not None
         self._client.finish_weight_update(str(self.weight_version))
         if self._requires_full_seed or getattr(self.args, "ci_test", False):
-            versions = ray.get([engine.get_weight_version.remote() for engine in self.rollout_engines])
+            versions = self._receiver_versions(self.rollout_engines)
             if not versions or any(version != str(self.weight_version) for version in versions):
                 raise RuntimeError(
                     f"Sparse weight sync expected receiver version {self.weight_version}, got {versions}"

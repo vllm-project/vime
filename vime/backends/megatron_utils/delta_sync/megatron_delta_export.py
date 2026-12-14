@@ -20,7 +20,6 @@ Probe buffers and output scans remain dense and can grow with TP size.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -30,8 +29,6 @@ from vime.utils import accelerator
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
-
-logger = logging.getLogger(__name__)
 
 _DTYPE_INT = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
@@ -54,7 +51,7 @@ class McoreParamExport:
     dtype: torch.dtype | None = None
 
 
-def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
+def build_export_index(iterator) -> list[McoreParamExport]:
     """Use VIME's global parameter directory; all ranks visit the same rows.
 
     src_rank chooses the PP owner within each TP lane. It is not a global
@@ -65,7 +62,6 @@ def build_export_index(iterator, megatron_model) -> list[McoreParamExport]:
 
     from .sparse_hf_export import SparseHFProbe
 
-    del megatron_model  # The iterator owns the live model used by full export.
     local_weights = iterator.local_weights()
     rank = torch.distributed.get_rank()
     index = []

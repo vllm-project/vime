@@ -23,7 +23,6 @@ Run:
     python -m pytest -q tests/test_sparse_weight_sync.py
 """
 
-import ast
 import importlib
 import os
 import pathlib
@@ -33,6 +32,7 @@ import types
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from unittest.mock import patch as mock_patch
 
 import pytest
@@ -177,7 +177,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
         dspark_enabled=False,
     )
     iterator = SparseHFExporter(args, model, model_name="qwen3moe", quantization_config=None)
-    index = build_export_index(iterator, model)
+    index = build_export_index(iterator)
     assert all(record.param is None or record.param.device.type == accelerator.device_type() for record in index)
 
     # Exercise PP placeholders with FP32 owner rows alongside BF16 matrices.
@@ -185,7 +185,7 @@ def _compare_sparse_with_full_weights(model, cfg_dir, rank):
         if record.param is not None and record.param.ndim == 1:
             record.param.data = record.param.data.float()
     iterator = SparseHFExporter(args, model, model_name="qwen3moe", quantization_config=None)
-    index = build_export_index(iterator, model)
+    index = build_export_index(iterator)
     assert {record.dtype for record in index} == {torch.bfloat16, torch.float32}
 
     def export():
@@ -346,8 +346,9 @@ class _TPShardModel(torch.nn.Module):
             self.weight.data.copy_(weight[self.rank * 2 : self.rank * 2 + 2])
 
 
-def _make_updater(**args):
-    instance = updater_module.UpdateWeightFromSparse.__new__(updater_module.UpdateWeightFromSparse)
+def _make_updater(module=None, **args):
+    cls = (module or updater_module).UpdateWeightFromSparse
+    instance = cls.__new__(cls)
     instance.args = SimpleNamespace(**args)
     instance._client = object()
     instance._failed = False
@@ -1411,7 +1412,7 @@ def test_coordinates_directory_retains_shards_and_deduplicates_replicas(
         param_infos=[info],
         local_weights=lambda: {name: torch.zeros(4)} if local else {},
     )
-    (record,) = export.build_export_index(iterator, [])
+    (record,) = export.build_export_index(iterator)
     assert record.contributes is expected
     assert (record.param is not None) is local
 
@@ -1493,29 +1494,38 @@ def test_sparse_gather_cpu_oversized_slots_and_total_receive_budget(tmp_path, cp
     mp.spawn(cpu_gather, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2, join=True)
 
 
+def _load_cpu_module(name, stubs):
+    """Load a private copy so CPU doubles cannot replace the accelerator tests' modules."""
+    # Finding the parent package can initialize the Ascend adaptor in a spawned worker.
+    with mock_patch.object(sys, "argv", [sys.argv[0]]):
+        spec = importlib.util.find_spec(f"vime.backends.megatron_utils.{name}")
+    module = importlib.util.module_from_spec(spec)
+    with _unit_stubs.isolated_sys_modules((*stubs, "ray", "ray.actor")):
+        _unit_stubs.install_ray_stub()
+        sys.modules.update(stubs)
+        spec.loader.exec_module(module)
+    return module
+
+
+def _cpu_updater_module():
+    return _load_cpu_module(
+        "update_weight.update_weight_from_sparse",
+        {
+            "vime.backends.megatron_utils.update_weight.common": SimpleNamespace(VimeRayWeightSyncClient=None),
+            "vllm.distributed.weight_transfer.factory": SimpleNamespace(WeightTransferTrainerFactory=None),
+            "vllm.distributed.weight_transfer.sparse_nccl_engine": SimpleNamespace(SparseWeightPatch=SimpleNamespace),
+        },
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("offload,fail_update", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("with_ref,with_teacher", [(False, False), (True, False), (False, True), (True, True)])
 def test_sparse_update_restores_actor_before_seed_and_snapshot(
     coordinate_converter, monkeypatch, offload, fail_update, with_ref, with_teacher
 ):
-    # Execute the complete production init and switch methods. Isolate heavyweight
-    # training bootstrap, while using real tensors and the HF/delta converters.
-    from unittest.mock import MagicMock
-
     probe_module, _, converter = coordinate_converter
     export = importlib.import_module("vime.backends.megatron_utils.delta_sync.megatron_delta_export")
-    source = pathlib.Path(__file__).resolve().parents[1] / "vime/backends/megatron_utils/actor.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    actor_class = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MegatronTrainRayActor")
-    actor_class.body = [
-        n
-        for n in actor_class.body
-        if isinstance(n, ast.FunctionDef) and n.name in {"init", "_switch_model", "update_weights"}
-    ]
-    for method in actor_class.body:
-        method.decorator_list = []
-    isolated = ast.Module(body=[actor_class], type_ignores=[])
     live = torch.nn.Parameter(torch.tensor([1.0, 2.0, 3.0, 4.0]))
     original = live.detach().clone()
     name = "module.module.decoder.final_layernorm.weight"
@@ -1545,39 +1555,37 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
                 for key, value in self.source_getter():
                     value.copy_(self.weights[tag][key])
 
-    mpu = MagicMock()
-    mpu.get_virtual_pipeline_model_parallel_world_size.return_value = 1
-    distributed = MagicMock()
-    distributed.get_rank.return_value = 0
-    namespace = dict(
-        TrainRayActor=Base,
-        TensorBackuper=Backuper,
-        mpu=mpu,
-        dist=distributed,
-        init=MagicMock(),
-        megatron_lifecycle=MagicMock(),
-        accelerator=MagicMock(),
-        is_megatron_main_rank=lambda: False,
-        TrainProfiler=MagicMock(),
-        load_hf_config=MagicMock(return_value=SimpleNamespace()),
-        AutoTokenizer=MagicMock(),
-        get_gloo_group=lambda: None,
-        initialize_model_and_optimizer=lambda *a: ([live], None, None, -1),
-        named_params_and_buffers=lambda *a: [(name, live)],
-        create_weight_updater=MagicMock(),
-        clear_memory=MagicMock(),
-        monkey_patch_torch_dist=MagicMock(),
-        register_default_process_group=MagicMock(),
-        os=os,
-        timedelta=timedelta,
-        ray=SimpleNamespace(get=lambda value: value),
-        nullcontext=nullcontext,
-        reload_process_groups=lambda: events.append("reload"),
-        print_memory=MagicMock(),
-        torch_memory_saver=SimpleNamespace(disable=nullcontext),
+    stubs = {
+        f"vime.backends.megatron_utils.{module}": MagicMock()
+        for module in ("checkpoint", "cp_utils", "data", "hf_checkpoint_saver", "initialize", "loss", "model")
+    }
+    stubs.update(
+        {
+            "torch_memory_saver": SimpleNamespace(torch_memory_saver=SimpleNamespace(disable=nullcontext)),
+            "transformers": MagicMock(),
+            "vime.observability.logging_utils": MagicMock(),
+            "vime.observability.train_metric_utils": MagicMock(),
+            "vime.ray.train_actor": SimpleNamespace(TrainRayActor=Base),
+            "vime.utils.data": MagicMock(),
+        }
     )
-    exec(compile(isolated, str(source), "exec", flags=__import__("__future__").annotations.compiler_flag), namespace)
-    actor = namespace["MegatronTrainRayActor"]()
+    module = _load_cpu_module("actor", stubs)
+    module.TensorBackuper = Backuper
+    module.mpu = MagicMock()
+    module.mpu.get_virtual_pipeline_model_parallel_world_size.return_value = 1
+    module.dist = SimpleNamespace(get_rank=lambda: 0, barrier=lambda **kw: None)
+    module.megatron_lifecycle = MagicMock()
+    module.is_megatron_main_rank = lambda: False
+    module.TrainProfiler = MagicMock()
+    module.load_hf_config = lambda *a, **kw: SimpleNamespace()
+    module.get_gloo_group = lambda: None
+    module.initialize_model_and_optimizer = lambda *a: ([live], None, None, -1)
+    module.named_params_and_buffers = lambda *a: [(name, live)]
+    module.create_weight_updater = MagicMock()
+    module.clear_memory = module.print_memory = MagicMock()
+    module.monkey_patch_torch_dist = module.register_default_process_group = MagicMock()
+    module.reload_process_groups = lambda: events.append("reload")
+    actor = module.MegatronTrainRayActor()
 
     def load_other(tag, path):
         with torch.no_grad():
@@ -1604,7 +1612,8 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
         num_attention_heads=2,
         num_query_groups=1,
     )
-    actor.init(args, "actor", with_ref, with_teacher)
+    # Skip the training timer started by @with_defer.
+    module.MegatronTrainRayActor.init.__wrapped__(actor, args, "actor", with_ref, with_teacher)
     events.clear()
     # Already-active actor weights can be newer than their CPU backup. Do not
     # restore that stale backup at the resident-actor update boundary.
@@ -1683,34 +1692,7 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
 
 
 def _seed_publication_worker(rank, rendezvous, capacity, fail):
-    # Load the real seed/bucket methods without bootstrapping NPU dependencies.
-    source = (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse.py"
-    )
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    selected = []
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "_SparseFlushBucket":
-            selected.append(node)
-        elif isinstance(node, ast.ClassDef) and node.name == "UpdateWeightFromSparse":
-            node.body = [
-                n
-                for n in node.body
-                if isinstance(n, ast.FunctionDef)
-                and n.name in {"_send_seed", "_sync_publish_error", "_raise_synchronized_error"}
-            ]
-            selected.append(node)
-    namespace = {"torch": torch, "dist": dist, "SparseWeightPatch": SimpleNamespace}
-    exec(
-        compile(
-            ast.Module(body=selected, type_ignores=[]),
-            str(source),
-            "exec",
-            flags=__import__("__future__").annotations.compiler_flag,
-        ),
-        namespace,
-    )
+    module = _cpu_updater_module()
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
     visited, published = [], []
     try:
@@ -1728,16 +1710,10 @@ def _seed_publication_worker(rank, rendezvous, capacity, fail):
             if fail:
                 raise ValueError("injected first-chunk send failure")
 
-        def sync(error):
-            flag = torch.tensor([int(error is not None)], dtype=torch.int64)
-            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-            return bool(flag.item()), False
-
-        updater = namespace["UpdateWeightFromSparse"]()
-        updater.args = SimpleNamespace(update_weight_buffer_size=capacity)
+        module.get_gloo_group = lambda: dist.group.WORLD
+        updater = _make_updater(module, update_weight_buffer_size=capacity)
         updater._iterator = SimpleNamespace(get_hf_weight_chunks=chunks)
         updater._publish_flush = publish
-        updater._sync_update_state = sync
         if fail:
             with pytest.raises((ValueError, RuntimeError)):
                 updater._send_seed()
@@ -1764,18 +1740,8 @@ def test_seed_publication_result_precedes_next_export_collective(tmp_path, cpu_g
 
 @pytest.mark.unit
 @pytest.mark.parametrize("retry_failure", [None, "cleanup", "seed", "finish", "version"])
-def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gather, retry_failure):
-    # Run the production recovery state machine with a receiver session double.
-    # Tensor writes and comparisons are real; no NPU/bootstrap dependencies.
-    import logging
-    import socket
-
-    source = (
-        pathlib.Path(__file__).resolve().parents[1]
-        / "vime/backends/megatron_utils/update_weight/update_weight_from_sparse.py"
-    )
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "UpdateWeightFromSparse")
+def test_partial_update_reconnect_stays_paused_until_full_seed(cpu_gather, retry_failure):
+    module = _cpu_updater_module()
     expected = torch.tensor([9.0, 8.0])
     receiver = torch.tensor([1.0, 2.0])
     state = {"active": False, "version": "1", "resumes": 0, "failure": None}
@@ -1813,107 +1779,81 @@ def test_partial_update_reconnect_stays_paused_until_full_seed(tmp_path, cpu_gat
             state["version"] = "wrong" if state["failure"] == "version" else version
 
     trainer = SimpleNamespace(shutdown=lambda: None)
-    namespace = dict(
-        torch=torch,
-        dist=SimpleNamespace(
-            get_rank=lambda: 0, barrier=lambda **kw: None, broadcast_object_list=lambda *a, **kw: None
-        ),
-        ray=SimpleNamespace(
-            get=lambda refs: refs,
-            _private=SimpleNamespace(services=SimpleNamespace(get_node_ip_address=lambda: "127.0.0.1")),
-        ),
-        get_gloo_group=lambda: None,
-        socket=socket,
-        logger=logging.getLogger(__name__),
-        VimeRayWeightSyncClient=Client,
-        accelerator=SimpleNamespace(weight_transfer_init_info=lambda *a, **kw: kw, synchronize=lambda: None),
-        WeightTransferTrainerFactory=SimpleNamespace(trainer_init=lambda *a, **kw: trainer),
-        validate_export_weights=lambda index: None,
-        prime_delta_snapshots=lambda index, snapshots, **kw: snapshots.update(weight=expected.clone()),
+    module.dist = SimpleNamespace(
+        get_rank=lambda: 0, barrier=lambda **kw: None, broadcast_object_list=lambda *a, **kw: None
     )
-    exec(
-        compile(
-            ast.Module(body=[node], type_ignores=[]),
-            str(source),
-            "exec",
-            flags=__import__("__future__").annotations.compiler_flag,
-        ),
-        namespace,
-    )
-    monkeypatch = pytest.MonkeyPatch()
-    try:
-        cls = namespace["UpdateWeightFromSparse"]
-        updater = cls.__new__(cls)
-        updater.args = SimpleNamespace(rollout_num_gpus_per_engine=1, vllm_pipeline_parallel_size=1)
-        updater.weight_version = 1
-        updater._client = Client()
-        updater._trainer = trainer
-        updater._seeded, updater._failed, updater._requires_full_seed = True, False, False
-        updater._needs_reconnect, updater._payload_started = False, False
-        updater._index, updater._snapshots, updater._gather_workspaces = [], {"weight": receiver.clone()}, {}
-        updater.rollout_engines = [engine]
-        updater._ensure_export_index = lambda: None
-        updater._sync_update_state = lambda error: (error is not None, updater._payload_started)
+    module.get_gloo_group = lambda: None
+    module.VimeRayWeightSyncClient = Client
+    module.accelerator = SimpleNamespace(weight_transfer_init_info=lambda *a, **kw: kw, synchronize=lambda: None)
+    module.WeightTransferTrainerFactory = SimpleNamespace(trainer_init=lambda *a, **kw: trainer)
+    module.validate_export_weights = lambda index: None
+    module.prime_delta_snapshots = lambda index, snapshots, **kw: snapshots.update(weight=expected.clone())
 
-        def partial_delta():
-            updater._payload_started = True
-            receiver[0] = expected[0]
-            raise ValueError("second chunk validation failed")
+    updater = _make_updater(module, rollout_num_gpus_per_engine=1, vllm_pipeline_parallel_size=1)
+    updater._client = Client()
+    updater._trainer = trainer
+    updater._snapshots["weight"] = receiver.clone()
+    updater.rollout_engines = [engine]
+    updater._ensure_export_index = lambda: None
+    updater._sync_update_state = lambda error: (error is not None, updater._payload_started)
 
-        updater._send_sparse_delta = partial_delta
-        with pytest.raises(ValueError, match="second chunk"):
-            updater.update_weights()
-        assert updater._requires_full_seed and updater._failed
-        assert not torch.equal(receiver, expected)
-        updater.connect_rollout_engines([engine], None)
-        assert updater._requires_full_seed and not updater._seeded
-        assert not updater._snapshots and state["resumes"] == 0
-        state["failure"] = "cleanup" if retry_failure == "cleanup" else None
+    def partial_delta():
+        updater._payload_started = True
+        receiver[0] = expected[0]
+        raise ValueError("second chunk validation failed")
+
+    updater._send_sparse_delta = partial_delta
+    with pytest.raises(ValueError, match="second chunk"):
+        updater.update_weights()
+    assert updater._requires_full_seed and updater._failed
+    assert not torch.equal(receiver, expected)
+    updater.connect_rollout_engines([engine], None)
+    assert updater._requires_full_seed and not updater._seeded
+    assert not updater._snapshots and state["resumes"] == 0
+    state["failure"] = "cleanup" if retry_failure == "cleanup" else None
+    with pytest.raises(RuntimeError, match="old receiver session"):
+        updater.update_weights()
+    assert updater._requires_full_seed and state["resumes"] == 0
+
+    state["failure"] = retry_failure if retry_failure != "cleanup" else None
+    updater.connect_rollout_engines([engine], None)
+    # A failed cleanup still leaves the old session active. Clean it on the
+    # next failed start; it must remain paused throughout.
+    if state["active"]:
         with pytest.raises(RuntimeError, match="old receiver session"):
             updater.update_weights()
-        assert updater._requires_full_seed and state["resumes"] == 0
-
-        state["failure"] = retry_failure if retry_failure != "cleanup" else None
+        assert state["resumes"] == 0
         updater.connect_rollout_engines([engine], None)
-        # A failed cleanup still leaves the old session active. Clean it on the
-        # next failed start; it must remain paused throughout.
+
+    def full_seed():
+        events.append("seed")
+        updater._payload_started = True
+        if state["failure"] == "seed":
+            raise ValueError("recovery seed failed")
+        receiver.copy_(expected)
+
+    updater._send_seed = full_seed
+    updater._send_sparse_delta = lambda: pytest.fail("partial receiver requires full seed")
+    if retry_failure in {"seed", "finish", "version"}:
+        with pytest.raises((ValueError, RuntimeError)):
+            updater.update_weights()
+        assert updater._requires_full_seed and state["resumes"] == 0
+        state["failure"] = None
+        updater.connect_rollout_engines([engine], None)
         if state["active"]:
             with pytest.raises(RuntimeError, match="old receiver session"):
                 updater.update_weights()
-            assert state["resumes"] == 0
-            updater.connect_rollout_engines([engine], None)
-
-        def full_seed():
-            events.append("seed")
-            updater._payload_started = True
-            if state["failure"] == "seed":
-                raise ValueError("recovery seed failed")
-            receiver.copy_(expected)
-
-        updater._send_seed = full_seed
-        updater._send_sparse_delta = lambda: pytest.fail("partial receiver requires full seed")
-        if retry_failure in {"seed", "finish", "version"}:
-            with pytest.raises((ValueError, RuntimeError)):
-                updater.update_weights()
             assert updater._requires_full_seed and state["resumes"] == 0
-            state["failure"] = None
             updater.connect_rollout_engines([engine], None)
-            if state["active"]:
-                with pytest.raises(RuntimeError, match="old receiver session"):
-                    updater.update_weights()
-                assert updater._requires_full_seed and state["resumes"] == 0
-                updater.connect_rollout_engines([engine], None)
-            updater.update_weights()
-            assert not updater._requires_full_seed and state["resumes"] == 1
-            assert torch.equal(receiver, expected)
-        else:
-            updater.update_weights()
-            assert events[-2:] == ["seed", "resume"]
-            assert not updater._requires_full_seed and state["resumes"] == 1
-            assert state["version"] == str(updater.weight_version)
-            assert torch.equal(receiver, expected)
-    finally:
-        monkeypatch.undo()
+        updater.update_weights()
+        assert not updater._requires_full_seed and state["resumes"] == 1
+        assert torch.equal(receiver, expected)
+    else:
+        updater.update_weights()
+        assert events[-2:] == ["seed", "resume"]
+        assert not updater._requires_full_seed and state["resumes"] == 1
+        assert state["version"] == str(updater.weight_version)
+        assert torch.equal(receiver, expected)
 
 
 if __name__ == "__main__":
