@@ -16,11 +16,11 @@
 CPU coordinate tests run with `-k test_coordinates_` without serving/NPU packages.
 The remaining tests run public loader, dtype, NaN and failure-state checks, then launch
 four workers for real NCCL/HCCL gather and one sparse/full weight comparison.
-The distributed test requires four visible GPUs or NPUs and Megatron Core;
-without four available devices, pytest reports it as skipped.
+The distributed test requires four visible GPUs or NPUs and Megatron Core.
+Selecting CUDA or NPU explicitly makes missing prerequisites an error.
 
 Run:
-    python -m pytest -q tests/test_sparse_hccl.py
+    python -m pytest -q tests/test_sparse_weight_sync.py
 """
 
 import ast
@@ -55,6 +55,10 @@ _device_shard = compact_shard_masks = shard_delta_mask = None
 GatherWorkspace = gather_slot_entries_to_rank0 = None
 
 
+def _require_accelerator():
+    return os.getenv("VIME_ACCELERATOR", "").lower() in {"cuda", "npu"}
+
+
 def _load_sparse_dependencies():
     global CheckpointWeightPatch, load_checkpoint_weight_patches
     global megatron_delta_export, gather_module, updater_module
@@ -62,7 +66,8 @@ def _load_sparse_dependencies():
     global GatherWorkspace, gather_slot_entries_to_rank0
     if updater_module is not None:
         return
-    pytest.importorskip("vllm", reason="Native sparse engine tests require vLLM")
+    if not _require_accelerator():
+        pytest.importorskip("vllm", reason="Native sparse engine tests require vLLM")
     from vllm.model_executor.model_loader.checkpoint_weight_patch import (
         CheckpointWeightPatch,
         load_checkpoint_weight_patches,
@@ -696,6 +701,8 @@ def distributed_rendezvous(tmp_path):
     """Reserve a unique store and checkpoint directory for the spawned ranks."""
     selected = accelerator.initialize_accelerator()
     if selected is None or selected.name not in {"cuda", "npu"} or selected.device_count() < TP * PP:
+        if _require_accelerator():
+            pytest.fail("Sparse integration requires four visible GPUs or NPUs")
         pytest.skip("Sparse integration requires four visible GPUs or NPUs")
     store = dist.TCPStore("127.0.0.1", 0, is_master=True, wait_for_workers=False, timeout=timedelta(seconds=120))
     yield store.port, str(tmp_path / "qwen3_moe")
@@ -1035,6 +1042,43 @@ def test_sparse_updates_do_not_replay_seed(updater):
     for _ in range(3):
         updater.update_weights()
     assert finishes == [2, 3, 4]
+
+
+@pytest.mark.unit
+def test_sparse_ci_rejects_stale_receiver_before_resume(updater, monkeypatch):
+    updater.args.ci_test = True
+    updater._client = SimpleNamespace(finish_weight_update=lambda version: None)
+    updater.rollout_engines = [
+        SimpleNamespace(get_weight_version=SimpleNamespace(remote=lambda: "0")),
+    ]
+    monkeypatch.setattr(updater_module.ray, "get", lambda refs: refs)
+    with pytest.raises(RuntimeError, match="expected receiver version 1"):
+        updater._finish_update()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "step, seed, payload, valid",
+    [
+        (0, True, False, False),  # missing initial payload
+        (1, False, True, False),  # Critic-only step changed the Actor
+        (2, True, True, False),  # unexpected reseed
+        (2, False, False, True),  # joint step with unchanged exported weights
+        (2, False, True, True),
+    ],
+)
+def test_sparse_ppo_ci_payload(updater, monkeypatch, step, seed, payload, valid):
+    updater.args = SimpleNamespace(
+        ci_test=True, use_critic=True, num_critic_only_steps=1, start_rollout_id=0, use_fault_tolerance=False
+    )
+    updater.weight_version = step
+    updater._seeded = not seed
+    updater._finish_update = lambda: None
+    updater._send_seed = updater._send_sparse_delta = lambda: setattr(updater, "_payload_started", payload)
+    monkeypatch.setattr(updater_module, "prime_delta_snapshots", lambda *args, **kwargs: None)
+    monkeypatch.setattr(updater_module.accelerator, "synchronize", lambda: None)
+    with nullcontext() if valid else pytest.raises(AssertionError, match=f"Sparse PPO step {step}"):
+        updater.update_weights()
 
 
 @pytest.mark.parametrize(

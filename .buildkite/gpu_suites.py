@@ -39,7 +39,7 @@ SUITES = {
         ("test_vllm_config_mixed_offload_ft.py", 8, "", {}),
     ],
     "megatron": [
-        ("test_sparse_hccl.py", 4, "-m integration", {"VIME_ACCELERATOR": "cuda"}),
+        ("test_sparse_weight_sync.py", 4, "", {"VIME_ACCELERATOR": "cuda"}),
         ("test_sparse_weight_transfer_gpu.py", 3, "", {"VIME_ACCELERATOR": "cuda"}),
         ("test_full_disk_weight_update.py", 4, "", {}),
         ("test_quick_start_glm4_9B.py", 8, "", {"ENABLE_EVAL": "0"}),
@@ -57,6 +57,7 @@ SUITES = {
         ("test_qwen3_30B_A3B_r3.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_qwen3_4B_ppo.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_qwen3_4B_ppo_disaggregate.py", 8, "", {"ENABLE_EVAL": "0"}),
+        ("test_qwen3_4B_ppo_disaggregate.py", 4, "--sparse-ppo", {"ENABLE_EVAL": "0", "VIME_ACCELERATOR": "cuda"}),
         ("test_qwen3_4B_ppo_train_critic_only.py", 8, "", {"ENABLE_EVAL": "0"}),
         ("test_ppo_logprob_entropy_gpu.py", 2, "", {}),
         ("test_vllm_top_p_copy.py", 1, "", {}),

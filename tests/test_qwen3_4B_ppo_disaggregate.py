@@ -1,3 +1,6 @@
+"""Disaggregated Qwen3-4B PPO on eight GPUs, or four GPUs with --sparse-ppo."""
+
+import argparse
 import os
 import tempfile
 
@@ -8,36 +11,43 @@ ENABLE_EVAL = bool(int(os.environ.get("VIME_TEST_ENABLE_EVAL", "1")))
 
 MODEL_NAME = "Qwen3-4B"
 MODEL_TYPE = "qwen3-4B"
+MODEL_DIR = f"/root/models/{MODEL_NAME}"
 NUM_GPUS = 8
 
 
-def prepare():
+def prepare(*, sparse_ppo=False):
     U.exec_command("mkdir -p /root/models /root/datasets")
-    U.exec_command("hf download Qwen/Qwen3-4B --local-dir /root/models/Qwen3-4B")
+    U.exec_command(f"hf download Qwen/{MODEL_NAME} --local-dir {MODEL_DIR}")
     U.hf_download_dataset("zhuzilin/dapo-math-17k")
-    U.hf_download_dataset("zhuzilin/aime-2024")
+    if not sparse_ppo:
+        if ENABLE_EVAL:
+            U.hf_download_dataset("zhuzilin/aime-2024")
+        U.convert_checkpoint(model_name=MODEL_NAME, megatron_model_type=MODEL_TYPE, num_gpus_per_node=NUM_GPUS)
 
-    U.convert_checkpoint(model_name=MODEL_NAME, megatron_model_type=MODEL_TYPE, num_gpus_per_node=NUM_GPUS)
 
-
-def execute():
-    megatron_config = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
-    megatron_config.write(
-        """
-megatron:
-  - name: default
-    role: critic
-    overrides:
-      lr: 1e-5
-  - name: default
-    role: actor
-    overrides:
-      lr: 1e-6
-"""
-    )
-    megatron_config.close()
-
-    ckpt_args = f"--hf-checkpoint /root/models/{MODEL_NAME}/ " f"--ref-load /root/{MODEL_NAME}_torch_dist "
+def execute(*, sparse_ppo=False):
+    if sparse_ppo:
+        # TP2 Actor and Critic alternate on two GPUs. The TP2 rollout engine owns the other two.
+        num_gpus = 4
+        mode_args = (
+            f"--load {MODEL_DIR} --ref-load {MODEL_DIR} --no-load-optim "
+            "--update-weight-mode delta --update-weight-transport sparse "
+            "--context-parallel-size 1 "
+            "--num-rollout 3 --rollout-max-response-len 128 --rollout-data-transport object-store "
+            # Short completions can all score zero. Keep an entropy gradient for the Actor.
+            "--entropy-coef 0.001 "
+            "--vllm-gpu-memory-utilization 0.6 --vllm-max-num-seqs 16 "
+            "--vllm-enforce-eager --vllm-enable-scale-out "
+        )
+    else:
+        num_gpus = NUM_GPUS
+        mode_args = (
+            f"--ref-load /root/{MODEL_NAME}_torch_dist "
+            "--context-parallel-size 2 "
+            "--num-rollout 2 --rollout-max-response-len 8192 --rollout-data-transport nixl "
+            "--use-kl-loss --entropy-coef 0.00 "
+            "--vllm-gpu-memory-utilization 0.8 --vllm-max-num-seqs 512 --vllm-max-cudagraph-capture-size 16 "
+        )
 
     rollout_args = (
         "--prompt-data /root/datasets/dapo-math-17k/dapo-math-17k.jsonl "
@@ -46,29 +56,27 @@ megatron:
         "--apply-chat-template "
         "--rollout-shuffle "
         "--rm-type deepscaler "
-        "--num-rollout 2 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
-        "--rollout-max-response-len 8192 "
         "--rollout-temperature 0.8 "
-        "--rollout-data-transport nixl "
         "--global-batch-size 16 "
         "--balance-data "
     )
 
-    eval_args = (
-        f"{'--eval-interval 20 ' if ENABLE_EVAL else ''}"
-        "--eval-prompt-data aime24 /root/datasets/aime-2024/aime-2024.jsonl "
-        "--n-samples-per-eval-prompt 1 "
-        "--eval-max-response-len 16384 "
-        "--eval-top-k 1 "
-    )
+    eval_args = ""
+    if ENABLE_EVAL and not sparse_ppo:
+        eval_args = (
+            "--eval-interval 20 "
+            "--eval-prompt-data aime24 /root/datasets/aime-2024/aime-2024.jsonl "
+            "--n-samples-per-eval-prompt 1 "
+            "--eval-max-response-len 16384 "
+            "--eval-top-k 1 "
+        )
 
     perf_args = (
         "--tensor-model-parallel-size 2 "
         "--sequence-parallel "
         "--pipeline-model-parallel-size 1 "
-        "--context-parallel-size 2 "
         "--recompute-granularity full "
         "--recompute-method uniform "
         "--recompute-num-layers 1 "
@@ -78,11 +86,9 @@ megatron:
 
     ppo_args = (
         "--advantage-estimator ppo "
-        "--use-kl-loss "
         "--kl-loss-coef 0.00 "
         "--kl-loss-type k1 "
         "--kl-coef 0.00 "
-        "--entropy-coef 0.00 "
         "--eps-clip 4e-4 "
         "--num-critic-only-steps 1 "
         "--normalize-advantages "
@@ -97,16 +103,6 @@ megatron:
         "--adam-beta2 0.98 "
     )
 
-    vllm_args = (
-        "--rollout-num-gpus-per-engine 2 "
-        "--rollout-num-gpus 4 "
-        "--vllm-gpu-memory-utilization 0.8 "
-        "--vllm-max-num-seqs 512 "
-        "--vllm-max-cudagraph-capture-size 16 "
-    )
-
-    ci_args = "--ci-test "
-
     misc_args = (
         # default dropout in megatron is 0.1
         "--attention-dropout 0.0 "
@@ -117,33 +113,52 @@ megatron:
         # need to comment this when using model with MLA
         "--attention-backend flash "
         "--actor-num-nodes 1 "
-        "--actor-num-gpus-per-node 4 "
+        f"--num-gpus-per-node {num_gpus} "
+        f"--actor-num-gpus-per-node {num_gpus // 2} "
+        f"--rollout-num-gpus {num_gpus // 2} "
+        "--rollout-num-gpus-per-engine 2 "
+        "--ci-test "
     )
 
     train_args = (
-        f"--megatron-config-path {megatron_config.name} "
-        f"{ckpt_args} "
+        f"--hf-checkpoint {MODEL_DIR}/ "
+        f"{mode_args} "
         f"{rollout_args} "
         f"{optimizer_args} "
         f"{ppo_args} "
         f"{U.get_default_wandb_args(__file__)} "
         f"{perf_args} "
         f"{eval_args} "
-        f"{vllm_args} "
-        f"{ci_args} "
         f"{misc_args} "
     )
 
-    U.execute_train(
-        train_args=train_args,
-        num_gpus_per_node=NUM_GPUS,
-        megatron_model_type=MODEL_TYPE,
-    )
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml") as config:
+        config.write(
+            """\
+megatron:
+  - name: default
+    role: critic
+    overrides:
+      lr: 0.00001
+  - name: default
+    role: actor
+    overrides:
+      lr: 0.000001
+"""
+        )
+        config.flush()
+        U.execute_train(
+            train_args=f"--megatron-config-path {config.name} {train_args}",
+            num_gpus_per_node=num_gpus,
+            megatron_model_type=MODEL_TYPE,
+        )
 
 
 if __name__ == "__main__":
-    # TODO also use typer
-    prepare()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sparse-ppo", action="store_true", help="Run four-GPU PPO with sparse NCCL updates")
+    args = parser.parse_args()
+    prepare(sparse_ppo=args.sparse_ppo)
     for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(proxy_var, None)
-    execute()
+    execute(sparse_ppo=args.sparse_ppo)

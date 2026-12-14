@@ -1,5 +1,6 @@
 """Real sparse NCCL transfer: one sender and two TP-sharded receivers.
 
+Set VIME_ACCELERATOR=cuda to require the GPUs and native vLLM backend.
 Run with three visible GPUs:
     python -m pytest tests/test_sparse_weight_transfer_gpu.py -s
 """
@@ -39,6 +40,9 @@ class _PipeEngine:
 
     def __init__(self, connections):
         self.connections = connections
+        self._actor_id = "receiver"
+        self.version = "0"
+        self.get_weight_version = SimpleNamespace(remote=lambda: self.version)
         self.init_weight_transfer_engine = SimpleNamespace(remote=lambda data: self.call("init", data["init_info"]))
         self.start_weight_update = SimpleNamespace(remote=lambda: self.call("start"))
         self.update_weights = SimpleNamespace(remote=lambda data: self.call("update", data))
@@ -51,9 +55,11 @@ class _PipeEngine:
         for connection in self.connections:
             assert connection.poll(90), f"Receiver timed out during {method}"
             assert connection.recv() == "ok"
+        if method == "finish":
+            self.version = payload
 
 
-def _worker(rank, connections, rendezvous):
+def _worker(rank, connections, rendezvous, reconnect):
     os.environ["VIME_ACCELERATOR"] = "cuda"
     from vllm.config.weight_transfer import WeightTransferConfig
     from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
@@ -62,6 +68,9 @@ def _worker(rank, connections, rendezvous):
 
     accelerator.set_device(rank)
     expected = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    # The first round seeds the full tensor. Reconnect models PPO with one Critic-only step.
+    delta = {1: 0.0, 10: -7.0}
+    updates = ({}, {}, delta, {1: 5.0}) if reconnect else ({}, delta, {})
     if rank:
         connection = connections[rank - 1][1]
         model = _Shard(rank - 1, accelerator.device())
@@ -82,6 +91,8 @@ def _worker(rank, connections, rendezvous):
                 assert connection.poll(90), "Sender timed out"
                 method, payload = connection.recv()
                 if method == "init":
+                    if rounds:
+                        engine.shutdown()
                     engine.init_transfer_engine(engine.parse_init_info(payload))
                 elif method == "start":
                     engine.start_weight_update()
@@ -92,14 +103,15 @@ def _worker(rank, connections, rendezvous):
                 elif method == "finish":
                     engine.finish_weight_update()
                     assert payload == str(rounds + 1)
-                    assert elements == [16, 2, 0][rounds]
+                    edits = updates[rounds]
+                    assert elements == (expected.numel() if rounds == 0 else len(edits))
                     elements = 0
-                    if rounds:
-                        expected.view(-1)[[1, 10]] = torch.tensor([0.0, -7.0], dtype=torch.bfloat16)
+                    for index, value in edits.items():
+                        expected.view(-1)[index] = value
                     assert torch.equal(model.weight.cpu(), expected.chunk(2)[rank - 1])
                     rounds += 1
                 elif method == "stop":
-                    assert rounds == 3  # seed, delta, empty update
+                    assert rounds == len(updates)
                     connection.send("ok")
                     break
                 else:
@@ -124,12 +136,20 @@ def _worker(rank, connections, rendezvous):
         update_weight_delta_batch_diff=1,
         update_weight_delta_batch_gather=1,
         colocate=False,
-        offload_train=False,
+        offload_train=reconnect,
+        use_critic=reconnect,
+        ci_test=True,
+        num_critic_only_steps=1,
+        start_rollout_id=0,
+        use_fault_tolerance=False,
     )
     # The trainer owns one unsharded tensor. The identity mapping isolates the
     # updater and native transport from Megatron's model layout conversion.
     weight = expected.cuda()
-    exporter = SimpleNamespace(get_hf_weight_chunks=lambda: iter([[("weight", weight)]]))
+    exporter = SimpleNamespace(
+        local_weights=lambda: {"weight": weight},
+        get_hf_weight_chunks=lambda: iter([[("weight", weight)]]),
+    )
     probe = SimpleNamespace(megatron_to_hf=lambda tensor: {"weight": tensor})
     index = [McoreParamExport("weight", weight, probe, slots=[("weight", (4, 4))])]
     try:
@@ -141,12 +161,17 @@ def _worker(rank, connections, rendezvous):
         ):
             updater = create_weight_updater(args, [], lambda: {}, model_name="test", quantization_config=None)
             try:
-                updater.connect_rollout_engines([engine], None, engine_gpu_counts=[2])
-                updater.update_weights()
-                weight.view(-1)[1] = 0
-                weight.view(-1)[10] = -7
-                updater.update_weights()
-                updater.update_weights()
+                for version, edits in enumerate(updates, start=1):
+                    if reconnect and version > 1:
+                        updater.suspend_rollout_engines()
+                        # Restoring the Actor can replace its live parameter storage.
+                        weight = weight.clone()
+                    for offset, value in edits.items():
+                        weight.view(-1)[offset] = value
+                    if version == 1 or reconnect:
+                        updater.connect_rollout_engines([engine], None, engine_gpu_counts=[2])
+                    updater.update_weights()
+                    assert engine.version == str(version)
                 engine.call("stop")
             finally:
                 updater.disconnect_rollout_engines()
@@ -155,15 +180,20 @@ def _worker(rank, connections, rendezvous):
 
 
 @pytest.mark.integration
-def test_sparse_nccl_seed_delta_and_empty_update(tmp_path):
+@pytest.mark.parametrize("reconnect", [False, True], ids=["resident", "reconnect"])
+def test_sparse_nccl_seed_delta_and_empty_update(tmp_path, reconnect):
+    require_cuda = os.getenv("VIME_ACCELERATOR", "").lower() == "cuda"
     if not torch.cuda.is_available() or torch.cuda.device_count() < 3:
+        if require_cuda:
+            pytest.fail("Requires three visible GPUs")
         pytest.skip("Requires three visible GPUs")
-    pytest.importorskip("vllm.distributed.weight_transfer.sparse_nccl_engine")
+    if not require_cuda:
+        pytest.importorskip("vllm.distributed.weight_transfer.sparse_nccl_engine")
     context = mp.get_context("spawn")
     connections = [context.Pipe() for _ in range(2)]
     processes = mp.spawn(
         _worker,
-        args=(connections, f"file://{tmp_path / 'trainer'}"),
+        args=(connections, f"file://{tmp_path / 'trainer'}", reconnect),
         nprocs=3,
         join=False,
     )

@@ -749,28 +749,43 @@ def test_update_weight_delta_disk_is_valid(monkeypatch):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("sparse_ppo", [False, True])
-def test_qwen3_4b_npu_smoke_modes(monkeypatch, sparse_ppo):
+@pytest.mark.parametrize(
+    "script, sparse_ppo, estimator, num_gpus, num_rollout",
+    [
+        ("test_qwen3_4B_npu.py", False, "grpo", 8, 3),
+        ("test_qwen3_4B_npu.py", True, "ppo", 8, 3),
+        ("test_qwen3_4B_ppo_disaggregate.py", False, "ppo", 8, 2),
+        ("test_qwen3_4B_ppo_disaggregate.py", True, "ppo", 4, 3),
+    ],
+)
+def test_qwen3_4b_smoke_modes(monkeypatch, script, sparse_ppo, estimator, num_gpus, num_rollout):
     from vime.utils import external_utils
 
     commands = []
     launcher = types.ModuleType("vime.utils.external_utils.command_utils")
-    launcher.execute_train = lambda **kwargs: commands.append(kwargs["train_args"])
+    launcher.execute_train = lambda **kwargs: commands.append(kwargs)
+    launcher.get_default_wandb_args = lambda _: ""
     monkeypatch.setitem(sys.modules, launcher.__name__, launcher)
     monkeypatch.setattr(external_utils, "command_utils", launcher, raising=False)
-    test = runpy.run_path(str(Path(__file__).with_name("test_qwen3_4B_npu.py")))
+    test = runpy.run_path(str(Path(__file__).with_name(script)))
     test["execute"](sparse_ppo=sparse_ppo)
 
     [command] = commands
+    assert command["num_gpus_per_node"] == num_gpus
     module = load_vime_arguments_module(monkeypatch)
-    parser = module.get_vime_extra_args_provider()(argparse.ArgumentParser())
-    args, _ = parser.parse_known_args(shlex.split(command))
+    parser = module.get_vime_extra_args_provider()(argparse.ArgumentParser(allow_abbrev=False))
+    cli = shlex.split(command["train_args"])
+    args, _ = parser.parse_known_args(cli)
     assert args.ci_test
-    assert args.num_rollout == 3
-    assert args.num_critic_only_steps == (1 if sparse_ppo else 0)
-    assert args.advantage_estimator == ("ppo" if sparse_ppo else "grpo")
+    assert args.actor_num_gpus_per_node == args.rollout_num_gpus == num_gpus // 2
+    assert args.num_rollout == num_rollout
+    assert args.num_critic_only_steps == (1 if estimator == "ppo" else 0)
+    assert args.advantage_estimator == estimator
     assert args.update_weight_mode == ("delta" if sparse_ppo else "full")
     assert args.update_weight_transport == ("sparse" if sparse_ppo else "nccl")
+    if sparse_ppo:
+        assert Path(args.load) == Path(args.ref_load) == Path(args.hf_checkpoint)
+        assert "--no-load-optim" in cli
 
 
 @pytest.mark.unit

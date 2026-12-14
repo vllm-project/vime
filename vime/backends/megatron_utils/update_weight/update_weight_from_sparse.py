@@ -287,10 +287,12 @@ class UpdateWeightFromSparse:
             return
         assert self._client is not None
         self._client.finish_weight_update(str(self.weight_version))
-        if self._requires_full_seed:
+        if self._requires_full_seed or getattr(self.args, "ci_test", False):
             versions = ray.get([engine.get_weight_version.remote() for engine in self.rollout_engines])
             if not versions or any(version != str(self.weight_version) for version in versions):
-                raise RuntimeError("Sparse full-seed recovery did not confirm every receiver version")
+                raise RuntimeError(
+                    f"Sparse weight sync expected receiver version {self.weight_version}, got {versions}"
+                )
         accelerator.synchronize()
         ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
 
@@ -485,12 +487,11 @@ class UpdateWeightFromSparse:
         ):
             # train.py seeds once before rollout 0, then publishes after each rollout.
             step = self.weight_version - getattr(self.args, "update_weight_start_version", 0) - 1
-            expect_seed = step == 0
-            expect_payload = expect_seed or step > self.args.num_critic_only_steps
-            if (is_seed, payload_started) != (expect_seed, expect_payload):
-                raise AssertionError(
-                    f"Sparse PPO step {step} expected seed={expect_seed}, payload={expect_payload}, "
-                    f"got seed={is_seed}, payload={payload_started}"
-                )
+            if is_seed != (step == 0):
+                raise AssertionError(f"Sparse PPO step {step} unexpectedly used seed={is_seed}")
+            # Only the seed and Critic-only steps have predictable traffic.
+            # A joint step can leave every exported Actor value unchanged.
+            if step <= self.args.num_critic_only_steps and payload_started != is_seed:
+                raise AssertionError(f"Sparse PPO step {step} unexpectedly used payload={payload_started}")
         # Only a fully published and successfully finished update restores integrity.
         self._requires_full_seed = False
