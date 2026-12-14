@@ -280,7 +280,7 @@ class RolloutManager:
 
     def set_extra_metrics(self, extra: dict[str, Any] | None) -> None:
         """Merge driver-measured timings into the next rollout log line."""
-        self._extra_metrics.update(extra or {})
+        self._extra_metrics = {**getattr(self, "_extra_metrics", {}), **(extra or {})}
 
     def _source_state(self):
         """Snapshot the cursor, leaving live queue tasks with their controller."""
@@ -412,8 +412,11 @@ class RolloutManager:
                     ),
                     source_state=self._source_state(),
                 )
-        if self._extra_metrics:
-            metrics = {**(metrics or {}), **self._extra_metrics}
+        # The driver may have handed over Draft timings since the last line.
+        # getattr keeps this working for managers built without __init__.
+        extra_metrics = getattr(self, "_extra_metrics", None)
+        if extra_metrics:
+            metrics = {**(metrics or {}), **extra_metrics}
             self._extra_metrics = {}
         log_rollout_data(
             rollout_id, self.args, data, metrics, time.time() - start_time, weight_version=self.weight_version
