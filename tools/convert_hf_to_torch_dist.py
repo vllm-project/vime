@@ -34,7 +34,7 @@ def add_convertion_args(parser):
             parser.add_argument(flag, action="store_true")
     # Conversion must build the same GDN parameter layout as training.
     if "--qwen-gdn-backend" not in parser._option_string_actions:
-        parser.add_argument("--qwen-gdn-backend", choices=["fla", "fla_npu", "flashqla"], default="fla")
+        parser.add_argument("--qwen-gdn-backend", choices=["fla", "flashqla"], default="fla")
     if "--qwen-gdn-implementation" not in parser._option_string_actions:
         parser.add_argument(
             "--qwen-gdn-implementation", choices=["replicated", "megatron", "fused_tp"], default="replicated"

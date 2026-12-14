@@ -9,8 +9,8 @@ mechanism Megatron's native sharded GDN uses), so no weight code needs to
 know about this module's layout.
 
 Backend differences (kernel, conv/norm companions, head-first layout) are
-resolved once in ``__init__`` from ``--qwen-gdn-backend``; ``forward`` reads
-only the resulting capability flags.
+resolved once in ``__init__`` from the requested backend and active device.
+``forward`` reads only the resulting capability flags.
 """
 
 import torch
@@ -80,17 +80,18 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         # Backend selection: kernel callable, companion norm/conv modules and
         # the input-layout contract used by ``forward``.
         self.gdn_backend = getattr(args, "qwen_gdn_backend", "fla")
-        self.chunk_gated_delta_rule = get_chunk_gated_delta_rule(self.gdn_backend)
-        if self.gdn_backend == "fla_npu":
-            from vime_plugins.ascend.gdn import QwenStyleRMSNormGated
-            from vime_plugins.ascend.gdn import ShortConvolution as NpuShortConvolution
+        if self.gdn_backend == "fla" and accelerator.device_type() == "npu":
+            # Only the fused TP wrapper supports Ascend's head-first GDN layout.
+            from vime_plugins.ascend import gdn
 
-            norm_module = QwenStyleRMSNormGated
-            conv_module = NpuShortConvolution
+            self.chunk_gated_delta_rule = gdn.flash_gated_delta_rule
+            norm_module = gdn.QwenStyleRMSNormGated
+            conv_module = gdn.ShortConvolution
             self.conv_head_first = True
             self.head_first_qkv = True
             self.require_contiguous = False
         else:
+            self.chunk_gated_delta_rule = get_chunk_gated_delta_rule(self.gdn_backend)
             if FusedRMSNormGated is None or ShortConvolution is None:
                 raise ImportError(
                     "Qwen GDN backends 'fla'/'flashqla' require flash-linear-attention. "

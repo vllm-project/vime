@@ -36,15 +36,6 @@ def get_chunk_gated_delta_rule(backend: str):
             ) from exc
         return chunk_gated_delta_rule
 
-    if backend == "fla_npu":
-        try:
-            from vime_plugins.ascend.gdn import flash_gated_delta_rule
-        except ImportError as exc:
-            raise ImportError(
-                "Qwen GDN backend 'fla_npu' requires the fla_npu package (flash-linear-attention-npu)."
-            ) from exc
-        return flash_gated_delta_rule
-
     if backend == "flashqla":
         try:
             from flash_qla import chunk_gated_delta_rule

@@ -129,10 +129,11 @@ class FakeFusedRMSNormGated(nn.Module):
         return x
 
 
-def make_fla_npu_stub() -> types.ModuleType:
+def make_fla_npu_stub(kernel=None) -> types.ModuleType:
     fla_npu_mod = types.ModuleType("vime_plugins.ascend.gdn")
     fla_npu_mod.QwenStyleRMSNormGated = FakeFusedRMSNormGated
     fla_npu_mod.ShortConvolution = FakeShortConvolution
+    fla_npu_mod.flash_gated_delta_rule = kernel
     return fla_npu_mod
 
 
@@ -224,14 +225,15 @@ def test_npu_gdn_reuses_host_metadata_in_backward(ascend_gdn_cpu, monkeypatch, p
     assert host_reads == ([3] if packed else [])
 
 
-@pytest.mark.parametrize("backend", ["fla", "fla_npu"])
+@pytest.mark.parametrize("device", ["cuda", "npu"])
 @pytest.mark.parametrize("tp_size,sequence_parallel", [(1, False), (2, True), (2, False)])
-def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, backend, tp_size, sequence_parallel):
+def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, device, tp_size, sequence_parallel):
     module = load_module("vime_plugins.models.qwen3_5_tp")
     monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: tp_size)
     monkeypatch.setattr(module, "ColumnParallelLinear", FakeParallelLinear)
     monkeypatch.setattr(module, "RowParallelLinear", FakeParallelLinear)
     monkeypatch.setattr(module.accelerator, "current_device", lambda: "cpu")
+    monkeypatch.setattr(module.accelerator, "device_type", lambda: device)
     monkeypatch.setattr(module, "ShortConvolution", FakeShortConvolution)
     monkeypatch.setattr(module, "FusedRMSNormGated", FakeFusedRMSNormGated)
     monkeypatch.setattr(module, "get_chunk_gated_delta_rule", lambda backend: None)
@@ -239,7 +241,7 @@ def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, backend, tp_size, s
     kwargs = dict(
         config=make_config(),
         layer_idx=0,
-        args=SimpleNamespace(qwen_gdn_backend=backend),
+        args=None,
         megatron_config=SimpleNamespace(sequence_parallel=sequence_parallel),
     )
     if tp_size > 1 and not sequence_parallel:
@@ -257,44 +259,31 @@ def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, backend, tp_size, s
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    ("module_name", "class_name", "args", "expected_backend"),
+    ("module_name", "class_name", "device", "backend", "expected_kernel"),
     [
-        ("vime_plugins.models.qwen3_5", "Qwen3_5GatedDeltaNet", None, "fla"),
-        (
-            "vime_plugins.models.qwen3_5",
-            "Qwen3_5GatedDeltaNet",
-            SimpleNamespace(qwen_gdn_backend="flashqla"),
-            "flashqla",
-        ),
-        ("vime_plugins.models.qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", None, "fla"),
-        (
-            "vime_plugins.models.qwen3_5_tp",
-            "Qwen3_5GatedDeltaNetTP",
-            SimpleNamespace(qwen_gdn_backend="fla_npu"),
-            "fla_npu",
-        ),
-        ("vime_plugins.models.qwen3_next", "Qwen3NextGatedDeltaNet", None, "fla"),
-        (
-            "vime_plugins.models.qwen3_next",
-            "Qwen3NextGatedDeltaNet",
-            SimpleNamespace(qwen_gdn_backend="flashqla"),
-            "flashqla",
-        ),
+        ("qwen3_5", "Qwen3_5GatedDeltaNet", "cuda", None, "fla"),
+        ("qwen3_5", "Qwen3_5GatedDeltaNet", "npu", None, "fla"),
+        ("qwen3_5", "Qwen3_5GatedDeltaNet", "cuda", "flashqla", "flashqla"),
+        ("qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", "cuda", None, "fla"),
+        ("qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", "cuda", "flashqla", "flashqla"),
+        ("qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", "npu", None, "fla_npu"),
+        ("qwen3_5_tp", "Qwen3_5GatedDeltaNetTP", "npu", "fla", "fla_npu"),
+        ("qwen3_next", "Qwen3NextGatedDeltaNet", "cuda", None, "fla"),
+        ("qwen3_next", "Qwen3NextGatedDeltaNet", "npu", None, "fla"),
+        ("qwen3_next", "Qwen3NextGatedDeltaNet", "cuda", "flashqla", "flashqla"),
     ],
 )
 def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
-    monkeypatch,
-    module_name: str,
-    class_name: str,
-    args,
-    expected_backend: str,
+    monkeypatch, module_name, class_name, device, backend, expected_kernel
 ):
-    module = load_module(module_name)
+    args = SimpleNamespace(qwen_gdn_backend=backend) if backend else None
+    module = load_module(f"vime_plugins.models.{module_name}")
 
     monkeypatch.setattr(module.accelerator, "current_device", lambda: "cpu")
-    monkeypatch.setattr(module, "ShortConvolution", FakeShortConvolution, raising=False)
-    monkeypatch.setattr(module, "FusedRMSNormGated", FakeFusedRMSNormGated, raising=False)
-    monkeypatch.setitem(sys.modules, "vime_plugins.ascend.gdn", make_fla_npu_stub())
+    monkeypatch.setattr(module.accelerator, "device_type", lambda: device)
+    use_ascend = expected_kernel == "fla_npu"
+    monkeypatch.setattr(module, "ShortConvolution", None if use_ascend else FakeShortConvolution, raising=False)
+    monkeypatch.setattr(module, "FusedRMSNormGated", None if use_ascend else FakeFusedRMSNormGated, raising=False)
 
     if class_name == "Qwen3_5GatedDeltaNetTP":
         monkeypatch.setattr(module.parallel_state, "get_tensor_model_parallel_world_size", lambda: 1)
@@ -321,14 +310,23 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
         **kwargs,
     ):
         chunk_calls.append(cu_seqlens.clone() if cu_seqlens is not None else None)
-        assert q.shape[0] == 1
         assert cu_seqlens is not None
+        if use_ascend:
+            assert q.shape == k.shape == v.shape == (1, 4, 7, 8)
+            return torch.zeros_like(v.transpose(1, 2)), None
+        assert q.shape == k.shape == v.shape == (1, 7, 4, 8)
         return torch.zeros_like(v), None
 
     def fake_get_chunk_gated_delta_rule(backend):
         selected_backends.append(backend)
         return fake_chunk_gated_delta_rule
 
+    def fake_ascend_kernel(*args, **kwargs):
+        selected_backends.append("fla_npu")
+        return fake_chunk_gated_delta_rule(*args, **kwargs)
+
+    ascend = make_fla_npu_stub(fake_ascend_kernel) if use_ascend else None
+    monkeypatch.setitem(sys.modules, "vime_plugins.ascend.gdn", ascend)
     monkeypatch.setattr(module, "get_chunk_gated_delta_rule", fake_get_chunk_gated_delta_rule)
 
     layer = getattr(module, class_name)(make_config(), layer_idx=0, args=args, **config_kwargs)
@@ -337,25 +335,11 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
 
     output = layer(hidden_states, cu_seqlens=cu_seqlens)
 
-    assert selected_backends == [expected_backend]
-    assert layer.gdn_backend == expected_backend
+    assert selected_backends == [expected_kernel]
+    assert layer.gdn_backend == (backend or "fla")
     assert output.shape == hidden_states.shape
     assert len(chunk_calls) == 1
     assert torch.equal(chunk_calls[0], cu_seqlens)
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "module_name, class_name",
-    [
-        ("vime_plugins.models.qwen3_5", "Qwen3_5GatedDeltaNet"),
-        ("vime_plugins.models.qwen3_next", "Qwen3NextGatedDeltaNet"),
-    ],
-)
-def test_replicated_gdn_rejects_npu_kernel_layout(module_name, class_name):
-    module = load_module(module_name)
-    with pytest.raises(ValueError, match="fla_npu"):
-        getattr(module, class_name)(make_config(), layer_idx=0, args=SimpleNamespace(qwen_gdn_backend="fla_npu"))
 
 
 @pytest.mark.unit

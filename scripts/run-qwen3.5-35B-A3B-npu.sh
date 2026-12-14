@@ -118,7 +118,7 @@ MISC_ARGS=(
 
    --use-flash-attn
    --no-gradient-accumulation-fusion
-   --qwen-gdn-backend fla_npu
+   --qwen-gdn-backend fla
    --qwen-gdn-implementation fused_tp
 )
 

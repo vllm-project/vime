@@ -183,7 +183,7 @@ def main():
     parser.add_argument("--qwen-gdn-implementation", choices=["replicated", "fused_tp"], default="replicated")
     gdn_args = ""
     if parser.parse_args().qwen_gdn_implementation == "fused_tp":
-        gdn_args = "--qwen-gdn-implementation fused_tp --qwen-gdn-backend fla_npu "
+        gdn_args = "--qwen-gdn-implementation fused_tp "
     checkpoint_tmp_root = Path(TEST_ROOT) / "tmp"
     checkpoint_tmp_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=f"{MODEL_NAME}_torch_dist_", dir=checkpoint_tmp_root) as checkpoint_root:

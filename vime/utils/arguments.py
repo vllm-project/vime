@@ -120,9 +120,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
             parser.add_argument(
                 "--qwen-gdn-backend",
                 type=str,
-                choices=["fla", "fla_npu", "flashqla"],
+                choices=["fla", "flashqla"],
                 default="fla",
-                help="GDN kernel backend. fla_npu requires the Qwen3.5 fused_tp implementation on Ascend.",
+                help="GDN implementation backend for Qwen linear-attention layers.",
             )
             parser.add_argument(
                 "--qwen-gdn-implementation",

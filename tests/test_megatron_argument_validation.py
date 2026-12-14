@@ -37,9 +37,11 @@ def test_checkpoint_conversion_accepts_legacy_model_flags(legacy_parser, monkeyp
     for cli, required in ((parser, ["--hf-checkpoint", "model"]), (train_parser, ["--rollout-batch-size", "1"])):
         defaults = cli.parse_args(required)
         assert (defaults.qwen_gdn_implementation, defaults.qwen_gdn_backend) == ("replicated", "fla")
-        for impl, backend in (("megatron", "fla"), ("fused_tp", "fla_npu")):
+        for impl, backend in (("megatron", "fla"), ("fused_tp", "fla"), ("fused_tp", "flashqla")):
             opts = cli.parse_args([*required, "--qwen-gdn-implementation", impl, "--qwen-gdn-backend", backend])
             assert (opts.qwen_gdn_implementation, opts.qwen_gdn_backend) == (impl, backend)
+        with pytest.raises(SystemExit):
+            cli.parse_args([*required, "--qwen-gdn-backend", "fla_npu"])
 
 
 def test_parallel_check_replays_the_same_rollout_for_all_gradient_comparisons(monkeypatch):
