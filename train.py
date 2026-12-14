@@ -1,4 +1,5 @@
 import logging
+import time
 
 import ray
 
@@ -89,13 +90,18 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         # Draft stages: train.py only sequences them; interval decisions and
         # snapshot bookkeeping live in DraftTrainingLoop.
         draft_snapshot = None
+        # Wall clock of the Draft stages, reported on the next rollout line: they
+        # run in this driver, so the Actor timers cannot see them.
+        draft_train_s = 0.0
         if draft_loop is not None and actor_trains and actor_train_results is not None:
+            draft_start = time.perf_counter()
             draft_loop.collect(rollout_id, actor_train_results)
             if draft_loop.should_train(rollout_id):
                 draft_loop.train(rollout_id)
             if draft_loop.should_publish(rollout_id):
                 draft_loop.prepare_snapshot()
             draft_snapshot = draft_loop.pending_snapshot
+            draft_train_s = time.perf_counter() - draft_start
 
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
         actor_save_due = should_run_periodic_action(
@@ -111,17 +117,32 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
                 actor_trains=actor_trains,
             )
 
+        draft_save_s = 0.0
         if draft_loop is not None and draft_loop.should_save(rollout_id, actor_save_due):
+            draft_save_start = time.perf_counter()
             draft_loop.save(rollout_id)
+            draft_save_s = time.perf_counter() - draft_save_start
 
         offload_train(actor_trains)
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
         if draft_snapshot is not None:
             actor_model.set_external_draft_weights(*draft_snapshot)
+        publish_start = time.perf_counter()
         actor_model.update_weights()
+        publish_s = time.perf_counter() - publish_start
         if draft_snapshot is not None:
             draft_loop.commit_publish(rollout_id)
+        if draft_loop is not None:
+            ray.get(
+                rollout_manager.set_extra_metrics.remote(
+                    {
+                        "perf/draft_train_time": draft_train_s,
+                        "perf/draft_save_time": draft_save_s,
+                        "perf/weight_publish_time": publish_s,
+                    }
+                )
+            )
         # Final evaluation uses the synchronized engines directly. Keep training
         # producers paused when no later rollout will consume their new work.
         if rollout_id + 1 < args.num_rollout:

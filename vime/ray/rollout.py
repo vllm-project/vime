@@ -80,6 +80,9 @@ class RolloutManager:
         self.controller = deployment.controller if deployment else None
         self._owns_controller = False
         self.weight_version = None
+        # Metrics the driver measured outside this manager (the Draft
+        # stages in train.py) and wants in the next rollout log line.
+        self._extra_metrics: dict[str, Any] = {}
         self.training_weight_version = getattr(args, "update_weight_start_version", 0)
         if args.rollout_data_transport == "straw":
             check_rollout_storage(args)
@@ -275,6 +278,10 @@ class RolloutManager:
             self._recovery_admission_was_paused = was_paused
         logger.warning("Training stopped; preserving serving and available replay batches for manual restart")
 
+    def set_extra_metrics(self, extra: dict[str, Any] | None) -> None:
+        """Merge driver-measured timings into the next rollout log line."""
+        self._extra_metrics.update(extra or {})
+
     def _source_state(self):
         """Snapshot the cursor, leaving live queue tasks with their controller."""
         QueueDataSource = _queue_data_source_cls()
@@ -405,6 +412,9 @@ class RolloutManager:
                     ),
                     source_state=self._source_state(),
                 )
+        if self._extra_metrics:
+            metrics = {**(metrics or {}), **self._extra_metrics}
+            self._extra_metrics = {}
         log_rollout_data(
             rollout_id, self.args, data, metrics, time.time() - start_time, weight_version=self.weight_version
         )
