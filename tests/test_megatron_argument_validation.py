@@ -749,9 +749,34 @@ def test_update_weight_delta_disk_is_valid(monkeypatch):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("sparse_ppo", [False, True])
+def test_qwen3_4b_npu_smoke_modes(monkeypatch, sparse_ppo):
+    from vime.utils import external_utils
+
+    commands = []
+    launcher = types.ModuleType("vime.utils.external_utils.command_utils")
+    launcher.execute_train = lambda **kwargs: commands.append(kwargs["train_args"])
+    monkeypatch.setitem(sys.modules, launcher.__name__, launcher)
+    monkeypatch.setattr(external_utils, "command_utils", launcher, raising=False)
+    test = runpy.run_path(str(Path(__file__).with_name("test_qwen3_4B_npu.py")))
+    test["execute"](sparse_ppo=sparse_ppo)
+
+    [command] = commands
+    module = load_vime_arguments_module(monkeypatch)
+    parser = module.get_vime_extra_args_provider()(argparse.ArgumentParser())
+    args, _ = parser.parse_known_args(shlex.split(command))
+    assert args.ci_test
+    assert args.num_rollout == 3
+    assert args.num_critic_only_steps == (1 if sparse_ppo else 0)
+    assert args.advantage_estimator == ("ppo" if sparse_ppo else "grpo")
+    assert args.update_weight_mode == ("delta" if sparse_ppo else "full")
+    assert args.update_weight_transport == ("sparse" if sparse_ppo else "nccl")
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("estimator", ["ppo", "grpo"])
 @pytest.mark.parametrize("platform", ["cuda", "npu"])
-def test_sparse_training_offload_requires_actor_only(monkeypatch, estimator, platform):
+def test_sparse_training_offload_with_and_without_critic(monkeypatch, estimator, platform):
     from vime.utils import accelerator
 
     monkeypatch.setattr(accelerator, "_ACCELERATOR", None)
@@ -761,16 +786,13 @@ def test_sparse_training_offload_requires_actor_only(monkeypatch, estimator, pla
         update_weight_mode="delta",
         update_weight_transport="sparse",
         advantage_estimator=estimator,
-        offload_train=True,
+        offload_train=True if estimator == "grpo" else None,
     )
 
-    if estimator == "ppo":
-        with pytest.raises(ValueError, match="--advantage-estimator ppo"):
-            module.vime_validate_args(args)
-    else:
-        args, _ = module.vime_validate_args(args)
-        assert args.update_weight_transport == "sparse"
-        assert args.offload_train and not args.use_critic
+    args, _ = module.vime_validate_args(args)
+    assert args.update_weight_transport == "sparse"
+    assert args.offload_train
+    assert args.use_critic == (estimator == "ppo")
 
 
 @pytest.mark.unit

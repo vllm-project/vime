@@ -23,8 +23,6 @@ need nothing extra on the vime side.
 
 Sparse transfer (GPU and NPU):
 
-Sparse transfer **does not currently support** PPO critic training (`--advantage-estimator ppo` enables both the critic and training offload).
-
 This path uses vLLM's sparse NCCL engine on GPU and vLLM-Ascend's sparse HCCL engine on NPU.
 The shared updater selects trainer init info and the receiver backend through Accelerator;
 CUDA processes do not import the Ascend runtime.
@@ -104,12 +102,12 @@ version. If any check fails or an engine's version cannot be read, the next upda
 uses a full Seed. An update that may have applied only partially also requires a
 full Seed. Both Seed and Diff use the same Publish and Apply steps.
 
-1. **Seed.** Export all current training weights in HF format. Publish and Apply
+1. **Seed.** Export the actor's current weights in HF format. Publish and Apply
    use the complete checkpoint coordinates and target values to overwrite all worker
    weights. After sending the seed, capture local shard snapshots as the baseline
    for later diffs.
-2. **Diff.** On later updates, compare current training shards with their snapshots
-   bitwise. Convert changed positions and values into HF checkpoint coordinates
+2. **Diff.** On later updates, compare each shard of the actor's weights with its
+   snapshot bit for bit. Convert changed positions and values into HF checkpoint coordinates
    using the same conversion rules as full export.
 3. **Publish.** For Diff entries, first gather variable-length payloads to rank zero
    in a consistent directory order. For either Seed or Diff, rank zero validates

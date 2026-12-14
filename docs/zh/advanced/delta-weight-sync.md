@@ -13,8 +13,6 @@ CUDA/ROCm GPU 使用 sparse NCCL，Ascend NPU 使用 sparse HCCL。训练端和 
 
 稀疏传输（GPU 与 NPU）：
 
-稀疏传输 **暂不支持** PPO critic 训练（`--advantage-estimator ppo` 会自动启用 critic 和训练 offload）。
-
 GPU 使用 vLLM 的 sparse NCCL 引擎，NPU 使用 vLLM-Ascend 的 sparse HCCL 引擎。
 共享 updater 通过 Accelerator 选择训练端初始化信息与 rollout 接收后端，GPU 路径不会导入 Ascend runtime。
 VIME 将权重导出为 HF checkpoint
@@ -83,9 +81,9 @@ delta 始终用 zstd（level 1）压缩；profiling 显示对这类数据它在 
 若任一条件不满足，或无法读取某个引擎的版本，下一次更新就执行全量 Seed。
 如果一次更新可能只应用了部分权重，也必须重新执行全量 Seed。Seed 和 Diff 共用 Publish 和 Apply 两步。
 
-1. **Seed。** 将当前所有训练权重导出为 HF 格式。Publish 和 Apply 使用全部 checkpoint 坐标
+1. **Seed。** 将 actor 当前的全部权重导出为 HF 格式。Publish 和 Apply 使用全部 checkpoint 坐标
    及目标值覆盖每个 worker 的全部权重。发送 Seed 后，保存本地分片快照，作为后续差分的基准。
-2. **Diff。** 后续更新对当前训练分片与 snapshot 做 bitwise diff，使用与全量导出相同的转换规则，
+2. **Diff。** 后续更新逐位比较 actor 的当前权重分片与快照，使用与全量导出相同的转换规则，
    将变化位置及其值转换为 HF checkpoint 坐标和值。
 3. **Publish。** 对 Diff 生成的变化项，先按一致目录执行变长 gather，聚合到 rank0。
    rank0 对 Seed 或 Diff 的 payload 检查边界、重复索引和 NaN，转到通信设备并连续化，按字节预算分片。

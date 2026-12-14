@@ -437,7 +437,8 @@ class UpdateWeightFromSparse:
             validate_export_weights(self._index)
             if self._requires_full_seed:
                 self._seeded = False
-            if not self._seeded:
+            is_seed = not self._seeded
+            if is_seed:
                 self._send_seed()
                 prime_delta_snapshots(self._index, self._snapshots, pin=True)
                 accelerator.synchronize()
@@ -474,5 +475,22 @@ class UpdateWeightFromSparse:
             if dist.get_rank() == 0:
                 logger.error("Sparse weight sync finish failed; reconnect the updater before reusing it")
             self._raise_synchronized_error(finish_error, "finish")
+        if (
+            getattr(self.args, "ci_test", False)
+            and self.args.use_critic
+            and self.args.num_critic_only_steps > 0
+            and not self.args.start_rollout_id
+            and not self.args.use_fault_tolerance
+            and not self._requires_full_seed
+        ):
+            # train.py seeds once before rollout 0, then publishes after each rollout.
+            step = self.weight_version - getattr(self.args, "update_weight_start_version", 0) - 1
+            expect_seed = step == 0
+            expect_payload = expect_seed or step > self.args.num_critic_only_steps
+            if (is_seed, payload_started) != (expect_seed, expect_payload):
+                raise AssertionError(
+                    f"Sparse PPO step {step} expected seed={expect_seed}, payload={expect_payload}, "
+                    f"got seed={is_seed}, payload={payload_started}"
+                )
         # Only a fully published and successfully finished update restores integrity.
         self._requires_full_seed = False

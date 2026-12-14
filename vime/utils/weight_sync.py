@@ -24,8 +24,6 @@ def validate_weight_transport(args: Namespace) -> str:
 
         if args.update_weight_mode != "delta":
             raise ValueError("Sparse transport requires --update-weight-mode=delta.")
-        if getattr(args, "use_critic", False):
-            raise ValueError("Sparse transport does not support critic training (--advantage-estimator ppo).")
         accelerator.weight_transfer_backend("sparse")
     if args.update_weight_mode == "delta":
         if transport not in {"disk", "sparse"}:

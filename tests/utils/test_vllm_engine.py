@@ -593,7 +593,12 @@ def test_compute_server_args_model_path_override_wins(vllm_args, monkeypatch):
 
 
 @pytest.mark.unit
-def test_compute_server_args_external_check_fields_skip_orchestration_fields(vllm_args):
+@pytest.mark.parametrize("platform,backend", [("cuda", "nccl"), ("npu", "hccl")])
+def test_compute_server_args_external_check_fields_skip_orchestration_fields(
+    vllm_args, monkeypatch, platform, backend
+):
+    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
     sa, check_fields = mod._compute_server_args(vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000)
     assert "model" not in check_fields
     assert "host" not in check_fields
@@ -601,7 +606,7 @@ def test_compute_server_args_external_check_fields_skip_orchestration_fields(vll
     assert "nnodes" in check_fields
     assert "node_rank" in check_fields
     assert "weight_transfer_config" in check_fields
-    assert sa["weight_transfer_config"] == {"backend": "nccl"}
+    assert sa["weight_transfer_config"] == {"backend": backend}
 
 
 @pytest.mark.unit
