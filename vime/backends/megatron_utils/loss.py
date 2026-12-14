@@ -1576,7 +1576,6 @@ def loss_function(
     else:
         loss = loss * mpu.get_context_parallel_world_size()
 
-    metric_values = list(log.values())
     if args.calculate_per_token_loss:
         metric_count = num_tokens
         normalizer = num_tokens
