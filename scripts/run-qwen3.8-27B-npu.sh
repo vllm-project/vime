@@ -161,7 +161,6 @@ ray job submit --address="http://${MASTER_ADDR}:$((RAY_PORT_BASE + 2))" \
    --num-gpus-per-node 8 \
    --rollout-num-gpus 8 \
    --colocate \
-   --train-memory-margin-bytes 8589934592 \
    "${MODEL_ARGS[@]}" \
    "${CKPT_ARGS[@]}" \
    "${ROLLOUT_ARGS[@]}" \

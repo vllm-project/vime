@@ -55,7 +55,7 @@ _disable_compile = getattr(getattr(torch, "compiler", None), "disable", lambda f
 # ---------------------------------------------------------------------------
 
 
-def prepare_chunk_indices_list(cu_seqlens: list[int], chunk_size: int):
+def prepare_chunk_indices_list(cu_seqlens: list[int] | tuple[int, ...], chunk_size: int):
     indices = []
     for seq_idx in range(len(cu_seqlens) - 1):
         length = int(cu_seqlens[seq_idx + 1]) - int(cu_seqlens[seq_idx])
@@ -66,24 +66,13 @@ def prepare_chunk_indices_list(cu_seqlens: list[int], chunk_size: int):
     return indices
 
 
-def _as_int_list(value):
-    if value is None:
-        return None
-    if isinstance(value, torch.Tensor):
-        return [int(x) for x in value.detach().cpu().flatten().tolist()]
-    return [int(x) for x in value]
-
-
-def _flatten_varlen_x(x: torch.Tensor, cu_seqlens):
-    if cu_seqlens is None:
-        return x, None, False
-    cu_list = _as_int_list(cu_seqlens)
+def _flatten_varlen_x(x: torch.Tensor):
     if x.ndim == 3:
         if x.shape[0] != 1:
             raise ValueError("causal_conv1d varlen path expects x.shape[0] == 1 for [1, T, D] input.")
-        return x.reshape(x.shape[1], x.shape[2]).contiguous(), cu_list, True
+        return x.squeeze(0).contiguous()
     if x.ndim == 2:
-        return x.contiguous(), cu_list, True
+        return x.contiguous()
     raise ValueError(f"causal_conv1d varlen path expects rank-2 or rank-3 input, got shape={tuple(x.shape)}.")
 
 
@@ -101,7 +90,7 @@ def _cumsum_block_t(g: torch.Tensor, chunk_size: int) -> int:
 
 def _ensure_varlen_metadata(g, cu_seqlens, chunk_size):
     """Read sequence boundaries once and build the two host-side index lists used by the kernels."""
-    cu_seqlens_list = _as_int_list(cu_seqlens)
+    cu_seqlens_list = cu_seqlens.tolist() if isinstance(cu_seqlens, torch.Tensor) else cu_seqlens
     chunk_indices = prepare_chunk_indices_list(cu_seqlens_list, chunk_size)
     cumsum_chunk_indices = prepare_chunk_indices_list(cu_seqlens_list, _cumsum_block_t(g, chunk_size))
     return cu_seqlens_list, chunk_indices, cumsum_chunk_indices
@@ -138,22 +127,20 @@ class AscendCCausalConv1dFunction(torch.autograd.Function):
         weight: torch.Tensor,
         H: int,
         cu_seqlens: torch.Tensor | None = None,
+        cu_seqlens_cpu: tuple[int, ...] | None = None,
     ):
         op_weight = weight.transpose(-1, -2).contiguous()
         width, dim = op_weight.shape
-        op_x, query_start_loc, is_varlen = _flatten_varlen_x(x, cu_seqlens)
-        num_sequences = len(query_start_loc) - 1 if query_start_loc is not None else int(x.shape[0])
+        is_varlen = cu_seqlens is not None
+        op_x = _flatten_varlen_x(x) if is_varlen else x
+        num_sequences = cu_seqlens.numel() - 1 if is_varlen else x.shape[0]
         # No initial_state support: the conv always starts from a zero state.
         conv_states = torch.zeros(num_sequences, width - 1, dim, dtype=x.dtype, device=x.device)
         query_start_loc_device = (
             cu_seqlens.to(device=op_x.device, dtype=torch.int32).contiguous() if cu_seqlens is not None else None
         )
 
-        # The AscendC kernel applies SiLU in-kernel when activation != "none",
-        # matching the rollout (vllm-ascend) path.  The in-kernel Silu() and
-        # the Python F.silu (npu_silu) diverge under bfloat16, so the kernel
-        # path is used for the forward output to keep training/rollout
-        # logprobs aligned.
+        # Match rollout's fused SiLU to avoid BF16 rounding differences.
         y = ascendc_causal_conv1d_fn(
             op_x,
             op_weight,
@@ -169,52 +156,44 @@ class AscendCCausalConv1dFunction(torch.autograd.Function):
         if is_varlen:
             y = y.unsqueeze(0)
 
-        # The backward kernel needs the pre-activation conv output (silu
-        # input) as its ``y`` argument; it cannot be recovered from the silu
-        # output, so the preactivation is recomputed in the backward pass
-        # (one extra conv call there) rather than saved here.
-        ctx.save_for_backward(x, op_weight)
-        ctx.query_start_loc = query_start_loc
+        ctx.save_for_backward(x, op_weight, query_start_loc_device)
+        if is_varlen and cu_seqlens_cpu is None:
+            cu_seqlens_cpu = tuple(cu_seqlens.tolist())
+        ctx.query_start_loc = cu_seqlens_cpu if is_varlen else None
         ctx.is_varlen = is_varlen
         ctx.head_num = H
         return y
 
     @staticmethod
     def backward(ctx, dy: torch.Tensor):
-        x, op_weight = ctx.saved_tensors
-        op_x = x.reshape(-1, x.shape[-1]).contiguous() if ctx.is_varlen and x.ndim == 3 else x.contiguous()
-        op_dy = dy.squeeze(0).contiguous() if ctx.is_varlen and dy.ndim == 4 else dy.contiguous()
+        x, op_weight, query_start_loc_device = ctx.saved_tensors
+        op_x = _flatten_varlen_x(x) if ctx.is_varlen else x.contiguous()
+        op_dy = dy.squeeze(0) if ctx.is_varlen else dy
 
-        # Recompute the pre-activation conv output with activation=None so
-        # the backward kernel gets the silu input it expects as its ``y``.
-        # The bwd kernel recomputes the conv from x itself, so conv_states
-        # is not restored here (passed as None).
-        qsl_device = None
-        if ctx.query_start_loc is not None:
-            qsl_device = torch.tensor(ctx.query_start_loc, dtype=torch.int32, device=op_x.device).contiguous()
-        preactivation = ascendc_causal_conv1d_fn(
+        # Recompute the SiLU input required by backward using the saved device offsets.
+        op_y = ascendc_causal_conv1d_fn(
             op_x,
             op_weight,
             None,
             None,
-            query_start_loc=qsl_device,
+            query_start_loc=query_start_loc_device,
             has_initial_state=None,
             activation=None,
             pad_slot_id=-1,
             null_block_id=None,
             head_num=ctx.head_num,
         )
-        op_y = (
-            preactivation.squeeze(0).contiguous()
-            if ctx.is_varlen and preactivation.ndim == 4
-            else preactivation.contiguous()
-        )
+        # Backward always expects a head axis on y and dy, even for flat convolution.
+        if ctx.head_num == 0:
+            head_axis = 0 if ctx.is_varlen else 1
+            op_y = op_y.unsqueeze(head_axis)
+            op_dy = op_dy.unsqueeze(head_axis)
 
         dx, dw, _, _ = ascendc_causal_conv1d_bwd(
             x=op_x,
-            y=op_y,
+            y=op_y.contiguous(),
             weight=op_weight,
-            dy=op_dy,
+            dy=op_dy.contiguous(),
             initial_state=None,
             dht=None,
             query_start_loc=ctx.query_start_loc,
@@ -223,7 +202,7 @@ class AscendCCausalConv1dFunction(torch.autograd.Function):
         )
         dx = dx.reshape_as(x)
         dw = dw.transpose(0, 1).contiguous()
-        return dx, dw, None, None
+        return dx, dw, None, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +475,7 @@ def flash_gated_delta_rule(
     beta: torch.Tensor,
     scale: float | None = None,
     use_qk_l2norm_in_kernel: bool = False,
-    cu_seqlens: torch.LongTensor | None = None,
+    cu_seqlens: torch.Tensor | tuple[int, ...] | None = None,
     chunk_size: int = 64,
 ):
     r"""
@@ -586,14 +565,8 @@ class ShortConvolution(nn.Module):
     directly.  ``forward`` squeezes the in_channels axis to obtain
     ``(hidden_size, kernel_size)`` = ``(dim, width)`` for the AscendC kernel.
 
-    ``head_num`` selects the kernel's output layout and matches the rollout
-    (vllm-ascend) path.  When ``head_num > 0`` the kernel returns a
-    head-first ``[H, T, D]`` tensor (``[H, T, D//H]`` per head) and the SiLU
-    is applied inside the kernel; when ``head_num == 0`` the output stays
-    flat ``[B, T, D]`` with SiLU in Python.  The two paths use different
-    AscendC tiling/SiLU implementations and diverge under bfloat16, so the
-    caller must pass the same ``head_num`` the rollout uses to keep the
-    training and rollout logprobs aligned.
+    Match rollout's ``head_num`` to select head-first ``[B, H, T, D//H]``
+    or flat ``[B, T, D]`` output. Both layouts use the kernel's fused SiLU.
 
     ``bias`` is accepted for signature compatibility with the ``fla``
     version but must be False: the Qwen3.5/3.6 GDN conv is bias-free in the
@@ -612,16 +585,18 @@ class ShortConvolution(nn.Module):
         self.weight = nn.Parameter(torch.empty(hidden_size, 1, kernel_size))
         nn.init.normal_(self.weight, std=0.02)
 
-    def forward(self, x: torch.Tensor, cu_seqlens: torch.Tensor | None = None):
-        # activation="silu" is applied inside the AscendC kernel, matching
-        # the rollout (vllm-ascend gdn.py) path; head_num is forwarded
-        # verbatim so the kernel picks the same head-first / flat layout as
-        # the rollout: head_num>0 -> [H, T, D] head-first, head_num==0 -> flat.
+    def forward(
+        self,
+        x: torch.Tensor,
+        cu_seqlens: torch.Tensor | None = None,
+        cu_seqlens_cpu: tuple[int, ...] | None = None,
+    ):
         out = AscendCCausalConv1dFunction.apply(
             x,
             self.weight.squeeze(1),
             self.head_num,
             cu_seqlens,
+            cu_seqlens_cpu,
         )
         return out, None
 

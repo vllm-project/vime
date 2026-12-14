@@ -12,8 +12,14 @@ The Qwen3-Next integration has three parts:
 
 The [experiment tutorial](../get_started/experiment-guide.md) explains model selection and launch configuration. Existing architecture-specific launchers remain in `scripts/`.
 
-## Current Limitations
+## Qwen3-Next limitations
 
 The custom GDN module supports jobs using TP and CP, but its parameters and gathered computation are replicated across those ranks. Its projections are not sharded by TP, so increasing TP does not reduce that module's parameter memory or computation in the same way as a native tensor-parallel layer.
 
 The current spec supports pipeline stage offsets, but rejects a custom `pipeline_model_parallel_layout`. A native parallel GDN implementation would be needed to remove the replication cost.
+
+## TP-sharded GDN for Qwen3.5 and Qwen3.6
+
+Qwen3.5 and Qwen3.6 use `replicated` GDN by default. To split the GDN projections, convolution weights, and attention heads across TP ranks, pass `--qwen-gdn-implementation fused_tp` to training and to `tools/convert_hf_to_torch_dist.py` when converting a Hugging Face checkpoint. Enable `--sequence-parallel` whenever TP is greater than one.
+
+With the default `--qwen-gdn-backend fla`, `fused_tp` selects the Ascend kernels on NPU and standard FLA on CUDA. The [Qwen3.6 NPU launcher](https://github.com/vllm-project/vime/blob/main/scripts/run-qwen3.6-35B-A3B-npu.sh) also enables `--clear-memory-per-step` to release unused cached memory between training steps when training and rollout share devices. This option is off by default.

@@ -150,16 +150,7 @@ def execute(torch_dist_checkpoint=None):
         "--qwen-gdn-implementation fused_tp "
     )
 
-    # Colocate: rollout shares the 16 NPUs with training. The memory margin
-    # reserves ~8 GiB per device for the rollout engine's KV cache / weights.
-    runtime_args = (
-        "--train-backend megatron "
-        "--actor-num-nodes 1 "
-        "--actor-num-gpus-per-node 16 "
-        "--colocate "
-        "--train-memory-margin-bytes 8589934596 "
-        "--ci-test "
-    )
+    runtime_args = "--train-backend megatron --actor-num-nodes 1 --actor-num-gpus-per-node 16 --colocate --ci-test "
 
     train_args = (
         checkpoint_args

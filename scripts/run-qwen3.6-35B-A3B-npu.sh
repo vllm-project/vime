@@ -77,6 +77,7 @@ PERF_ARGS=(
    --micro-batch-size 1
    # --qkv-format bshd
    --use-dynamic-batch-size
+   # Packing budget for colocated training. Longer samples run alone without truncation.
    --max-tokens-per-gpu 2048
    --log-probs-chunk-size 1024
    --data-pad-size-multiplier 1024
@@ -138,7 +139,6 @@ ray job submit --address="${RAY_API_SERVER_ADDRESS:-http://127.0.0.1:8265}" \
    --actor-num-nodes 1 \
    --actor-num-gpus-per-node 16 \
    --colocate \
-   --train-memory-margin-bytes 8589934596 \
    --clear-memory-per-step \
    "${MODEL_ARGS[@]}" \
    "${CKPT_ARGS[@]}" \

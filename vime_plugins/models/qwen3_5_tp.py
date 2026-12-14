@@ -13,6 +13,8 @@ resolved once in ``__init__`` from the requested backend and active device.
 ``forward`` reads only the resulting capability flags.
 """
 
+import copy
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -87,8 +89,8 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
             self.chunk_gated_delta_rule = gdn.flash_gated_delta_rule
             norm_module = gdn.QwenStyleRMSNormGated
             conv_module = gdn.ShortConvolution
-            self.conv_head_first = True
             self.head_first_qkv = True
+            self.use_host_offsets = True
             self.require_contiguous = False
         else:
             self.chunk_gated_delta_rule = get_chunk_gated_delta_rule(self.gdn_backend)
@@ -99,8 +101,8 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
                 )
             norm_module = FusedRMSNormGated
             conv_module = ShortConvolution
-            self.conv_head_first = False
             self.head_first_qkv = False
+            self.use_host_offsets = False
             self.require_contiguous = self.gdn_backend == "flashqla"
         self.hidden_size = config.hidden_size
         self.num_v_heads = config.linear_num_value_heads
@@ -128,13 +130,11 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.conv_dim = self.key_dim * 2 + self.value_dim
         self.conv_dim_local_tp = self.key_dim_local_tp * 2 + self.value_dim_local_tp
 
-        # Head-first conv rows when the conv companion emits them (fla_npu)
-        # and the head dims align; conv_head_num is the TP-local head count,
-        # or 0 for the flat layout.
+        # Ascend can emit head-first QKV directly when all heads have the same aligned width.
         self.conv_head_num = 0
-        if self.conv_head_first and self.head_k_dim == self.head_v_dim and self.head_k_dim % 16 == 0:
+        if self.head_first_qkv and self.head_k_dim == self.head_v_dim and self.head_k_dim % 16 == 0:
             self.conv_head_num = 2 * self.num_k_heads_local_tp + self.num_v_heads_local_tp
-        conv_kwargs = {"head_num": self.conv_head_num} if self.conv_head_first else {}
+        conv_kwargs = {"head_num": self.conv_head_num} if self.head_first_qkv else {}
         self.conv1d = conv_module(
             hidden_size=self.conv_dim_local_tp,
             bias=False,
@@ -168,10 +168,14 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         init_method = getattr(megatron_config, "init_method", init_method_normal(0.02))
         output_init_method = getattr(megatron_config, "output_layer_init_method", init_method_normal(0.02))
 
+        # HuggingfaceAttention gathers the sequence before either projection.
+        # Megatron derives gradient communication settings during construction.
+        proj_config = copy.copy(megatron_config)
+        proj_config.sequence_parallel = False
         self.in_proj = ColumnParallelLinear(
             self.hidden_size,
             sum(self._partition_sections["in_proj.weight"]),
-            config=megatron_config,
+            config=proj_config,
             init_method=init_method,
             bias=False,
             gather_output=False,
@@ -179,7 +183,6 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
             skip_weight_param_allocation=False,
             is_expert=False,
         )
-        self.in_proj.sequence_parallel = False
         self.in_proj.weight.partition_sections = self._partition_sections["in_proj.weight"]
 
         # time step projection (TP-local)
@@ -208,19 +211,19 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         self.out_proj = RowParallelLinear(
             self.value_dim,  # full input dim; RPL handles the split
             self.hidden_size,
-            config=megatron_config,
+            config=proj_config,
             init_method=output_init_method,
             bias=False,
             input_is_parallel=True,
             skip_bias_add=True,
             is_expert=False,
         )
-        self.out_proj.sequence_parallel = False
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cu_seqlens: torch.Tensor = None,
+        cu_seqlens: torch.Tensor | None = None,
+        cu_seqlens_cpu: tuple[int, ...] | None = None,
     ):
         batch_size, seq_len, _ = hidden_states.shape
 
@@ -234,24 +237,21 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
 
         z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
 
-        # Convolution on the TP-local QKV; head-first output when conv_head_num > 0.
-        mixed_qkv, _ = self.conv1d(
-            x=mixed_qkv,
-            cu_seqlens=cu_seqlens,
-        )
+        # Ascend convolution uses device offsets for forward and shares host offsets with GDN.
+        conv_kwargs = {}
+        gdn_cu_seqlens = cu_seqlens
+        if self.use_host_offsets and cu_seqlens is not None:
+            if cu_seqlens_cpu is None:
+                cu_seqlens_cpu = tuple(cu_seqlens.tolist())
+            conv_kwargs["cu_seqlens_cpu"] = cu_seqlens_cpu
+            gdn_cu_seqlens = cu_seqlens_cpu
+        mixed_qkv, _ = self.conv1d(x=mixed_qkv, cu_seqlens=cu_seqlens, **conv_kwargs)
 
         if self.conv_head_num > 0:
             # Head-first output: leading 2*nk heads are Q+K, trailing nv are V.
             num_k_heads = self.num_k_heads_local_tp
             num_v_heads = self.num_v_heads_local_tp
-            q_heads, k_heads, v_heads = mixed_qkv.split(
-                (num_k_heads, num_k_heads, num_v_heads),
-                dim=1,
-            )
-            # [B, T, H, D//H] for the downstream [B, T, H, D] contract.
-            query = q_heads.transpose(1, 2).contiguous()
-            key = k_heads.transpose(1, 2).contiguous()
-            value = v_heads.transpose(1, 2).contiguous()
+            query, key, value = mixed_qkv.split((num_k_heads, num_k_heads, num_v_heads), dim=1)
         else:
             # Flat output: split along the last dim, matching HF layout.
             query, key, value = torch.split(
@@ -267,9 +267,11 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
         # If the model is loaded in fp16, without the .float() here, A might be -inf
         g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
         # GQA: repeat_interleave query/key to match value head count
-        if self.num_v_heads // self.num_k_heads > 1:
-            query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
-            key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
+        repeats = self.num_v_heads // self.num_k_heads
+        if repeats > 1:
+            head_axis = 1 if self.conv_head_num else 2
+            query = query.repeat_interleave(repeats, dim=head_axis)
+            key = key.repeat_interleave(repeats, dim=head_axis)
 
         if self.require_contiguous:
             query = query.contiguous()
@@ -278,8 +280,8 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
             g = g.contiguous()
             beta = beta.contiguous()
 
-        if self.head_first_qkv:
-            # head-first kernels expect q/k/v: [B, H, T, D].
+        if self.head_first_qkv and not self.conv_head_num:
+            # Only flat convolution output needs conversion to [B, H, T, D].
             query = query.transpose(1, 2).contiguous()
             key = key.transpose(1, 2).contiguous()
             value = value.transpose(1, 2).contiguous()
@@ -291,7 +293,7 @@ class Qwen3_5GatedDeltaNetTP(nn.Module):
             g=g,
             beta=beta,
             use_qk_l2norm_in_kernel=True,
-            cu_seqlens=cu_seqlens,
+            cu_seqlens=gdn_cu_seqlens,
         )
 
         z_shape_og = z.shape

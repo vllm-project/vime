@@ -105,6 +105,7 @@ def install_megatron_stubs() -> None:
 class FakeParallelLinear(nn.Module):
     def __init__(self, in_features, out_features, config=None, init_method=None, bias=True, **kwargs):
         super().__init__()
+        self.config = config
         self.weight = nn.Parameter(torch.zeros(out_features, in_features))
 
     def forward(self, x):
@@ -114,9 +115,12 @@ class FakeParallelLinear(nn.Module):
 class FakeShortConvolution(nn.Module):
     def __init__(self, *args, **kwargs):
         super().__init__()
+        self.head_num = kwargs.get("head_num", 0)
         self.weight = nn.Parameter(torch.zeros(1))
 
     def forward(self, x, cu_seqlens=None, **kwargs):
+        if self.head_num:
+            return x.unflatten(-1, (self.head_num, -1)).transpose(1, 2).contiguous(), None
         return x, None
 
 
@@ -177,6 +181,41 @@ def test_npu_gated_norm_honors_parameter_placement(ascend_gdn_cpu, device, dtype
     norm = ascend_gdn_cpu.QwenStyleRMSNormGated(8, device=device, dtype=dtype)
     assert norm.weight.device == torch.device(device)
     assert norm.weight.dtype == dtype
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("head_num", [0, 1, 2])
+def test_npu_conv_backward_layout(ascend_gdn_cpu, monkeypatch, packed, head_num):
+    offsets = (0, 3, 7) if packed else None
+    cu = torch.tensor(offsets, dtype=torch.int32) if packed else None
+    x = torch.randn(1 if packed else 2, 7, 16, requires_grad=True)
+    weight = torch.randn(16, 4, requires_grad=True)
+
+    def conv(x, weight, bias, states, *, query_start_loc, activation, head_num, **kwargs):
+        if packed:
+            assert query_start_loc.data_ptr() == cu.data_ptr()
+        else:
+            assert query_start_loc is None
+        y = F.silu(x) if activation == "silu" else x
+        return y.unflatten(-1, (head_num, -1)).transpose(-3, -2) if head_num else y
+
+    def backward(*, x, y, weight, dy, query_start_loc, input_layout, **kwargs):
+        assert query_start_loc == offsets
+        assert input_layout == ("NTD" if packed else "BNSD")
+        heads = head_num or 1
+        expected = x.unflatten(-1, (heads, -1)).transpose(-3, -2)
+        torch.testing.assert_close(y, expected)
+        assert dy.shape == y.shape
+        return torch.ones_like(x), torch.ones_like(weight), None, None
+
+    monkeypatch.setattr(ascend_gdn_cpu, "ascendc_causal_conv1d_fn", conv, raising=False)
+    monkeypatch.setattr(ascend_gdn_cpu, "ascendc_causal_conv1d_bwd", backward, raising=False)
+    out = ascend_gdn_cpu.AscendCCausalConv1dFunction.apply(x, weight, head_num, cu, offsets)
+    flat = out.transpose(1, 2).reshape_as(x) if head_num else out
+    torch.testing.assert_close(flat, F.silu(x))
+    flat.sum().backward()
+    torch.testing.assert_close(x.grad, torch.ones_like(x))
+    torch.testing.assert_close(weight.grad, torch.ones_like(weight))
 
 
 @pytest.mark.parametrize("packed,chunk_size", [(False, 64), (True, 64), (True, 128)])
@@ -249,12 +288,13 @@ def test_fused_tp_shared_norm_uses_megatron_sum(monkeypatch, device, tp_size, se
             module.Qwen3_5GatedDeltaNetTP(**kwargs)
         return
     layer = module.Qwen3_5GatedDeltaNetTP(**kwargs)
+    assert kwargs["megatron_config"].sequence_parallel == sequence_parallel
     assert layer.norm.weight.sequence_parallel == sequence_parallel
     assert not getattr(layer.norm.weight, "average_gradients_across_tp_domain", False)
     assert layer.norm.weight.shape == (make_config().linear_value_head_dim,)
     # The wrapper gathers the input sequence before these projections.
-    assert layer.in_proj.sequence_parallel is False
-    assert layer.out_proj.sequence_parallel is False
+    assert layer.in_proj.config.sequence_parallel is False
+    assert layer.out_proj.config.sequence_parallel is False
 
 
 @pytest.mark.unit
@@ -309,10 +349,10 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
         cu_seqlens=None,
         **kwargs,
     ):
-        chunk_calls.append(cu_seqlens.clone() if cu_seqlens is not None else None)
+        chunk_calls.append(cu_seqlens)
         assert cu_seqlens is not None
         if use_ascend:
-            assert q.shape == k.shape == v.shape == (1, 4, 7, 8)
+            assert q.shape == k.shape == v.shape == (1, 4, 7, config.linear_value_head_dim)
             return torch.zeros_like(v.transpose(1, 2)), None
         assert q.shape == k.shape == v.shape == (1, 7, 4, 8)
         return torch.zeros_like(v), None
@@ -329,17 +369,34 @@ def test_linear_attention_forwards_cu_seqlens_to_chunk_kernel(
     monkeypatch.setitem(sys.modules, "vime_plugins.ascend.gdn", ascend)
     monkeypatch.setattr(module, "get_chunk_gated_delta_rule", fake_get_chunk_gated_delta_rule)
 
-    layer = getattr(module, class_name)(make_config(), layer_idx=0, args=args, **config_kwargs)
+    config = make_config()
+    # Exercise both the flat fallback and the aligned head-first Ascend convolution.
+    cached = use_ascend and backend == "fla"
+    if cached:
+        config.linear_key_head_dim = config.linear_value_head_dim = 16
+    layer = getattr(module, class_name)(config, layer_idx=0, args=args, **config_kwargs)
     hidden_states = torch.randn(1, 7, 32)
     cu_seqlens = torch.tensor([0, 3, 7], dtype=torch.int32)
 
-    output = layer(hidden_states, cu_seqlens=cu_seqlens)
+    offsets = (0, 3, 7)
+    if cached:
+        wrapper = SimpleNamespace(input_layernorm=nn.Identity(), linear_attn=layer, use_fused_tp=True)
+        packed = SimpleNamespace(cu_seqlens_q=cu_seqlens, cu_seqlens_q_cpu=offsets)
+        attention = load_module("vime_plugins.models.qwen3_5").Attention
+        output = attention.hf_forward(wrapper, hidden_states, packed)
+    else:
+        output = layer(hidden_states, cu_seqlens=cu_seqlens)
 
     assert selected_backends == [expected_kernel]
     assert layer.gdn_backend == (backend or "fla")
     assert output.shape == hidden_states.shape
     assert len(chunk_calls) == 1
-    assert torch.equal(chunk_calls[0], cu_seqlens)
+    if use_ascend:
+        assert chunk_calls[0] == offsets
+        if cached:
+            assert chunk_calls[0] is offsets
+    else:
+        assert chunk_calls[0] is cu_seqlens
 
 
 @pytest.mark.unit
