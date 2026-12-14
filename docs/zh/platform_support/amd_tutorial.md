@@ -61,3 +61,35 @@ NUM_ROLLOUT=100 VISIBLE_GPUS=0,1 bash scripts/run-qwen3-8B-amd.sh
 ```
 
 该配方通过 `--no-gradient-accumulation-fusion` 禁用梯度累积融合。Ray 的 GPU 可见性由 `RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES` 和 `HIP_VISIBLE_DEVICES` 控制；调整启动脚本时请保留这些设置。
+## ROCm 7.15（MI300X / MI325X 与 MI350X / MI355X）
+
+除默认的 `vllm/vime-rocm`（`docker/Dockerfile.rocm`）镜像外，Vime 同时提供基于 `rocm/primus:v26.5` 的并行 ROCm 7.15 构建配方（`docker/Dockerfile.rocm7.15`），支持以下 GPU 架构：
+
+- MI300X / MI325X（`gfx942`，默认）
+- MI350X / MI355X（`gfx950`）
+
+在仓库根目录构建镜像：
+
+```bash
+# MI300X / MI325X (gfx942)
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm7.15 \
+  --build-arg BUILD_ROCM_ARCH=gfx942 -t vime-rocm715:gfx942 .
+
+# MI350X / MI355X (gfx950)
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm7.15 \
+  --build-arg BUILD_ROCM_ARCH=gfx950 -t vime-rocm715:gfx950 .
+```
+
+启动容器：
+
+```bash
+docker run --rm -it \
+  --device /dev/dri --device /dev/kfd \
+  --group-add video --cap-add SYS_PTRACE \
+  --security-opt seccomp=unconfined \
+  --ipc=host --shm-size=128g \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  vime-rocm715:gfx942 /bin/bash
+```
+
+容器入口脚本会自动清除 `NVTE_FLASH_ATTN`、`NVTE_FUSED_ATTN` 与 `NVTE_UNFUSED_ATTN`，使 Megatron 正确遵循 `--attention-backend`，并将 `GPU_ARCHS` 固定为 `BUILD_ROCM_ARCH`。执行权重转换和训练脚本时，请继续保留 `--no-gradient-accumulation-fusion`、`--use-cpu-initialization`、`RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES` 和 `HIP_VISIBLE_DEVICES`。
