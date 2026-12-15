@@ -176,7 +176,15 @@ class Attention(HuggingfaceAttention):
         self.hf_config = _get_text_config(self.hf_config)
         self.hf_config._attn_implementation = "flash_attention_2"
 
-        self.linear_attn = Qwen3_5GatedDeltaNet(self.hf_config, self.hf_layer_idx, args=args)
+        self.use_fused_tp = getattr(args, "qwen_gdn_implementation", "replicated") == "fused_tp"
+        if self.use_fused_tp:
+            from .qwen3_5_tp import Qwen3_5GatedDeltaNetTP
+
+            self.linear_attn = Qwen3_5GatedDeltaNetTP(
+                self.hf_config, self.hf_layer_idx, args=args, megatron_config=config
+            )
+        else:
+            self.linear_attn = Qwen3_5GatedDeltaNet(self.hf_config, self.hf_layer_idx, args=args)
 
         # Use a simple RMSNorm
         try:
@@ -190,11 +198,14 @@ class Attention(HuggingfaceAttention):
 
     def hf_forward(self, hidden_states, packed_seq_params):
         hidden_states = self.input_layernorm(hidden_states)
-        hidden_states = self.linear_attn(
-            hidden_states=hidden_states,
-            cu_seqlens=packed_seq_params.cu_seqlens_q,
-        )
-        return hidden_states
+        cu_seqlens = packed_seq_params.cu_seqlens_q
+        if self.use_fused_tp:
+            return self.linear_attn(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=getattr(packed_seq_params, "cu_seqlens_q_cpu", None),
+            )
+        return self.linear_attn(hidden_states, cu_seqlens=cu_seqlens)
 
 
 def get_qwen3_5_spec(args, config, vp_stage):
