@@ -167,9 +167,11 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
             if num_layers <= 0:
                 raise ValueError("Negative Draft layer ids require --num-layers")
             layer_id += num_layers
-        if layer_id < 0 or (num_layers > 0 and layer_id >= num_layers):
+        if layer_id < 0 or (num_layers > 0 and layer_id > num_layers):
             raise ValueError(f"Draft feature layer id {layer_id} is outside Target depth {num_layers}")
         normalized.append(layer_id)
+    if not normalized or normalized != sorted(set(normalized)):
+        raise ValueError("Draft feature layer ids must be unique and strictly increasing")
     return normalized
 
 

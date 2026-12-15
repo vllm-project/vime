@@ -1851,7 +1851,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--draft-feature-layer-ids",
                 type=str,
                 default=None,
-                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+                help="Ordered vLLM aux IDs (CSV or JSON). ID 0 is decoder input, "
+                "k is the output of block k - 1.",
             )
             group.add_argument("--draft-collect-interval", type=int, default=1)
             group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)

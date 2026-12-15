@@ -144,13 +144,23 @@ class DraftFeatureCollector:
 
         root = _unwrap_module(model[0])
         layers = _find_transformer_layers(root)
-        if max(self.layer_ids) >= len(layers):
+        if min(self.layer_ids) < 0 or max(self.layer_ids) > len(layers):
             raise RuntimeError(
                 f"Configured Draft layer ids {self.layer_ids} exceed local Target layer count {len(layers)}"
             )
+        # Match vLLM Qwen3. State 0 enters the decoder and state k exits block k - 1.
         for layer_id in self.layer_ids:
-            self._handles.append(layers[layer_id].register_forward_hook(self._make_layer_hook(layer_id)))
+            if layer_id == 0:
+                handle = layers[0].register_forward_pre_hook(self._capture_decoder_input, with_kwargs=True)
+            else:
+                handle = layers[layer_id - 1].register_forward_hook(self._make_layer_hook(layer_id))
+            self._handles.append(handle)
         self._handles.append(_find_output_layer(root).register_forward_pre_hook(self._final_hidden_hook))
+
+    def _capture_decoder_input(self, _module, inputs, kwargs):
+        if self._current_batch is not None:
+            hidden = kwargs["hidden_states"] if "hidden_states" in kwargs else inputs[0]
+            self._captured_layers[0] = _as_token_hidden(hidden).clone()
 
     def _make_layer_hook(self, layer_id: int):
         def hook(_module, _inputs, output):
