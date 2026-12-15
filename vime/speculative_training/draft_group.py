@@ -78,6 +78,11 @@ class ExternalDraftTrainGroup:
         head_refs = [
             value["draft_target_lm_head_ref"] for value in results if value.get("draft_target_lm_head_ref") is not None
         ]
+        embedding_refs = [
+            value["draft_target_embedding_ref"]
+            for value in results
+            if value.get("draft_target_embedding_ref") is not None
+        ]
         if not head_refs:
             raise RuntimeError("No Actor rank exported the Target LM Head for Draft supervision")
         worker_result = ray.get(
@@ -85,6 +90,7 @@ class ExternalDraftTrainGroup:
                 feature_refs,
                 head_refs[0],
                 target_version,
+                embedding_refs[0] if embedding_refs else None,
             )
         )
         return {

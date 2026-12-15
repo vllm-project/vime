@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 from argparse import Namespace
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -164,7 +165,30 @@ def _load_draft_model(args: Namespace, device: torch.device) -> torch.nn.Module:
     return model
 
 
-def _architecture_fingerprint(model: torch.nn.Module) -> str:
+# Bump when the captured feature semantics change without changing the numbers a
+# config reports (for example the state-id vs layer-id convention): a checkpoint
+# from before the change must not be restored silently.
+_FEATURE_CAPTURE_SEMANTICS_VERSION = 2
+
+
+def _vocab_mapping_digest(model: torch.nn.Module) -> str:
+    """Digest of the t2d/d2t tables: they change which rows mean which tokens."""
+    digest = hashlib.sha256()
+    for name in ("t2d", "d2t"):
+        tensor = getattr(model, name, None)
+        if torch.is_tensor(tensor):
+            digest.update(name.encode("utf-8"))
+            digest.update(tensor.detach().to(device="cpu").contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _architecture_fingerprint(
+    model: torch.nn.Module,
+    *,
+    algorithm: str | None = None,
+    feature_layer_ids: Sequence[int] = (),
+    semantics_version: int = _FEATURE_CAPTURE_SEMANTICS_VERSION,
+) -> str:
     config = getattr(model, "config", None)
     config_dict = config.to_dict() if config is not None and hasattr(config, "to_dict") else {}
     identity = {
@@ -173,6 +197,10 @@ def _architecture_fingerprint(model: torch.nn.Module) -> str:
         "hidden_size": config_dict.get("hidden_size"),
         "draft_vocab_size": config_dict.get("draft_vocab_size", config_dict.get("vocab_size")),
         "num_aux_hidden_states": config_dict.get("num_aux_hidden_states"),
+        "algorithm": algorithm,
+        "feature_layer_ids": [int(value) for value in feature_layer_ids],
+        "feature_capture_semantics_version": int(semantics_version),
+        "vocab_mapping": _vocab_mapping_digest(model),
         "parameters": [(name, list(parameter.shape)) for name, parameter in model.named_parameters()],
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -297,7 +325,6 @@ class ExternalDraftTrainer:
         self.world_size = dist.get_world_size() if self.distributed else 1
         self.model = _load_draft_model(args, self.device)
         raw_model = _unwrap_model(self.model)
-        self.architecture_fingerprint = _architecture_fingerprint(raw_model)
         _load_target_embedding(raw_model, args)
         if bool(getattr(args, "draft_freeze_embeddings", True)):
             embedding = getattr(raw_model, "embed_tokens", None)
@@ -313,6 +340,11 @@ class ExternalDraftTrainer:
                     if name in mapping and hasattr(raw_model, name):
                         getattr(raw_model, name).copy_(mapping[name].to(getattr(raw_model, name).device))
         t2d = getattr(raw_model, "t2d", None)
+        self.architecture_fingerprint = _architecture_fingerprint(
+            raw_model,
+            algorithm=self.algorithm,
+            feature_layer_ids=getattr(args, "draft_feature_layer_ids", ()) or (),
+        )
         self.draft_to_target_rows = None
         output_layer = getattr(raw_model, "lm_head", None)
         output_weight = getattr(output_layer, "weight", None)
@@ -423,6 +455,32 @@ class ExternalDraftTrainer:
                 target_lm_head_weight.detach().to(device="cpu"),
             )
         )
+
+    def sync_target_embedding(self, weight: torch.Tensor, target_version: str) -> None:
+        """Keep a frozen Draft input embedding aligned with the current Target.
+
+        The Draft embedding starts as a copy of the Target's; it only follows the
+        Target when the Draft does not train it itself.
+        """
+        if not torch.is_tensor(weight) or weight.dim() != 2:
+            raise ValueError("Target embedding snapshot must be a two-dimensional tensor")
+        raw = _unwrap_model(self.model)
+        embedding = getattr(raw, "embed_tokens", None)
+        if embedding is None:
+            embedding = getattr(getattr(raw, "model", None), "embed_tokens", None)
+        target = getattr(embedding, "weight", None)
+        if not torch.is_tensor(target):
+            return
+        if target.requires_grad:
+            # The Draft trains its own embedding; the Target copy is only its seed.
+            return
+        if tuple(target.shape) != tuple(weight.shape):
+            raise ValueError(
+                f"Target embedding shape {tuple(weight.shape)} does not match Draft embedding {tuple(target.shape)}"
+            )
+        with torch.no_grad():
+            target.copy_(weight.to(device=target.device, dtype=target.dtype))
+        self.target_embedding_version = str(target_version)
 
     def _local_available(self) -> int:
         if self.target_weight_version is None:

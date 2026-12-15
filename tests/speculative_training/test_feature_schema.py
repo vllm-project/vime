@@ -83,9 +83,24 @@ def test_repeated_training_batches_rotate_across_queued_samples():
     queue = VersionedFeatureQueue(max_samples=4)
     queue.add([_sample("1", "a"), _sample("1", "b"), _sample("1", "c")])
 
-    assert [sample.original_sample_id for sample in queue.take("1", 2, repeat=True)] == ["a", "b"]
-    assert [sample.original_sample_id for sample in queue.take("1", 2, repeat=True)] == ["c", "a"]
+    first = [sample.original_sample_id for sample in queue.take("1", 2, repeat=True)]
+    second = [sample.original_sample_id for sample in queue.take("1", 2, repeat=True)]
+    assert len(set(first + second)) == 3
     assert queue.count("1") == 3
+
+
+@pytest.mark.unit
+def test_repeated_batches_do_not_all_come_from_the_arrival_prefix():
+    """Features arrive rank by rank; cycling the arrival order favours low ranks."""
+
+    queue = VersionedFeatureQueue(max_samples=8)
+    queue.add([_sample("1", f"a{index}") for index in range(4)])
+    queue.add([_sample("1", f"b{index}") for index in range(4)])
+
+    first = [sample.original_sample_id for sample in queue.take("1", 4, repeat=True)]
+
+    assert any(name.startswith("a") for name in first)
+    assert any(name.startswith("b") for name in first)
 
 
 if __name__ == "__main__":

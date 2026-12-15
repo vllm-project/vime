@@ -69,6 +69,24 @@ def find_target_output_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
     return weight
 
 
+def find_target_embedding_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
+    """The Target input-embedding weight that the Draft embedding must follow."""
+    if len(model) != 1:
+        raise RuntimeError("External Draft MVP requires one virtual pipeline model chunk")
+    root = _unwrap_module(model[0])
+    for path in (
+        "embedding.word_embeddings",
+        "language_model.embedding.word_embeddings",
+        "model.embed_tokens",
+        "embed_tokens",
+    ):
+        layer = _getattr_path(root, path)
+        weight = getattr(layer, "weight", None)
+        if torch.is_tensor(weight):
+            return weight
+    raise RuntimeError("Target model does not expose an input embedding weight")
+
+
 def _first_tensor(value: Any) -> torch.Tensor:
     if torch.is_tensor(value):
         return value

@@ -30,8 +30,8 @@ class _Actor:
         self.save_external_draft = _RemoteMethod(lambda rollout_id: f"draft-{rollout_id}.pt")
         self.export_external_draft = _RemoteMethod(lambda rollout_id: f"draft-hf-{rollout_id}")
 
-    def _collect(self, feature_refs, target_head, target_version):
-        self.calls.append((feature_refs, target_head, target_version))
+    def _collect(self, feature_refs, target_head, target_version, target_embedding=None):
+        self.calls.append((feature_refs, target_head, target_version, target_embedding))
         return {"accepted": self._accepted, "received": 2, "queued": 2, "rejected_version_mismatch": 0}
 
     def _state(self):
@@ -72,12 +72,13 @@ def test_draft_group_delegates_to_actor_rank_zero(monkeypatch):
                 "target_weight_version": "7",
                 "draft_features_ref": "features",
                 "draft_target_lm_head_ref": "head",
+                "draft_target_embedding_ref": "embed",
             }
         ]
     )
     assert result["placement"] == "actor_rank0"
     assert result["accepted"] == 2
-    assert rank_zero.calls == [(["features"], "head", "7")]
+    assert rank_zero.calls == [(["features"], "head", "7", "embed")]
     assert unused_rank.calls == []
 
     assert group.train_draft(3)["trained"] == 1

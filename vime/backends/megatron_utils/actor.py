@@ -171,6 +171,8 @@ class MegatronTrainRayActor(TrainRayActor):
         self._draft_feature_collection_ran = False
         self._draft_target_lm_head_cache_version = None
         self._draft_target_lm_head_cache_ref = None
+        self._draft_target_embedding_cache_version = None
+        self._draft_target_embedding_cache_ref = None
         self.external_draft_trainer = None
         if bool(getattr(self.args, "enable_external_draft_training", False)) and dist.get_rank() == 0:
             from vime.speculative_training.draft_trainer import ExternalDraftTrainer
@@ -493,6 +495,7 @@ class MegatronTrainRayActor(TrainRayActor):
         self._draft_feature_payloads = []
         self._draft_feature_collection_ran = False
         draft_target_head_ref = None
+        draft_target_embedding_ref = None
 
         if self.args.use_rollout_routing_replay:
             self.fill_routing_replay(data_iterator, num_microbatches, rollout_data)
@@ -585,6 +588,7 @@ class MegatronTrainRayActor(TrainRayActor):
 
                 if collect_draft_features:
                     draft_target_head_ref = self._export_draft_target_lm_head()
+                    draft_target_embedding_ref = self._export_draft_target_embedding()
 
                 # Calculate adv and returns. Need to performed before training (instead of on the fly),
                 # because we may need normalize the whole rollout.
@@ -604,6 +608,8 @@ class MegatronTrainRayActor(TrainRayActor):
                 )
             if collect_draft_features and draft_target_head_ref is None:
                 draft_target_head_ref = self._export_draft_target_lm_head()
+            if collect_draft_features and draft_target_embedding_ref is None:
+                draft_target_embedding_ref = self._export_draft_target_embedding()
 
             if self.rollout_data_postprocess is not None:
                 self.rollout_data_postprocess(self.args, rollout_id, rollout_data)
@@ -680,6 +686,7 @@ class MegatronTrainRayActor(TrainRayActor):
         return {
             "draft_features_ref": feature_ref,
             "draft_target_lm_head_ref": draft_target_head_ref,
+            "draft_target_embedding_ref": draft_target_embedding_ref,
             "target_weight_version": str(self.weight_updater.weight_version),
             "feature_count": len(self._draft_feature_payloads),
             "actor_rank": int(dist.get_rank()),
@@ -717,6 +724,35 @@ class MegatronTrainRayActor(TrainRayActor):
         self._draft_target_lm_head_cache_ref = head_ref
         return head_ref
 
+    def _export_draft_target_embedding(self):
+        """Export the pre-update Target input embedding once from global Actor rank zero."""
+        from vime.speculative_training.feature_collector import find_target_embedding_weight
+
+        target_version = str(self.weight_updater.weight_version)
+        if self._draft_target_embedding_cache_version == target_version:
+            return self._draft_target_embedding_cache_ref if dist.get_rank() == 0 else None
+
+        weight = find_target_embedding_weight(self.model).detach()
+        tp_size = int(mpu.get_tensor_model_parallel_world_size())
+        expected_vocab = int(getattr(self.args, "vocab_size", 0) or getattr(self.args, "padded_vocab_size", 0) or 0)
+        if tp_size > 1 and (expected_vocab <= 0 or weight.size(0) < expected_vocab):
+            gathered = [torch.empty_like(weight) for _ in range(tp_size)]
+            dist.all_gather(gathered, weight, group=mpu.get_tensor_model_parallel_group())
+            weight = torch.cat(gathered, dim=0)
+        if expected_vocab > 0:
+            if weight.size(0) < expected_vocab:
+                raise RuntimeError(
+                    f"Gathered Target embedding has {weight.size(0)} rows, expected at least {expected_vocab}"
+                )
+            weight = weight[:expected_vocab]
+        if dist.get_rank() != 0:
+            self._draft_target_embedding_cache_version = target_version
+            return None
+        embed_ref = ray.put(weight.to(device="cpu", dtype=torch.bfloat16).contiguous())
+        self._draft_target_embedding_cache_version = target_version
+        self._draft_target_embedding_cache_ref = embed_ref
+        return embed_ref
+
     def set_external_draft_weights(self, weights, draft_version: str | None) -> None:
         """Stage a Draft publish snapshot for the next Target weight update."""
         self._pending_external_draft_weights = weights if dist.get_rank() == 0 else None
@@ -746,7 +782,9 @@ class MegatronTrainRayActor(TrainRayActor):
         trainer = self._require_external_draft_trainer()
         return int(trainer.last_trained_rollout) + 1
 
-    def collect_external_draft_features(self, feature_refs, target_lm_head_ref, target_version: str):
+    def collect_external_draft_features(
+        self, feature_refs, target_lm_head_ref, target_version: str, target_embedding_ref=None
+    ):
         """Move all Actor feature manifests into the local rank-zero Draft queue."""
         trainer = self._require_external_draft_trainer()
         target_lm_head = (
@@ -754,6 +792,11 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         if target_lm_head is not None:
             trainer.sync_target_lm_head(target_lm_head, target_version)
+        target_embedding = (
+            ray.get(target_embedding_ref) if isinstance(target_embedding_ref, ray.ObjectRef) else target_embedding_ref
+        )
+        if target_embedding is not None:
+            trainer.sync_target_embedding(target_embedding, target_version)
         payloads = []
         for value in feature_refs:
             resolved = ray.get(value) if isinstance(value, ray.ObjectRef) else value

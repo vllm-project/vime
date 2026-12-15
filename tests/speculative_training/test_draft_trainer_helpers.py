@@ -120,6 +120,29 @@ def test_architecture_fingerprint_changes_with_parameter_layout():
 
 
 @pytest.mark.unit
+def test_architecture_fingerprint_tracks_feature_layer_ids():
+    model = _Draft(rows=4)
+
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32]) != (
+        _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[2, 18, 33])
+    )
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32]) == (
+        _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32])
+    )
+
+
+@pytest.mark.unit
+def test_architecture_fingerprint_tracks_algorithm_and_vocab_mapping():
+    model = _Draft(rows=4)
+    base = _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2])
+
+    assert _architecture_fingerprint(model, algorithm="dspark", feature_layer_ids=[1, 2]) != base
+
+    model.t2d = torch.tensor([True, False, True, False])
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2]) != base
+
+
+@pytest.mark.unit
 def test_actor_colocated_trainer_does_not_join_actor_process_group(monkeypatch):
     import vime.speculative_training.draft_trainer as module
 
@@ -325,6 +348,33 @@ def test_publish_keeps_an_independent_lm_head(monkeypatch):
     names = {name for name, _ in snapshot["named_tensors"]}
     assert trainer.target_lm_head_shared is False
     assert "lm_head.weight" in names
+
+
+@pytest.mark.unit
+def test_sync_target_embedding_updates_a_frozen_draft_embedding():
+    model = _Draft(rows=4, hidden=3)
+    model.embed_tokens.weight.requires_grad_(False)
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.model = model
+    trainer.device = torch.device("cpu")
+    weight = torch.arange(12, dtype=torch.float32).view(4, 3)
+
+    trainer.sync_target_embedding(weight, "2")
+
+    assert torch.equal(model.embed_tokens.weight, weight.to(model.embed_tokens.weight.dtype))
+
+
+@pytest.mark.unit
+def test_sync_target_embedding_keeps_a_trainable_draft_embedding():
+    model = _Draft(rows=4, hidden=3)
+    before = model.embed_tokens.weight.detach().clone()
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.model = model
+    trainer.device = torch.device("cpu")
+
+    trainer.sync_target_embedding(torch.zeros(4, 3), "2")
+
+    assert torch.equal(model.embed_tokens.weight, before)
 
 
 @pytest.mark.unit
