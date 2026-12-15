@@ -159,31 +159,6 @@ def test_eagle3_factory_builds_canonical_speculators_model(monkeypatch, tmp_path
     assert calls["model_config"].transformer_layer_config._attn_implementation is None
 
 
-@pytest.mark.unit
-def test_eagle3_factory_passes_forward_semantics_flags(monkeypatch, tmp_path):
-    config = _checkpoint_config()
-    config.update(norm_before_residual=True, norm_before_fc=True, norm_output=True)
-    _, calls = _install_fake_speculators(monkeypatch, tmp_path, checkpoint_config=config)
-
-    speculators_eagle3.build_model(_args(tmp_path), torch.device("cpu"))
-
-    model_config = calls["model_config"]
-    assert model_config.norm_before_residual is True
-    assert model_config.norm_before_fc is True
-    assert model_config.norm_output is True
-    assert model_config.fc_norm is False
-
-
-@pytest.mark.unit
-def test_eagle3_factory_rejects_conflicting_fc_norms(monkeypatch, tmp_path):
-    config = _checkpoint_config()
-    config.update(norm_before_fc=True, fc_norm=True)
-    _install_fake_speculators(monkeypatch, tmp_path, checkpoint_config=config)
-
-    with pytest.raises(ValueError, match="norm_before_fc and fc_norm"):
-        speculators_eagle3.build_model(_args(tmp_path), torch.device("cpu"))
-
-
 class _FakeNpuDevice:
     """torch.device("npu") needs the torch_npu backend, which CPU-only CI
     lacks; the factory only reads .type and the fake speculators model only

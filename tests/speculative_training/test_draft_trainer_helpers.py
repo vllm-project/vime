@@ -715,7 +715,8 @@ def test_restore_pairs_the_draft_with_the_actors_committed_round(tmp_path):
 
 
 @pytest.mark.unit
-def test_restore_falls_back_to_latest_without_round_files(tmp_path):
+def test_restore_refuses_latest_when_the_round_checkpoint_is_missing(tmp_path):
     assert select_draft_checkpoint(tmp_path, 20) is None
     (tmp_path / "draft_latest.pt").write_bytes(b"only")
-    assert select_draft_checkpoint(tmp_path, 20) == tmp_path / "draft_latest.pt"
+    with pytest.raises(RuntimeError, match="round 20"):
+        select_draft_checkpoint(tmp_path, 20)

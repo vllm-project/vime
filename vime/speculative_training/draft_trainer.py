@@ -278,14 +278,24 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
 
     The Actor and the Draft save on independent schedules, and a crash between
     their two saves leaves ``draft_latest.pt`` one round behind the Actor. The
-    round-numbered copies survive that window, so the matching one is preferred;
-    ``draft_latest.pt`` remains the fallback for runs that never wrote them.
+    round-numbered copies survive that window, so the matching one is required
+    when the Actor restored at a known round: falling back to
+    ``draft_latest.pt`` would pair the Actor with a Draft from another round.
     """
     directory = Path(directory)
     if expected_round is not None and int(expected_round) >= 0:
         candidate = draft_checkpoint_for_round(directory, int(expected_round))
         if candidate.is_file():
             return candidate
+        others = sorted(directory.glob("draft_round_*.pt"))
+        latest = directory / "draft_latest.pt"
+        if others or latest.is_file():
+            available = [path.name for path in others] + ([latest.name] if latest.is_file() else [])
+            raise RuntimeError(
+                f"External Draft checkpoint for round {int(expected_round)} is missing under {directory}; "
+                f"refusing to fall back to {available}, which may belong to another round"
+            )
+        return None
     latest = directory / "draft_latest.pt"
     return latest if latest.is_file() else None
 

@@ -63,14 +63,26 @@ def collate_dspark_samples(
             loss_mask[:-1] = token_mask[1:]
         else:
             loss_mask = token_mask.clone()
-        if len(samples) > 1:
-            loss_mask[-block_size:] = 0
         tensors["input_ids"].append(sample.input_ids.long())
         tensors["hidden_states"].append(sample.aux_hidden_states)
         tensors["loss_mask"].append(loss_mask)
         tensors["verifier_last_hidden_states"].append(sample.final_hidden_states)
         tensors["document_ids"].append(torch.full_like(sample.input_ids, document_id, dtype=torch.long))
         tensors["position_ids"].append(sample.position_ids.long())
+        if len(samples) > 1 and document_id != len(samples) - 1:
+            # A block anchored near one document's tail would spill into the
+            # next document.  Pad each document instead of clearing its tail
+            # mask: the pad rows carry loss_mask 0 (never supervised, never an
+            # anchor) while the document's own tail rows keep their supervision.
+            pad = block_size
+            tensors["input_ids"].append(torch.zeros(pad, dtype=torch.long))
+            tensors["hidden_states"].append(torch.zeros(pad, aux_width, dtype=sample.aux_hidden_states.dtype))
+            tensors["loss_mask"].append(torch.zeros(pad, dtype=torch.float32))
+            tensors["verifier_last_hidden_states"].append(
+                torch.zeros(pad, final_width, dtype=sample.final_hidden_states.dtype)
+            )
+            tensors["document_ids"].append(torch.full((pad,), document_id, dtype=torch.long))
+            tensors["position_ids"].append(torch.zeros(pad, dtype=torch.long))
 
     def packed(name: str, dtype: torch.dtype) -> torch.Tensor:
         return torch.cat(tensors[name], dim=0).to(device=device, dtype=dtype).unsqueeze(0).contiguous()

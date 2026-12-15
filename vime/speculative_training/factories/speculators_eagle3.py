@@ -100,21 +100,11 @@ def _build_config(
             f"target={target_hidden_size} and draft={transformer_config.hidden_size}"
         )
 
-    # These flags change the forward maths without changing any parameter name
-    # or shape, so dropping them would silently train a different model than
-    # the checkpoint was trained with.
-    semantics = {
-        flag: bool(config_dict.get(flag, False))
-        for flag in ("norm_before_residual", "norm_before_fc", "fc_norm", "norm_output")
-    }
-    if semantics["norm_before_fc"] and semantics["fc_norm"]:
-        raise ValueError("EAGLE3 draft config cannot set both norm_before_fc and fc_norm")
     config = config_type(
         transformer_layer_config=transformer_config,
         draft_vocab_size=int(config_dict["draft_vocab_size"]),
         target_hidden_size=target_hidden_size or transformer_config.hidden_size,
         eagle_aux_hidden_state_layer_ids=layer_ids,
-        **semantics,
         speculators_config=speculators_config_type(
             algorithm="eagle3",
             proposal_methods=[proposal_config_type(speculative_tokens=int(args.draft_ttt_length))],

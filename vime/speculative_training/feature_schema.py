@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import random
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -201,12 +199,6 @@ class VersionedFeatureQueue:
         result: list[DraftFeatureSample] = []
         if repeat:
             source = list(items)
-            # Features arrive rank by rank, so cycling the arrival order would
-            # always favour the lowest DP ranks when a trigger consumes fewer
-            # samples than one full pass.  Shuffle deterministically per
-            # version: the reuse is fair and still reproducible.
-            seed = int(hashlib.sha256(str(version).encode("utf-8")).hexdigest()[:16], 16)
-            random.Random(seed).shuffle(source)
             offset = self._repeat_offsets.get(str(version), 0) % len(source)
             for index in range(count):
                 result.append(source[(offset + index) % len(source)])

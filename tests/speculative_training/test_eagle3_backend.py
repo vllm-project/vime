@@ -89,10 +89,14 @@ def test_eagle3_collator_packs_documents_into_one_sequence():
 
 
 @pytest.mark.unit
-def test_eagle3_collator_masks_leading_rows_of_later_documents():
+def test_eagle3_collator_pads_document_seams_for_multistep_ttt():
     batch = collate_eagle3_samples([_sample(0), _sample(6)], device="cpu", ttt_steps=3)
 
-    assert batch["loss_mask"].tolist() == [[1, 1, 1, 1, 0, 0, 1, 1]]
+    # Two unsupervised pad rows keep the TTT pairing inside the first document;
+    # the second document keeps its own leading rows.
+    assert batch["loss_mask"].tolist() == [[1, 1, 1, 1, 0, 0, 1, 1, 1, 1]]
+    assert batch["document_ids"].tolist() == [[0, 0, 0, 0, 0, 0, 1, 1, 1, 1]]
+    assert batch["input_ids"].tolist() == [[11, 12, 13, 14, 0, 0, 17, 18, 19, 20]]
 
 
 @pytest.mark.unit
