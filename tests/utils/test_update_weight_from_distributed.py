@@ -320,9 +320,10 @@ def _updater_for_transfer(update_module, *, mtp=False, dspark=False, fail=False)
     )
     updater.quantization_config = None
     updater.weight_version = 0
+    updater._publishing_version = None
     updater.update_weight_metrics = {}
     updater.rollout_engines = [RecordingEngine()]
-    client = update_module.VimeRayWeightSyncClient(updater.rollout_engines, lambda: updater.weight_version)
+    client = update_module.VimeRayWeightSyncClient(updater.rollout_engines, updater._weight_version_for_client)
     # State the real object always carries: nothing is staged for publication.
     updater._external_draft_named_tensors = None
     updater._external_draft_version = None
@@ -374,6 +375,35 @@ def test_failed_transfer_does_not_resume_generation(update_module, monkeypatch):
         updater.update_weights()
 
     assert updater.rollout_engines[0].continue_generation.calls == []
+
+
+@pytest.mark.unit
+def test_engines_record_the_version_being_published(update_module, monkeypatch):
+    updater = _updater_for_transfer(update_module, mtp=True)
+    monkeypatch.setattr(update_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(update_module.dist, "barrier", lambda *args, **kwargs: None)
+
+    updater.update_weights()
+
+    engine = updater.rollout_engines[0]
+    versions = [call.kwargs["weight_version"] for call in engine.finish_weight_update.calls]
+    assert versions == ["1", "1"]
+    assert updater.weight_version == 1
+    assert updater._publishing_version is None
+
+
+@pytest.mark.unit
+def test_failed_publication_keeps_the_committed_version(update_module, monkeypatch):
+    updater = _updater_for_transfer(update_module, mtp=True, fail=True)
+    monkeypatch.setattr(update_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(update_module.dist, "barrier", lambda *args, **kwargs: None)
+    updater.weight_version = 4
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        updater.update_weights()
+
+    assert updater.weight_version == 4
+    assert updater._publishing_version is None
 
 
 @pytest.fixture
@@ -524,3 +554,82 @@ def test_ep_broadcast_source_map_tracks_pp_groups(monkeypatch, weight_modules):
     monkeypatch.setattr(direct.dist, "all_gather_object", all_gather_object)
 
     assert direct._get_ep_broadcast_src_rank_map() == {0: 0, 2: 0, 1: 1, 3: 1}
+
+
+@pytest.mark.unit
+def test_meta_manifest_restores_tp_sharded_shape(monkeypatch, weight_modules):
+    _, direct = weight_modules
+    monkeypatch.setattr(direct.mpu, "get_tensor_model_parallel_world_size", lambda: 4)
+    info = ParamInfo(
+        "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
+        torch.float32,
+        torch.Size([1536, 2560]),
+        {"tensor_model_parallel": True, "partition_dim": 0, "parallel_mode": None},
+        1536 * 2560 * 4,
+        0,
+    )
+
+    assert direct._full_param_shape(info) == [6144, 2560]
+
+
+@pytest.mark.unit
+def test_meta_manifest_leaves_unsharded_params_alone(monkeypatch, weight_modules):
+    _, direct = weight_modules
+    monkeypatch.setattr(direct.mpu, "get_tensor_model_parallel_world_size", lambda: 4)
+    shape = torch.Size([16, 32])
+    plain = ParamInfo(
+        "module.module.embedding.weight",
+        torch.float32,
+        shape,
+        {"tensor_model_parallel": False, "partition_dim": -1, "parallel_mode": None},
+        16 * 32 * 4,
+        0,
+    )
+    duplicated = ParamInfo(
+        "module.module.decoder.layers.0.linear.weight",
+        torch.float32,
+        shape,
+        {"tensor_model_parallel": True, "partition_dim": 0, "parallel_mode": "duplicated"},
+        16 * 32 * 4,
+        0,
+    )
+
+    assert direct._full_param_shape(plain) == list(shape)
+    assert direct._full_param_shape(duplicated) == list(shape)
+
+
+@pytest.mark.unit
+def test_iter_manifest_describes_the_full_tp_tensor(monkeypatch, weight_modules):
+    _, direct = weight_modules
+    monkeypatch.setattr(direct.mpu, "get_tensor_model_parallel_world_size", lambda: 4)
+    info = ParamInfo(
+        "module.module.decoder.layers.0.self_attention.linear_qkv.weight",
+        torch.float32,
+        torch.Size([1536, 2560]),
+        {
+            "tensor_model_parallel": True,
+            "partition_dim": 0,
+            "parallel_mode": None,
+            "partition_sections": (4096, 1024, 1024),
+        },
+        1536 * 2560 * 4,
+        0,
+    )
+    iterator = object.__new__(direct.HfWeightIteratorDirect)
+    iterator.args = types.SimpleNamespace()
+    iterator.model_name = "qwen3"
+    iterator.quantization_config = None
+    iterator.transform_ue8m0 = False
+    iterator.megatron_local_param_info_buckets = [[info]]
+    seen = []
+
+    def convert(_args, _model_name, name, param, _quantization_config, transform_ue8m0=False):
+        seen.append((tuple(param.shape), getattr(param, "partition_sections", None)))
+        return [(name, param)]
+
+    monkeypatch.setattr(direct, "convert_to_hf", convert)
+
+    rows = list(iterator.iter_hf_manifest())
+
+    assert rows == [(info.name, torch.float32, (6144, 2560))]
+    assert seen == [((6144, 2560), (4096, 1024, 1024))]

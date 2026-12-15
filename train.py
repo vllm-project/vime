@@ -31,8 +31,8 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
             actor_model.set_external_draft_weights(*draft_loop.pending_snapshot)
 
     # Always push actor weights to rollout once weights are loaded.
-    actor_model.update_weights()
-    if draft_loop is not None and draft_loop.pending_snapshot is not None:
+    published = actor_model.update_weights()
+    if published and draft_loop is not None and draft_loop.pending_snapshot is not None:
         draft_loop.commit_publish(args.start_rollout_id)
     # Reattached async producers stay paused until restored weights are installed.
     # This startup notification resumes them once, before entering the train loop.
@@ -129,9 +129,9 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan):
         if draft_snapshot is not None:
             actor_model.set_external_draft_weights(*draft_snapshot)
         publish_start = time.perf_counter()
-        actor_model.update_weights()
+        published = actor_model.update_weights()
         publish_s = time.perf_counter() - publish_start
-        if draft_snapshot is not None:
+        if draft_snapshot is not None and published:
             draft_loop.commit_publish(rollout_id)
         if draft_loop is not None:
             ray.get(

@@ -186,19 +186,27 @@ class RayTrainGroup:
             self.args.no_load_optim = self.args.no_save_optim
             self.args.no_load_rng = False
 
-    def update_weights(self) -> None:
-        """Publish actor weights; disk reload is coordinated after all ranks save."""
+    def update_weights(self) -> bool:
+        """Publish actor weights; disk reload is coordinated after all ranks save.
+
+        Returns whether the engines actually received the new weights.  An Actor
+        skips the update when no updatable engine is running, and the caller
+        must not commit a Draft publication that never happened.
+        """
         if not self._full_disk_weight_update_enabled():
-            ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
-            return
+            results = ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+            return all(result is True for result in results)
 
         weight_version = self._disk_weight_version + 1
         disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
-        ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+        results = ray.get([actor.update_weights.remote() for actor in self._actor_handlers])
+        if not all(result is True for result in results):
+            return False
         self._disk_weight_version = weight_version
         if self._release_train_enabled():
             self.release()
         self._reload_rollout_weights_from_disk(disk_weight_dir, str(weight_version))
+        return True
 
     def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
         """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""
