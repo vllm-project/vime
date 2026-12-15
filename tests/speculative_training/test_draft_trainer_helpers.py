@@ -264,6 +264,69 @@ def test_dspark_publish_includes_synced_frozen_lm_head():
     assert tensors["confidence_head.bias"].dtype == torch.float32
 
 
+def _dspark_trainer_for_head_check(model, *, head):
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.rank = 0
+    trainer.draft_version = 2
+    trainer.target_weight_version = None
+    trainer.algorithm = "dspark"
+    trainer.args = Namespace(draft_publish_dtype="bf16")
+    trainer.model = model
+    trainer.architecture_fingerprint = "fingerprint"
+    trainer.device = torch.device("cpu")
+    trainer.draft_to_target_rows = None
+    trainer.draft_vocab_size = None
+    trainer.queue = SimpleNamespace(clear_except=lambda version: None)
+    trainer.sync_target_lm_head(head, "9")
+    return trainer
+
+
+@pytest.mark.unit
+def test_publish_omits_lm_head_aliased_by_the_serving_draft(monkeypatch):
+    """Publishing a head the engine aliases to the Target would revert the Target."""
+
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    model = _Draft(rows=4, hidden=3)
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head = torch.nn.Linear(3, 4, bias=False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head = torch.nn.Linear(3, 4, bias=False)
+    model.confidence_head = torch.nn.Linear(3, 1)
+    head = torch.arange(12, dtype=torch.float32).view(4, 3)
+    with torch.no_grad():
+        model.lm_head.weight.copy_(head)
+    trainer = _dspark_trainer_for_head_check(model, head=head)
+
+    snapshot = trainer.prepare_publish_snapshot()
+
+    names = {name for name, _ in snapshot["named_tensors"]}
+    assert trainer.target_lm_head_shared is True
+    assert "lm_head.weight" not in names
+    assert "confidence_head.weight" in names
+
+
+@pytest.mark.unit
+def test_publish_keeps_an_independent_lm_head(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    model = _Draft(rows=4, hidden=3)
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head = torch.nn.Linear(3, 4, bias=False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head = torch.nn.Linear(3, 4, bias=False)
+    model.confidence_head = torch.nn.Linear(3, 1)
+    trainer = _dspark_trainer_for_head_check(model, head=torch.zeros(4, 3))
+
+    snapshot = trainer.prepare_publish_snapshot()
+
+    names = {name for name, _ in snapshot["named_tensors"]}
+    assert trainer.target_lm_head_shared is False
+    assert "lm_head.weight" in names
+
+
 @pytest.mark.unit
 def test_eagle3_publish_restores_vllm_midlayer_layout():
     class _WeightNorm(torch.nn.Module):

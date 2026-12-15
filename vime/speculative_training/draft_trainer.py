@@ -392,6 +392,8 @@ class ExternalDraftTrainer:
                     device=self.device,
                 )
         target_lm_head_weight = weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
+        if getattr(self, "target_lm_head_shared", None) is None:
+            self._record_target_lm_head_sharing(target_lm_head_weight)
         sync_speculator_lm_heads(
             _unwrap_model(self.model),
             target_lm_head_weight,
@@ -400,6 +402,27 @@ class ExternalDraftTrainer:
         )
         self.target_weight_version = str(target_version)
         self.queue.clear_except(self.target_weight_version)
+
+    def _record_target_lm_head_sharing(self, target_lm_head_weight: torch.Tensor) -> None:
+        """Record whether the serving draft aliases the Target LM head.
+
+        vLLM gives the draft the Target's ``lm_head`` when the two are identical
+        at load time.  Run this comparison before the sync overwrites the
+        draft's own copy: if they match, the engine no longer owns a separate
+        head, and publishing the synced copy back would revert the Target head
+        to the previous Target version.
+        """
+        raw = _unwrap_model(self.model)
+        current = getattr(getattr(raw, "lm_head", None), "weight", None)
+        self.target_lm_head_shared = bool(
+            self.draft_to_target_rows is None
+            and torch.is_tensor(current)
+            and current.shape == target_lm_head_weight.shape
+            and torch.equal(
+                current.detach().to(device="cpu", dtype=target_lm_head_weight.dtype),
+                target_lm_head_weight.detach().to(device="cpu"),
+            )
+        )
 
     def _local_available(self) -> int:
         if self.target_weight_version is None:
@@ -588,6 +611,11 @@ class ExternalDraftTrainer:
                 if parameter.requires_grad or name in extra
             ]
         normalized_tensors = []
+        shared_head_names = (
+            {f"{head}.weight" for head in self._alg.sync_lm_head_heads}
+            if getattr(self, "target_lm_head_shared", False)
+            else set()
+        )
         for name, tensor in named_tensors:
             name = str(name)
             if self._alg.rename_published_tensor is not None:
@@ -595,6 +623,10 @@ class ExternalDraftTrainer:
                 if renamed is None:
                     continue
                 name = renamed
+            if name in shared_head_names:
+                # The engine aliases this head to the Target's, so the Target
+                # publication already carries it; a snapshot would revert it.
+                continue
             if not tensor.is_floating_point():
                 tensor_dtype = tensor.dtype
             elif self._alg.published_dtype is not None:
