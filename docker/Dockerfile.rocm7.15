@@ -1,0 +1,307 @@
+# vime on AMD ROCm 7.15 (MI300X / MI325X gfx942, MI350X / MI355X gfx950).
+#
+# Parallel recipe to docker/Dockerfile.rocm (ROCm 10 / vllm-openai-rocm) and
+# docker/Dockerfile.rocm7.14 (rocm/primus:v26.4), updated for rocm/primus:v26.5
+# with the shared VLLM_COMMIT, MEGATRON_COMMIT, and vLLM/Megatron patch stacks.
+#
+# Build:
+#   DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm7.15 \
+#     --build-arg BUILD_ROCM_ARCH=gfx942 -t vime-rocm715 .
+
+ARG BASE_IMAGE=rocm/primus:v26.5
+FROM ${BASE_IMAGE}
+
+# ======================================== Arguments =============================================
+
+ARG VIME_REPO=https://github.com/vllm-project/vime
+ARG VIME_REF=main
+ARG VLLM_REPO=https://github.com/vllm-project/vllm
+ARG VLLM_COMMIT=83c078d955cd6e0c63d3b12abe669c8de936a370
+ARG MEGATRON_REPO=https://github.com/NVIDIA/Megatron-LM
+ARG MEGATRON_COMMIT=ae76c60e6c35d913867d6dd7bad0f30b128b54e7
+ARG TMS_REPO=https://github.com/fzyzcjy/torch_memory_saver.git
+# Contains the ROCm HIP VMM fixes required for --offload-train.
+ARG TMS_COMMIT=118b09b3bc7b0cf386745db1eac2601d4aa7e681
+ARG PATCH_VERSION=latest
+
+ARG BUILD_ROCM_ARCH=gfx942
+ARG MAX_JOBS=
+
+# ======================================== Setup =============================================
+
+ENV VIME_ROOT=/opt/vime \
+    MEGATRON_ROOT=/opt/Megatron-LM \
+    VLLM_ROOT=/opt/vllm \
+    ROCM_CONSTRAINTS=/opt/rocm_constraints.txt \
+    PIP_ROOT_USER_ACTION=ignore \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /opt/
+
+RUN set -eux; \
+    SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"; \
+    if ! python3 -c 'import amdsmi' 2>/dev/null; then \
+        SRC="$(ls -d "${SP}"/_rocm_sdk_*/share/amd_smi/amdsmi | head -1)"; \
+        ln -sfn "${SRC}" "${SP}/amdsmi"; \
+    fi; \
+    if [ -e "${SP}/_rocm_sdk_devel/lib/libamdhip64.so" ]; then \
+        ln -sf "${SP}/_rocm_sdk_devel/lib/libamdhip64.so" /usr/lib/libamdhip64.so; \
+    fi; \
+    CANON="$(python3 -c 'import rocm_sdk; print(rocm_sdk.find_libraries("amdhip64")[0].parent / "libamd_comgr.so.3")')"; \
+    find "${CANON%/_rocm_sdk_*}"/_rocm_sdk_*/lib -name 'libamd_comgr.so*' -type f ! -samefile "${CANON}" \
+        -exec ln -sfn "${CANON}" {} \; -print; \
+    python3 -c "import amdsmi; print('amdsmi', amdsmi.__file__)"
+
+# setuptools is capped below 80 because vLLM's setup.py uses APIs removed there.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3 -m pip install --upgrade pip && \
+    python3 -m pip install --upgrade "setuptools>=77.0.3,<80.0.0" setuptools_scm setuptools-rust \
+        wheel ninja packaging pybind11
+
+# ======================================== Vime source =========================================
+RUN set -eux; \
+    mkdir -p "${VIME_ROOT}"; \
+    cd "${VIME_ROOT}"; \
+    git init -q .; \
+    git remote add origin "${VIME_REPO}"; \
+    git fetch --depth 1 origin "${VIME_REF}"; \
+    git checkout -q --detach FETCH_HEAD; \
+    RESOLVED="$(git rev-parse HEAD)"; \
+    echo "vime ${VIME_REF} resolved to ${RESOLVED}"; \
+    git log -1 --format='vime %h %ci %s'; \
+    if printf '%s' "${VIME_REF}" | grep -Eq '^[0-9a-f]{40}$'; then \
+        test "${RESOLVED}" = "${VIME_REF}"; \
+    fi
+
+# ======================================== vLLM ================================================
+RUN set -eux; \
+    mkdir -p "${VLLM_ROOT}"; \
+    cd "${VLLM_ROOT}"; \
+    git init -q .; \
+    git remote add origin "${VLLM_REPO}"; \
+    (git fetch --depth 1 origin "${VLLM_COMMIT}" || git fetch origin); \
+    git checkout -q --detach "${VLLM_COMMIT}"; \
+    test "$(git rev-parse HEAD)" = "${VLLM_COMMIT}"; \
+    for p in \
+        vllm-pull_weights.patch \
+        vllm-score-centering.patch \
+        vllm-fine-grained-tracing.patch \
+        vllm-generation-health.patch \
+        vllm-tensor-dump.patch \
+        vllm-deepgemm-bf16.patch \
+        vllm-deepep-optional-shrink.patch \
+        vllm-glm5next-unbounded-gate.patch \
+        vllm-tito-columnar-logprobs-render.patch \
+        vllm-watchdog-fatal-action.patch; do \
+        git apply -v "${VIME_ROOT}/docker/patch/${PATCH_VERSION}/${p}"; \
+    done; \
+    git apply -v "${VIME_ROOT}/docker/amd_patch/${PATCH_VERSION}/vllm-rocm-ipc-warmup.patch"
+
+RUN --mount=type=cache,target=/root/.cache/ccache \
+    --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    cd "${VLLM_ROOT}"; \
+    export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0.dev0+g$(printf '%s' "${VLLM_COMMIT}" | cut -c1-9)"; \
+    export PYTORCH_ROCM_ARCH="${BUILD_ROCM_ARCH}"; \
+    export ROCM_AMDGPU_TARGETS="${BUILD_ROCM_ARCH}"; \
+    export HIP_ARCHITECTURES="${BUILD_ROCM_ARCH}"; \
+    export MAX_JOBS="${MAX_JOBS:-$(nproc)}"; \
+    export CCACHE_DIR=/root/.cache/ccache; \
+    export CCACHE_MAXSIZE=50G; \
+    export CMAKE_C_COMPILER_LAUNCHER=ccache; \
+    export CMAKE_CXX_COMPILER_LAUNCHER=ccache; \
+    export CMAKE_HIP_COMPILER_LAUNCHER=ccache; \
+    python3 -m pip install -r requirements/rocm.txt; \
+    python3 setup.py develop --no-deps; \
+    python3 -c "import vllm; print('vllm', vllm.__version__, vllm.__file__)"; \
+    ccache -s
+
+RUN python3 - "${ROCM_CONSTRAINTS}" <<'PY'
+import importlib.metadata as metadata
+import sys
+
+# Packages whose build flavour (ROCm vs CUDA) matters. Anything absent is skipped.
+GUARDED = ["torch", "torchvision", "torchaudio", "triton", "vllm",
+           "flash_attn", "transformer_engine", "apex", "aiter", "amd-aiter"]
+
+lines = []
+for package in GUARDED:
+    try:
+        lines.append(f"{package}=={metadata.version(package)}")
+    except metadata.PackageNotFoundError:
+        continue
+if not any(line.startswith("torch==") for line in lines):
+    sys.exit("refusing to write constraints: torch is not installed")
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    handle.write("\n".join(lines) + "\n")
+print("constraints written to " + sys.argv[1])
+print("\n".join(lines))
+PY
+
+# ======================================== Megatron-LM =========================================
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    mkdir -p "${MEGATRON_ROOT}"; \
+    cd "${MEGATRON_ROOT}"; \
+    git init -q .; \
+    git remote add origin "${MEGATRON_REPO}"; \
+    (git fetch --depth 1 origin "${MEGATRON_COMMIT}" || git fetch origin); \
+    git checkout -q --detach "${MEGATRON_COMMIT}"; \
+    test "$(git rev-parse HEAD)" = "${MEGATRON_COMMIT}"; \
+    patch --batch --forward -p1 -i "${VIME_ROOT}/docker/patch/${PATCH_VERSION}/megatron.patch"; \
+    ! find . -name '*.rej' | grep -q . ; \
+    ! grep -Rqn '^<<<<<<< ' megatron --include='*.py' ; \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" -e . --no-deps
+
+# Megatron-Core 0.20 delegates async checkpointing to nvidia-resiliency-ext.
+# Provide the legacy megatron.core.dist_checkpointing.strategies.filesystem_async
+# compatibility shim if absent so vime.utils.rocm_checkpoint_writer imports cleanly.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    python3 -m pip install --no-deps nvidia-resiliency-ext==0.7.0; \
+    python3 -c 'import nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async'; \
+    if [ ! -f "${MEGATRON_ROOT}/megatron/core/dist_checkpointing/strategies/filesystem_async.py" ]; then \
+        printf '%s\n' \
+            'import importlib' \
+            'import sys' \
+            '' \
+            'sys.modules[__name__] = importlib.import_module("nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async")' \
+            > "${MEGATRON_ROOT}/megatron/core/dist_checkpointing/strategies/filesystem_async.py"; \
+    fi
+
+# ====================================== Python dependencies ====================================
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" --ignore-installed PyJWT && \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" "flash-linear-attention==0.4.2" && \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" megatron-energon --no-deps && \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" multi-storage-client --no-deps
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    export ROCM_PATH="$(python3 -c 'import site; print(site.getsitepackages()[0])')/_rocm_sdk_devel"; \
+    export PYTORCH_ROCM_ARCH="${BUILD_ROCM_ARCH}"; \
+    export HIPCC_COMPILE_FLAGS_APPEND="--offload-arch=${BUILD_ROCM_ARCH} -D__HIP_PLATFORM_AMD__"; \
+    export CFLAGS="-D__HIP_PLATFORM_AMD__"; \
+    export CXXFLAGS="-D__HIP_PLATFORM_AMD__"; \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" "git+${TMS_REPO}@${TMS_COMMIT}" \
+        --no-cache-dir --force-reinstall --no-deps; \
+    python3 -c "import torch_memory_saver; print('torch_memory_saver ok')"
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eux; \
+    cd "${VIME_ROOT}"; \
+    python3 -m pip install --dry-run -c "${ROCM_CONSTRAINTS}" -r requirements.txt \
+        2>&1 | tee /opt/vime_requirements_dryrun.log | tail -5; \
+    if grep -qiE "Would install .*(^| )(torch|vllm)-[0-9]" /opt/vime_requirements_dryrun.log; then \
+        echo "ABORT: vime requirements would replace the ROCm torch/vllm" >&2; exit 1; \
+    fi; \
+    python3 -m pip install -c "${ROCM_CONSTRAINTS}" -r requirements.txt
+
+# Megatron-Core 0.20 supports the base image's NumPy 2.x (needed by vLLM / numpy.long).
+RUN python3 -c "import numpy; print('numpy', numpy.__version__)"
+
+# ====================================== Install main package ===================================
+RUN --mount=type=cache,target=/root/.cache/pip \
+    cd "${VIME_ROOT}" && python3 -m pip install -c "${ROCM_CONSTRAINTS}" -e . --no-deps
+
+# docker build has no GPU; megatron.training transitively imports mamba_ssm which queries
+# torch.cuda.get_device_properties(0) at import time, so verify megatron.core + vime here.
+RUN set -eux; \
+    SP="$(python3 -c 'import site; print(site.getsitepackages()[0])')"; \
+    printf '%s\n%s\n' "${VIME_ROOT}" "${MEGATRON_ROOT}" > "${SP}/zz-vime-port-roots.pth"; \
+    python3 -c "import megatron.core, vime; print('megatron.core', megatron.core.__file__)"
+
+# ====================================== Runtime environment ====================================
+ENV HSA_ENABLE_IPC_MODE_LEGACY=1
+ENV CUDA_DEVICE_MAX_CONNECTIONS=1
+ENV GPU_ARCHS=${BUILD_ROCM_ARCH}
+ENV RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES=1
+ENV RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1
+ENV VLLM_USE_MEGA_AOT_ARTIFACT=0
+ENV ROC_ENABLE_LARGE_BAR=0
+
+# Guard against dual-LLVM abort when LD_PRELOADing torch_memory_saver into train workers.
+RUN set -eux; \
+    HOOK="$(python3 -c 'import glob, os, torch_memory_saver; print(glob.glob(os.path.join(os.path.dirname(os.path.dirname(torch_memory_saver.__file__)), "torch_memory_saver_hook_mode_preload*.so"))[0])')"; \
+    LD_PRELOAD="${HOOK}" TMS_INIT_ENABLE=1 python3 -c 'import torch; print("hook + torch ok:", torch.__version__)'
+
+# Register z3_solver's lib directory with ldconfig so tilelang/tvm (imported by
+# mamba_ssm via megatron.training) resolves libz3.so.4.15 at runtime.
+RUN set -eux; \
+    Z3_LIB="$(find /opt/venv -name 'libz3.so.*' -print -quit || true)"; \
+    if [ -n "${Z3_LIB}" ]; then \
+        dirname "${Z3_LIB}" > /etc/ld.so.conf.d/vime-z3.conf && ldconfig; \
+    fi
+
+# Primus exports NVTE_FLASH_ATTN=0 and NVTE_FUSED_ATTN=1; Transformer Engine reads
+# them via int(os.getenv(name, "1")), so clear them in the container entrypoint.
+RUN printf '%s\n' \
+      '#!/bin/bash' \
+      'unset NVTE_FLASH_ATTN NVTE_FUSED_ATTN NVTE_UNFUSED_ATTN' \
+      'exec "$@"' \
+      > /opt/vime/entrypoint.sh && chmod +x /opt/vime/entrypoint.sh
+
+# ====================================== Verification ===========================================
+RUN python3 - "${VLLM_COMMIT}" <<'PY'
+import importlib
+import pathlib
+import sys
+import torch
+
+expected_vllm_commit = sys.argv[1][:9]
+failed = []
+
+def check(label, ok, detail=""):
+    print(f"[{'ok  ' if ok else 'FAIL'}] {label}{'  — ' + detail if detail else ''}")
+    if not ok:
+        failed.append(label)
+
+check("torch is a ROCm build", torch.version.hip is not None,
+      f"torch {torch.__version__}, hip {torch.version.hip}")
+check("torch is not a CUDA wheel", "+rocm" in torch.__version__, torch.__version__)
+
+vllm_mod = importlib.import_module("vllm")
+check("vllm commit", expected_vllm_commit in vllm_mod.__version__,
+      f"{vllm_mod.__version__} (expected commit {expected_vllm_commit})")
+
+for module_name in ["vime", "megatron.core", "ray", "torch_memory_saver", "vime.utils.rocm_checkpoint_writer"]:
+    try:
+        importlib.import_module(module_name)
+        check(f"import {module_name}", True)
+    except Exception as exc:  # noqa: BLE001
+        check(f"import {module_name}", False, f"{type(exc).__name__}: {exc}")
+
+source = pathlib.Path("/opt/vime/vime/backends/vllm_utils/arguments.py").read_text()
+if "entrypoints.common.cli_args" in source:
+    cli_args_module = "vllm.entrypoints.common.cli_args"
+elif "entrypoints.launchers.cli_args" in source:
+    cli_args_module = "vllm.entrypoints.launchers.cli_args"
+else:
+    cli_args_module = "vllm.entrypoints.openai.cli_args"
+print(f"[info] this vime revision imports {cli_args_module}")
+
+for module_name, symbol in [
+    (cli_args_module, "FrontendArgs"),
+    ("vllm.distributed.weight_transfer.nccl_engine", "NCCLTrainerInitInfo"),
+    ("vllm.distributed.weight_transfer.ipc_engine", "IPCTrainerInitInfo"),
+    ("vllm.distributed.weight_transfer.factory", "WeightTransferTrainerFactory"),
+    ("vllm.entrypoints.scale_out.token_in_token_out.protocol", "GenerateTokensChoice"),
+]:
+    try:
+        mod = importlib.import_module(module_name)
+        check(f"{module_name}.{symbol}", hasattr(mod, symbol))
+    except Exception as exc:  # noqa: BLE001
+        check(f"{module_name}.{symbol}", False, f"{type(exc).__name__}: {exc}")
+
+from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateTokensChoice
+check("GenerateTokensChoice.weight_versions", "weight_versions" in GenerateTokensChoice.model_fields)
+
+print(f"[info] visible devices at build time: {torch.cuda.device_count()} "
+      "(expected 0; check at runtime)")
+sys.exit(f"{len(failed)} check(s) failed: {failed}" if failed else 0)
+PY
+
+WORKDIR /opt/vime
+ENTRYPOINT ["/opt/vime/entrypoint.sh"]
+CMD ["sleep", "infinity"]

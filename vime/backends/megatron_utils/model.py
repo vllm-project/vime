@@ -757,6 +757,9 @@ def train_one_step(
         model_chunk.zero_grad_buffer()
     optimizer.zero_grad()
 
+    if args.clear_memory_per_step:
+        clear_memory()
+
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         loss_reduced = train_metric_utils.reduce_train_step_metrics(
             losses_reduced,

@@ -80,3 +80,35 @@ NUM_ROLLOUT=100 VISIBLE_GPUS=0,1 bash scripts/run-qwen3-8B-amd.sh
 ```bash
 rm -rf /root/Qwen3-8B_vime/
 ```
+## ROCm 7.15 (MI300X / MI325X and MI350X / MI355X)
+
+In addition to the default `vllm/vime-rocm` (`docker/Dockerfile.rocm`) image, Vime provides a parallel ROCm 7.15 build recipe (`docker/Dockerfile.rocm7.15`, based on `rocm/primus:v26.5`) supporting:
+
+- MI300X / MI325X (`gfx942`, default)
+- MI350X / MI355X (`gfx950`)
+
+Build from the repository root:
+
+```bash
+# MI300X / MI325X (gfx942)
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm7.15 \
+  --build-arg BUILD_ROCM_ARCH=gfx942 -t vime-rocm715:gfx942 .
+
+# MI350X / MI355X (gfx950)
+DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.rocm7.15 \
+  --build-arg BUILD_ROCM_ARCH=gfx950 -t vime-rocm715:gfx950 .
+```
+
+Start the container:
+
+```bash
+docker run --rm -it \
+  --device /dev/dri --device /dev/kfd \
+  --group-add video --cap-add SYS_PTRACE \
+  --security-opt seccomp=unconfined \
+  --ipc=host --shm-size=128g \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  vime-rocm715:gfx942 /bin/bash
+```
+
+The container entrypoint clears `NVTE_FLASH_ATTN`, `NVTE_FUSED_ATTN`, and `NVTE_UNFUSED_ATTN` so Megatron honors `--attention-backend`, and pins `GPU_ARCHS` to `BUILD_ROCM_ARCH`. Keep `--no-gradient-accumulation-fusion`, `--use-cpu-initialization` (for weight conversion), `RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES`, and `HIP_VISIBLE_DEVICES` when running training scripts.
