@@ -8,6 +8,7 @@ Run two resident GRPO rounds, or one actor-only offload round with --offload-tra
 """
 
 import copy
+import faulthandler
 import json
 import math
 import os
@@ -59,7 +60,7 @@ def execute(*, offload_train=False):
 
     model_dir = shlex.quote(MODEL_DIR)
     prompt_data = shlex.quote(PROMPT_DATA)
-    checkpoint_args = f"--hf-checkpoint {model_dir} --load {model_dir} --ref-load {model_dir} --no-load-optim "
+    checkpoint_args = f"--hf-checkpoint {model_dir} --load {model_dir} --no-load-optim "
 
     rollout_args = (
         f"--prompt-data {prompt_data} "
@@ -93,9 +94,28 @@ def execute(*, offload_train=False):
         "--micro-batch-size 1 "
     )
 
-    grpo_args = "--advantage-estimator grpo --use-kl-loss --kl-loss-coef 0.00 --kl-loss-type low_var_kl --entropy-coef 0.001 --eps-clip 0.2 --eps-clip-high 0.28 "
+    # Enabling KL loss even at zero weight pins a second 30B model on the host.
+    grpo_args = (
+        "--advantage-estimator grpo "
+        "--kl-coef 0.0 "
+        "--entropy-coef 0.001 "
+        "--eps-clip 0.2 "
+        "--eps-clip-high 0.28 "
+    )
 
-    optimizer_args = "--optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 --optimizer-cpu-offload --overlap-cpu-optimizer-d2h-h2d --use-precision-aware-optimizer "
+    optimizer_args = (
+        "--optimizer adam "
+        "--lr 1e-6 "
+        "--lr-decay-style constant "
+        "--weight-decay 0.1 "
+        "--adam-beta1 0.9 "
+        "--adam-beta2 0.98 "
+        "--optimizer-cpu-offload "
+        "--overlap-cpu-optimizer-d2h-h2d "
+        "--use-precision-aware-optimizer "
+    )
+    if os.environ.get("SOC_VERSION", "").lower().startswith("ascend950"):
+        optimizer_args += "--no-pin-cpu-params --no-pin-cpu-grads "
 
     vllm_args = (
         "--rollout-num-gpus-per-engine 2 "
@@ -383,9 +403,14 @@ def run_e2e(args):
     init_tracking(args)
     startup = manager = actor = process = None
     try:
-        startup = create_rollout_manager(args)
-        args, pgs, manager = startup.args, startup.placements, startup.manager
-        actor, _ = create_training_models(args, pgs, manager, actor_cls=OracleTrainActor)
+        # Capture the driver's blocking Ray call if startup stalls before the first sync.
+        faulthandler.dump_traceback_later(15 * 60)
+        try:
+            startup = create_rollout_manager(args)
+            args, pgs, manager = startup.args, startup.placements, startup.manager
+            actor, _ = create_training_models(args, pgs, manager, actor_cls=OracleTrainActor)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
         actor.update_weights()
         ray.get(manager.training_ready.remote())
         for rollout_id in range(args.start_rollout_id, args.num_rollout):
@@ -503,6 +528,7 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
         subprocess, "run", lambda *args, **kwargs: types.SimpleNamespace(returncode=0 if ray_running else 1)
     )
     monkeypatch.setenv("VIME_SCRIPT_EXTERNAL_RAY", "0")
+    monkeypatch.setenv("SOC_VERSION", "ascend950dt_9582")
     execute(offload_train=offload_train)
     assert len(commands) == (1 if ray_running else 2)
     if not ray_running:
@@ -517,6 +543,10 @@ def test_comparison_launcher_uses_custom_driver(monkeypatch, ray_running, offloa
     assert ("--offload-train " in commands[-1]) == offload_train
     assert "--use-critic" not in commands[-1]
     assert "--advantage-estimator grpo" in commands[-1]
+    assert "--use-kl-loss" not in commands[-1]
+    assert "--ref-load" not in commands[-1]
+    assert "--no-pin-cpu-params" in commands[-1]
+    assert "--no-pin-cpu-grads" in commands[-1]
 
 
 if __name__ == "__main__":
