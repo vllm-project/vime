@@ -1071,7 +1071,7 @@ def test_disk_weight_updates_do_not_require_actor_return_values(tmp_path, monkey
     )
     group = RayTrainGroup(args, 1, 1, pg=None)
     worker = Mock()
-    worker.update_weights.remote.return_value = None
+    worker.update_weights.remote.return_value = True
     worker.save_model.remote.return_value = None
     worker.init.remote.return_value = 8
     group._actor_handlers = [worker]
@@ -1084,7 +1084,7 @@ def test_disk_weight_updates_do_not_require_actor_return_values(tmp_path, monkey
     monkeypatch.setattr(group, "_allocate_gpus_for_actor", lambda *a: group._actor_handlers.append(worker))
 
     for version in (13, 14, 15, 16):
-        assert group.update_weights() is None
+        assert group.update_weights() is True
         if mode == "release" and not group._actor_handlers:
             assert group.create() == [8]
             assert worker.init.remote.call_args.args[0].update_weight_start_version == version
