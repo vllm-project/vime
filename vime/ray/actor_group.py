@@ -11,7 +11,7 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from vime.ray import resources
 from vime.ray.training_recovery import configure_recovery_checkpoint, training_recovery_enabled
 from vime.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, add_default_ray_env_vars
-from vime.utils import accelerator, device_env
+from vime.utils import device_env
 from vime.utils.weight_sync import should_flush_cache
 
 
@@ -77,7 +77,6 @@ class RayTrainGroup:
             **self.args.train_env_vars,
         }
 
-        npu_mapped = not accelerator.ray_uses_native_gpu_resource()
         if self.args.offload_train:
             import torch_memory_saver
 
@@ -128,16 +127,13 @@ class RayTrainGroup:
         self._actor_handlers = []
         master_addr, master_port = None, None
         for rank in range(world_size):
-            resource_options = {"num_gpus": num_gpus_per_actor}
-            if npu_mapped:
-                resource_options = resources.actor_options(num_gpus_per_actor)
             actor = TrainRayActor.options(
                 num_cpus=num_gpus_per_actor,
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
                     placement_group_bundle_index=reordered_bundle_indices[rank],
                 ),
-                **resource_options,
+                **resources.actor_options(num_gpus_per_actor),
             ).remote(world_size, rank, master_addr, master_port)
             if rank == 0:
                 master_addr, master_port = ray.get(actor.get_master_addr_and_port.remote())

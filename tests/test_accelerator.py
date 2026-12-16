@@ -568,3 +568,49 @@ def test_function_factory_requires_runtime_selection_before_describing_backend(m
     assert accelerator.get_accelerator() is selected
     assert resources.actor_options(1) == {"num_gpus": 1}
     assert calls == ["create"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("cuda", ["3", "4"]),
+        ("npu", ["5", "6"]),
+    ],
+)
+def test_ray_accelerator_ids_normalize_device_ids(monkeypatch, no_local_backend, backend, expected):
+    import ray
+
+    from vime.ray import resources
+
+    if backend == "npu":
+        accelerator.register_accelerator("npu", accelerator.NPUAccelerator, lambda: False)
+        monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+        monkeypatch.setattr(ray, "get_gpu_ids", lambda: pytest.fail("NPU must not read Ray's GPU ids"), raising=False)
+        context = SimpleNamespace(get_accelerator_ids=lambda: {"NPU": [5, "6"]})
+    else:
+        monkeypatch.setattr(ray, "get_gpu_ids", lambda: [3, "4"], raising=False)
+        context = SimpleNamespace(get_accelerator_ids=lambda: {"GPU": ["unused"]})
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: context, raising=False)
+
+    assert resources.accelerator_ids() == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["cuda", "npu"])
+def test_ray_accelerator_ids_preserve_empty_device_list(monkeypatch, no_local_backend, backend):
+    import ray
+
+    from vime.ray import resources
+
+    if backend == "npu":
+        accelerator.register_accelerator("npu", accelerator.NPUAccelerator, lambda: False)
+        monkeypatch.setenv("VIME_ACCELERATOR", "npu")
+        monkeypatch.setattr(ray, "get_gpu_ids", lambda: pytest.fail("NPU must not read Ray's GPU ids"), raising=False)
+        context = SimpleNamespace(get_accelerator_ids=lambda: {"NPU": []})
+    else:
+        monkeypatch.setattr(ray, "get_gpu_ids", lambda: [], raising=False)
+        context = SimpleNamespace(get_accelerator_ids=lambda: {"GPU": ["unused"]})
+    monkeypatch.setattr(ray, "get_runtime_context", lambda: context, raising=False)
+
+    assert resources.accelerator_ids() == []
