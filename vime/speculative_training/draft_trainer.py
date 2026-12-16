@@ -243,6 +243,29 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
     return state[key]
 
 
+def _load_target_lm_head(model_path: str, args: Namespace) -> torch.Tensor:
+    """Read the Target LM Head the serving engine loads from a checkpoint.
+
+    Most checkpoints store it as ``lm_head.weight``.  Tied-embedding checkpoints
+    omit that key and use the input embedding as the output projection, which is
+    also how ``--draft-target-embedding-key`` names the target tensor.
+    """
+
+    keys = ["lm_head.weight"]
+    embedding_key = str(getattr(args, "draft_target_embedding_key", "model.embed_tokens.weight"))
+    if embedding_key and embedding_key not in keys:
+        keys.append(embedding_key)
+    missing: Exception | None = None
+    for key in keys:
+        try:
+            return _load_checkpoint_tensor(str(model_path), key)
+        except (KeyError, FileNotFoundError) as error:
+            missing = error
+    if missing is not None:
+        raise missing
+    raise KeyError("Target checkpoint does not expose an LM Head tensor")
+
+
 def _load_target_embedding(model: torch.nn.Module, args: Namespace) -> None:
     model_path = getattr(args, "draft_target_embedding_path", None) or getattr(args, "hf_checkpoint", None)
     if not model_path:
@@ -410,6 +433,7 @@ class ExternalDraftTrainer:
         self.draft_version = 0
         self.published_draft_version = -1
         self.last_trained_rollout = -1
+        self.target_lm_head_shared: bool | None = None
         self._load_checkpoint_if_present()
 
     def collect(self, payloads: list[dict[str, Any]], expected_version: str) -> int:
@@ -464,6 +488,35 @@ class ExternalDraftTrainer:
                 current.detach().to(device="cpu", dtype=target_lm_head_weight.dtype),
                 target_lm_head_weight.detach().to(device="cpu"),
             )
+        )
+
+    def _resolve_target_lm_head_sharing_from_checkpoint(self) -> None:
+        """Rebuild the load-time alias decision for a checkpoint that lacks it.
+
+        The Draft model is loaded from ``--draft-model-path`` before the resume
+        checkpoint replaces its weights, so this comparison still sees the same
+        Draft LM Head the serving engine loaded.  The Target side comes from the
+        Target checkpoint the engine starts from; the actor's current LM Head is
+        not exported until feature collection, which has not run at the first
+        resume publication.  Older Draft checkpoints predate the recorded
+        ownership flag, so this keeps their first publication safe too.
+        """
+
+        args = getattr(self, "args", None)
+        target_path = getattr(args, "hf_checkpoint", None) or getattr(args, "draft_target_embedding_path", None)
+        if not target_path:
+            return
+        try:
+            target_weight = _load_target_lm_head(str(target_path), args)
+        except Exception as error:  # noqa: BLE001 - best-effort recovery for pre-flag checkpoints
+            logger.warning(
+                "Cannot rebuild the Draft/Target LM Head sharing decision for a checkpoint without "
+                "recorded ownership; its first publication may include the synced head: %s",
+                error,
+            )
+            return
+        self._record_target_lm_head_sharing(
+            target_weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
         )
 
     def sync_target_embedding(self, weight: torch.Tensor, target_version: str) -> None:
@@ -730,6 +783,10 @@ class ExternalDraftTrainer:
             "target_weight_version": self.target_weight_version,
             "rollout_id": int(rollout_id),
             "architecture_fingerprint": self.architecture_fingerprint,
+            # The serving engine's Draft/Target alias is decided when it loads
+            # the initial checkpoints, so restore it instead of recomputing it
+            # from a resumed Draft head that was already synced to the Target.
+            "target_lm_head_shared": getattr(self, "target_lm_head_shared", None),
         }
         # Keep the round-numbered copy first: the Actor checkpoints on its own
         # schedule, so a crash between the two saves must still leave the Draft
@@ -884,6 +941,17 @@ class ExternalDraftTrainer:
                 "External Draft checkpoint architecture does not match the configured model: "
                 f"{saved_fingerprint} != {self.architecture_fingerprint}"
             )
+        saved_shared = state.get("target_lm_head_shared")
+        if saved_shared is not None:
+            # Decide before restoring the model weights: a resumed Draft head
+            # was already synced to the Target, so comparing it again would
+            # misclassify an independent head as shared.
+            self.target_lm_head_shared = bool(saved_shared)
+        elif getattr(self, "target_lm_head_shared", None) is None:
+            # Checkpoints written before the ownership flag was persisted still
+            # need a decision before their first publication, which can precede
+            # feature collection.
+            self._resolve_target_lm_head_sharing_from_checkpoint()
         _unwrap_model(self.model).load_state_dict(state["model"], strict=True)
         if "optimizer" in state:
             self.optimizer.load_state_dict(state["optimizer"])
