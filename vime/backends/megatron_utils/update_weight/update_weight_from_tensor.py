@@ -129,7 +129,13 @@ class UpdateWeightFromTensor:
             if self.args.dspark_enabled
             else None
         )
-        self._source = HfWeightSource(self._hf_weight_iterator, self.weights_getter, draft_weights_getter)
+        self._source = HfWeightSource(
+            self._hf_weight_iterator,
+            self.weights_getter,
+            draft_weights_getter,
+            # Meta manifests are an external Draft publication optimization.
+            meta_manifest=bool(getattr(self.args, "enable_external_draft_training", False)),
+        )
 
         self._ipc_gather_group = None
         self._ipc_gather_src = None

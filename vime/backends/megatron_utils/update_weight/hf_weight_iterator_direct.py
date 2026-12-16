@@ -12,7 +12,7 @@ from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.types import ParamInfo
 
 from ..megatron_to_hf import convert_to_hf
-from .common import all_gather_params_async, named_params_and_buffers
+from .common import _effective_partition_dim, all_gather_params_async, named_params_and_buffers
 
 
 def _full_param_shape(info: ParamInfo) -> list[int]:
@@ -30,7 +30,11 @@ def _full_param_shape(info: ParamInfo) -> list[int]:
         tp_size = mpu.get_expert_tensor_parallel_world_size()
     else:
         tp_size = mpu.get_tensor_model_parallel_world_size()
-    partition_dim = attrs.get("partition_dim", -1)
+    partition_dim = _effective_partition_dim(
+        info.name,
+        attrs.get("partition_dim", -1),
+        attrs.get("partition_sections"),
+    )
     if tp_size == 1 or partition_dim < 0:
         return shape
     shape[partition_dim] *= tp_size

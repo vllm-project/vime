@@ -18,10 +18,6 @@ from .common import HfWeightSource, VimeRayWeightSyncClient
 from .hf_weight_iterator_direct import HfWeightIteratorDirect
 
 
-# Seconds spent in the most recent weight update (read by the perf metrics).
-_vime_weight_update_time: float | None = None
-
-
 class UpdateWeightFromDistributed:
     """Update distributed vLLM engines through its stateful NCCL trainer API."""
 
@@ -60,7 +56,14 @@ class UpdateWeightFromDistributed:
             draft_weights_getter = self._get_external_draft_named_tensors
         else:
             draft_weights_getter = None
-        self._source = HfWeightSource(iterator, weights_getter, draft_weights_getter)
+        self._source = HfWeightSource(
+            iterator,
+            weights_getter,
+            draft_weights_getter,
+            # Target metadata from meta tensors is only for the external Draft
+            # publication path; regular training keeps the materialising path.
+            meta_manifest=bool(getattr(self.args, "enable_external_draft_training", False)),
+        )
         self._trainer = None
 
     def connect_rollout_engines(
@@ -130,18 +133,6 @@ class UpdateWeightFromDistributed:
     @torch.no_grad()
     def update_weights(self) -> None:
         assert self._trainer is not None
-        import time as _time
-
-        _t0 = _time.perf_counter()
-        try:
-            self._update_weights_impl()
-        finally:
-            # Wall clock of one publication round, published as a perf metric
-            # so a benchmark does not need an external profiler.
-            global _vime_weight_update_time
-            _vime_weight_update_time = _time.perf_counter() - _t0
-
-    def _update_weights_impl(self) -> None:
         # Bump only once every engine has the new weights; a failure halfway
         # through must leave the version untouched so the next attempt publishes
         # the same version instead of skipping one.

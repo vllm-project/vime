@@ -1,5 +1,4 @@
 import inspect
-import os
 import re
 from argparse import Namespace
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -11,6 +10,20 @@ from megatron.core import mpu
 from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
 
 from vime.utils.types import ParamInfo
+
+
+def _effective_partition_dim(name: str, partition_dim: int, partition_sections=None) -> int:
+    """Partition dimension that the merge actually concatenates along.
+
+    Megatron grouped MoE exposes its FC2 partition dimension as zero even
+    though the shard is split along dim 1. Both the real all-gather and the
+    metadata-only manifest must apply the same correction.
+    """
+    if partition_sections is not None:
+        return partition_dim
+    if "linear_fc2.weight" in name and partition_dim == 0:
+        return 1
+    return partition_dim
 
 
 def _merge_param_partitions(name, partitions, partition_dim, partition_sections=None):
@@ -29,9 +42,7 @@ def _merge_param_partitions(name, partitions, partition_dim, partition_sections=
     if "linear_fc1.weight" in name or "linear_fc1.bias" in name:
         split = [part.chunk(2, dim=0) for part in partitions]
         partitions = [part[0] for part in split] + [part[1] for part in split]
-    # Megatron grouped MoE exposes its FC2 partition dimension as zero.
-    if "linear_fc2.weight" in name and partition_dim == 0:
-        partition_dim = 1
+    partition_dim = _effective_partition_dim(name, partition_dim)
     return torch.cat(partitions, dim=partition_dim)
 
 
@@ -248,10 +259,13 @@ class HfWeightSource:
         iterator,
         weights_getter: Callable[[], Mapping[str, torch.Tensor]],
         draft_weights_getter: Callable[[], Sequence[tuple[str, torch.Tensor]]] | None = None,
+        *,
+        meta_manifest: bool = False,
     ) -> None:
         self.iterator = iterator
         self.weights_getter = weights_getter
         self.draft_weights_getter = draft_weights_getter
+        self.meta_manifest = meta_manifest
         self.draft = False
         self._metadata = {}
 
@@ -283,12 +297,16 @@ class HfWeightSource:
     def _meta_manifest_available(self) -> bool:
         """Whether the manifest can be described without exporting weights.
 
-        Set ``VIME_META_MANIFEST=0`` to fall back to the materialising path.
+        The meta path is scoped to external Draft publication and only for
+        weights that need no quantization: ``convert_to_hf`` may run real
+        quantization kernels for block-FP8/compressed-tensors, and those cannot
+        describe a meta tensor. Everything else keeps the materialising path.
         """
 
         return (
             not self.draft
-            and os.environ.get("VIME_META_MANIFEST", "1") != "0"
+            and self.meta_manifest
+            and getattr(self.iterator, "quantization_config", None) is None
             and hasattr(self.iterator, "iter_hf_manifest")
         )
 
