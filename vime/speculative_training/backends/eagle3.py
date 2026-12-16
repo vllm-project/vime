@@ -69,13 +69,6 @@ def collate_eagle3_samples(
             raise ValueError("EAGLE3 batch contains inconsistent hidden sizes")
         aligned = align_eagle3_sample(sample)
         loss_mask = aligned.loss_mask.detach().clone().float()
-        # Speculators pairs row i of TTT step t with the Target row i+t.  A
-        # pairing that crosses a document boundary would train a row on a
-        # foreign (token, target) pair, so drop the leading ttt_steps-1 rows
-        # of every document except the first from the loss; rows the packed
-        # tail cannot reach are already excluded by the model itself.
-        if ttt_steps > 1 and document_id > 0:
-            loss_mask[: ttt_steps - 1] = 0
         tensors["input_ids"].append(aligned.input_ids.to(torch.long))
         tensors["hidden_states"].append(aligned.hidden_states)
         tensors["loss_mask"].append(loss_mask)
@@ -84,6 +77,20 @@ def collate_eagle3_samples(
             torch.full_like(aligned.input_ids.to(torch.long), document_id, dtype=torch.long)
         )
         tensors["position_ids"].append(aligned.position_ids.to(torch.long))
+        if ttt_steps > 1 and document_id != len(samples) - 1:
+            # Speculators pairs row i of TTT step t with the Target row i+t.
+            # Pad each document (loss_mask 0, same document id) so a pairing
+            # near one document's tail lands on an unsupervised row instead of
+            # the next document; the document's own tail rows keep theirs.
+            pad = ttt_steps - 1
+            tensors["input_ids"].append(torch.zeros(pad, dtype=torch.long))
+            tensors["hidden_states"].append(torch.zeros(pad, aux_width, dtype=aligned.hidden_states.dtype))
+            tensors["loss_mask"].append(torch.zeros(pad, dtype=torch.float32))
+            tensors["verifier_last_hidden_states"].append(
+                torch.zeros(pad, target_width, dtype=aligned.last_hidden_states.dtype)
+            )
+            tensors["document_ids"].append(torch.full((pad,), document_id, dtype=torch.long))
+            tensors["position_ids"].append(torch.zeros(pad, dtype=torch.long))
 
     def packed(name: str, dtype: torch.dtype) -> torch.Tensor:
         return torch.cat(tensors[name], dim=0).to(device=device, dtype=dtype).unsqueeze(0).contiguous()

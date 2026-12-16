@@ -59,14 +59,18 @@ def _sample(sample_id: str, offset: int = 0) -> DraftFeatureSample:
 
 
 @pytest.mark.unit
-def test_dspark_collator_isolates_documents_and_masks_each_tail():
+def test_dspark_collator_isolates_documents_without_losing_tail_supervision():
     batch = collate_dspark_samples([_sample("a"), _sample("b", 20)], "cpu", block_size=3)
 
-    assert tuple(batch["input_ids"].shape) == (1, 20)
-    assert batch["document_ids"].tolist() == [[0] * 10 + [1] * 10]
-    assert batch["loss_mask"][0, 7:10].tolist() == [0, 0, 0]
-    assert batch["loss_mask"][0, 17:20].tolist() == [0, 0, 0]
-    assert batch["position_ids"].tolist() == [list(range(10)) + list(range(20, 30))]
+    assert tuple(batch["input_ids"].shape) == (1, 23)
+    assert batch["document_ids"].tolist() == [[0] * 13 + [1] * 10]
+    # The three pad rows between the documents are unsupervised; the tail
+    # tokens of the first document keep theirs.
+    mask = batch["loss_mask"][0].tolist()
+    assert mask[10:13] == [0, 0, 0]
+    assert mask[6:9] == [1, 1, 1]
+    assert batch["position_ids"][0, :10].tolist() == list(range(10))
+    assert batch["position_ids"][0, 13:].tolist() == list(range(20, 30))
 
 
 class _FakeDSpark(torch.nn.Module):
@@ -264,8 +268,8 @@ def test_dspark_collate_preserves_single_document_supervision(window):
 
 
 @pytest.mark.unit
-def test_dspark_collate_still_masks_each_packed_document_tail():
-    """With several documents the per-document tail is still cleared."""
+def test_dspark_collate_pads_document_seams_instead_of_clearing_tails():
+    """The seam gets unsupervised pad rows so each document keeps its tail."""
 
     import torch
 
@@ -280,13 +284,16 @@ def test_dspark_collate_still_masks_each_packed_document_tail():
         block_size=block_size,
     )
     mask = batch["loss_mask"][0]
-    # doc A occupies [0, 16), doc B [16, 32); both tails must be cleared so an
-    # anchor never runs into the next document.
-    assert int(mask[16 - block_size : 16].sum().item()) == 0
-    assert int(mask[-block_size:].sum().item()) == 0
-    # The head of each document is untouched.
-    assert bool((mask[: 16 - block_size] > 0).all())
-    assert bool((mask[16 : 32 - block_size] > 0).all())
+    # doc A occupies [0, 16), then block_size pad rows, then doc B from 23.
+    assert tuple(batch["input_ids"].shape) == (1, 16 + block_size + 16)
+    assert int(mask[16 : 16 + block_size].sum().item()) == 0
+    # doc A keeps its tail supervision: only the position with no in-window
+    # target (index 15) stays clear.
+    assert bool((mask[16 - block_size : 15] > 0).all())
+    assert float(mask[15].item()) == 0.0
+    # doc B is unchanged; the packed tail is masked by the model itself.
+    assert bool((mask[16 + block_size : -1] > 0).all())
+    assert float(mask[-1].item()) == 0.0
 
 
 @pytest.mark.unit
@@ -372,11 +379,13 @@ def test_dspark_packed_documents_shift_independently():
     batch = collate_dspark_samples([a, b], torch.device("cpu"), block_size=2)
     mask = batch["loss_mask"][0]
 
-    # doc A: [1,1,1,0]; doc B starts at 4 and also becomes [1,1,1,0] before the
-    # packed-tail guard clears [6,8)
-    assert mask[0:4].tolist() == [1.0, 1.0, 0.0, 0.0]
-    assert mask[4:6].tolist() == [1.0, 1.0]
-    assert mask[6:8].tolist() == [0.0, 0.0]
+    # doc A shifts to [1,1,1,0], then the seam gets two unsupervised pad rows,
+    # then doc B shifts to [1,1,1,0] on its own.
+    assert tuple(batch["input_ids"].shape) == (1, 10)
+    assert batch["document_ids"].tolist() == [[0] * 6 + [1] * 4]
+    assert mask[0:4].tolist() == [1.0, 1.0, 1.0, 0.0]
+    assert mask[4:6].tolist() == [0.0, 0.0]
+    assert mask[6:10].tolist() == [1.0, 1.0, 1.0, 0.0]
 
 
 @pytest.mark.unit

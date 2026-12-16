@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 from argparse import Namespace
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -164,7 +165,30 @@ def _load_draft_model(args: Namespace, device: torch.device) -> torch.nn.Module:
     return model
 
 
-def _architecture_fingerprint(model: torch.nn.Module) -> str:
+# Bump when the captured feature semantics change without changing the numbers a
+# config reports (for example the state-id vs layer-id convention): a checkpoint
+# from before the change must not be restored silently.
+_FEATURE_CAPTURE_SEMANTICS_VERSION = 2
+
+
+def _vocab_mapping_digest(model: torch.nn.Module) -> str:
+    """Digest of the t2d/d2t tables: they change which rows mean which tokens."""
+    digest = hashlib.sha256()
+    for name in ("t2d", "d2t"):
+        tensor = getattr(model, name, None)
+        if torch.is_tensor(tensor):
+            digest.update(name.encode("utf-8"))
+            digest.update(tensor.detach().to(device="cpu").contiguous().numpy().tobytes())
+    return digest.hexdigest()
+
+
+def _architecture_fingerprint(
+    model: torch.nn.Module,
+    *,
+    algorithm: str | None = None,
+    feature_layer_ids: Sequence[int] = (),
+    semantics_version: int = _FEATURE_CAPTURE_SEMANTICS_VERSION,
+) -> str:
     config = getattr(model, "config", None)
     config_dict = config.to_dict() if config is not None and hasattr(config, "to_dict") else {}
     identity = {
@@ -173,6 +197,10 @@ def _architecture_fingerprint(model: torch.nn.Module) -> str:
         "hidden_size": config_dict.get("hidden_size"),
         "draft_vocab_size": config_dict.get("draft_vocab_size", config_dict.get("vocab_size")),
         "num_aux_hidden_states": config_dict.get("num_aux_hidden_states"),
+        "algorithm": algorithm,
+        "feature_layer_ids": [int(value) for value in feature_layer_ids],
+        "feature_capture_semantics_version": int(semantics_version),
+        "vocab_mapping": _vocab_mapping_digest(model),
         "parameters": [(name, list(parameter.shape)) for name, parameter in model.named_parameters()],
     }
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -215,6 +243,29 @@ def _load_checkpoint_tensor(model_path: str, key: str) -> torch.Tensor:
     return state[key]
 
 
+def _load_target_lm_head(model_path: str, args: Namespace) -> torch.Tensor:
+    """Read the Target LM Head the serving engine loads from a checkpoint.
+
+    Most checkpoints store it as ``lm_head.weight``.  Tied-embedding checkpoints
+    omit that key and use the input embedding as the output projection, which is
+    also how ``--draft-target-embedding-key`` names the target tensor.
+    """
+
+    keys = ["lm_head.weight"]
+    embedding_key = str(getattr(args, "draft_target_embedding_key", "model.embed_tokens.weight"))
+    if embedding_key and embedding_key not in keys:
+        keys.append(embedding_key)
+    missing: Exception | None = None
+    for key in keys:
+        try:
+            return _load_checkpoint_tensor(str(model_path), key)
+        except (KeyError, FileNotFoundError) as error:
+            missing = error
+    if missing is not None:
+        raise missing
+    raise KeyError("Target checkpoint does not expose an LM Head tensor")
+
+
 def _load_target_embedding(model: torch.nn.Module, args: Namespace) -> None:
     model_path = getattr(args, "draft_target_embedding_path", None) or getattr(args, "hf_checkpoint", None)
     if not model_path:
@@ -250,14 +301,24 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
 
     The Actor and the Draft save on independent schedules, and a crash between
     their two saves leaves ``draft_latest.pt`` one round behind the Actor. The
-    round-numbered copies survive that window, so the matching one is preferred;
-    ``draft_latest.pt`` remains the fallback for runs that never wrote them.
+    round-numbered copies survive that window, so the matching one is required
+    when the Actor restored at a known round: falling back to
+    ``draft_latest.pt`` would pair the Actor with a Draft from another round.
     """
     directory = Path(directory)
     if expected_round is not None and int(expected_round) >= 0:
         candidate = draft_checkpoint_for_round(directory, int(expected_round))
         if candidate.is_file():
             return candidate
+        others = sorted(directory.glob("draft_round_*.pt"))
+        latest = directory / "draft_latest.pt"
+        if others or latest.is_file():
+            available = [path.name for path in others] + ([latest.name] if latest.is_file() else [])
+            raise RuntimeError(
+                f"External Draft checkpoint for round {int(expected_round)} is missing under {directory}; "
+                f"refusing to fall back to {available}, which may belong to another round"
+            )
+        return None
     latest = directory / "draft_latest.pt"
     return latest if latest.is_file() else None
 
@@ -297,7 +358,6 @@ class ExternalDraftTrainer:
         self.world_size = dist.get_world_size() if self.distributed else 1
         self.model = _load_draft_model(args, self.device)
         raw_model = _unwrap_model(self.model)
-        self.architecture_fingerprint = _architecture_fingerprint(raw_model)
         _load_target_embedding(raw_model, args)
         if bool(getattr(args, "draft_freeze_embeddings", True)):
             embedding = getattr(raw_model, "embed_tokens", None)
@@ -313,6 +373,11 @@ class ExternalDraftTrainer:
                     if name in mapping and hasattr(raw_model, name):
                         getattr(raw_model, name).copy_(mapping[name].to(getattr(raw_model, name).device))
         t2d = getattr(raw_model, "t2d", None)
+        self.architecture_fingerprint = _architecture_fingerprint(
+            raw_model,
+            algorithm=self.algorithm,
+            feature_layer_ids=getattr(args, "draft_feature_layer_ids", ()) or (),
+        )
         self.draft_to_target_rows = None
         output_layer = getattr(raw_model, "lm_head", None)
         output_weight = getattr(output_layer, "weight", None)
@@ -368,6 +433,7 @@ class ExternalDraftTrainer:
         self.draft_version = 0
         self.published_draft_version = -1
         self.last_trained_rollout = -1
+        self.target_lm_head_shared: bool | None = None
         self._load_checkpoint_if_present()
 
     def collect(self, payloads: list[dict[str, Any]], expected_version: str) -> int:
@@ -392,6 +458,8 @@ class ExternalDraftTrainer:
                     device=self.device,
                 )
         target_lm_head_weight = weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
+        if getattr(self, "target_lm_head_shared", None) is None:
+            self._record_target_lm_head_sharing(target_lm_head_weight)
         sync_speculator_lm_heads(
             _unwrap_model(self.model),
             target_lm_head_weight,
@@ -400,6 +468,82 @@ class ExternalDraftTrainer:
         )
         self.target_weight_version = str(target_version)
         self.queue.clear_except(self.target_weight_version)
+
+    def _record_target_lm_head_sharing(self, target_lm_head_weight: torch.Tensor) -> None:
+        """Record whether the serving draft aliases the Target LM head.
+
+        vLLM gives the draft the Target's ``lm_head`` when the two are identical
+        at load time.  Run this comparison before the sync overwrites the
+        draft's own copy: if they match, the engine no longer owns a separate
+        head, and publishing the synced copy back would revert the Target head
+        to the previous Target version.
+        """
+        raw = _unwrap_model(self.model)
+        current = getattr(getattr(raw, "lm_head", None), "weight", None)
+        self.target_lm_head_shared = bool(
+            self.draft_to_target_rows is None
+            and torch.is_tensor(current)
+            and current.shape == target_lm_head_weight.shape
+            and torch.equal(
+                current.detach().to(device="cpu", dtype=target_lm_head_weight.dtype),
+                target_lm_head_weight.detach().to(device="cpu"),
+            )
+        )
+
+    def _resolve_target_lm_head_sharing_from_checkpoint(self) -> None:
+        """Rebuild the load-time alias decision for a checkpoint that lacks it.
+
+        The Draft model is loaded from ``--draft-model-path`` before the resume
+        checkpoint replaces its weights, so this comparison still sees the same
+        Draft LM Head the serving engine loaded.  The Target side comes from the
+        Target checkpoint the engine starts from; the actor's current LM Head is
+        not exported until feature collection, which has not run at the first
+        resume publication.  Older Draft checkpoints predate the recorded
+        ownership flag, so this keeps their first publication safe too.
+        """
+
+        args = getattr(self, "args", None)
+        target_path = getattr(args, "hf_checkpoint", None) or getattr(args, "draft_target_embedding_path", None)
+        if not target_path:
+            return
+        try:
+            target_weight = _load_target_lm_head(str(target_path), args)
+        except Exception as error:  # noqa: BLE001 - best-effort recovery for pre-flag checkpoints
+            logger.warning(
+                "Cannot rebuild the Draft/Target LM Head sharing decision for a checkpoint without "
+                "recorded ownership; its first publication may include the synced head: %s",
+                error,
+            )
+            return
+        self._record_target_lm_head_sharing(
+            target_weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
+        )
+
+    def sync_target_embedding(self, weight: torch.Tensor, target_version: str) -> None:
+        """Keep a frozen Draft input embedding aligned with the current Target.
+
+        The Draft embedding starts as a copy of the Target's; it only follows the
+        Target when the Draft does not train it itself.
+        """
+        if not torch.is_tensor(weight) or weight.dim() != 2:
+            raise ValueError("Target embedding snapshot must be a two-dimensional tensor")
+        raw = _unwrap_model(self.model)
+        embedding = getattr(raw, "embed_tokens", None)
+        if embedding is None:
+            embedding = getattr(getattr(raw, "model", None), "embed_tokens", None)
+        target = getattr(embedding, "weight", None)
+        if not torch.is_tensor(target):
+            return
+        if target.requires_grad:
+            # The Draft trains its own embedding; the Target copy is only its seed.
+            return
+        if tuple(target.shape) != tuple(weight.shape):
+            raise ValueError(
+                f"Target embedding shape {tuple(weight.shape)} does not match Draft embedding {tuple(target.shape)}"
+            )
+        with torch.no_grad():
+            target.copy_(weight.to(device=target.device, dtype=target.dtype))
+        self.target_embedding_version = str(target_version)
 
     def _local_available(self) -> int:
         if self.target_weight_version is None:
@@ -588,6 +732,11 @@ class ExternalDraftTrainer:
                 if parameter.requires_grad or name in extra
             ]
         normalized_tensors = []
+        shared_head_names = (
+            {f"{head}.weight" for head in self._alg.sync_lm_head_heads}
+            if getattr(self, "target_lm_head_shared", False)
+            else set()
+        )
         for name, tensor in named_tensors:
             name = str(name)
             if self._alg.rename_published_tensor is not None:
@@ -595,6 +744,10 @@ class ExternalDraftTrainer:
                 if renamed is None:
                     continue
                 name = renamed
+            if name in shared_head_names:
+                # The engine aliases this head to the Target's, so the Target
+                # publication already carries it; a snapshot would revert it.
+                continue
             if not tensor.is_floating_point():
                 tensor_dtype = tensor.dtype
             elif self._alg.published_dtype is not None:
@@ -630,6 +783,10 @@ class ExternalDraftTrainer:
             "target_weight_version": self.target_weight_version,
             "rollout_id": int(rollout_id),
             "architecture_fingerprint": self.architecture_fingerprint,
+            # The serving engine's Draft/Target alias is decided when it loads
+            # the initial checkpoints, so restore it instead of recomputing it
+            # from a resumed Draft head that was already synced to the Target.
+            "target_lm_head_shared": getattr(self, "target_lm_head_shared", None),
         }
         # Keep the round-numbered copy first: the Actor checkpoints on its own
         # schedule, so a crash between the two saves must still leave the Draft
@@ -784,6 +941,17 @@ class ExternalDraftTrainer:
                 "External Draft checkpoint architecture does not match the configured model: "
                 f"{saved_fingerprint} != {self.architecture_fingerprint}"
             )
+        saved_shared = state.get("target_lm_head_shared")
+        if saved_shared is not None:
+            # Decide before restoring the model weights: a resumed Draft head
+            # was already synced to the Target, so comparing it again would
+            # misclassify an independent head as shared.
+            self.target_lm_head_shared = bool(saved_shared)
+        elif getattr(self, "target_lm_head_shared", None) is None:
+            # Checkpoints written before the ownership flag was persisted still
+            # need a decision before their first publication, which can precede
+            # feature collection.
+            self._resolve_target_lm_head_sharing_from_checkpoint()
         _unwrap_model(self.model).load_state_dict(state["model"], strict=True)
         if "optimizer" in state:
             self.optimizer.load_state_dict(state["optimizer"])

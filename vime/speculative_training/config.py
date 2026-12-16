@@ -12,9 +12,48 @@ _DRAFT_CAPTURE_LAYER_ID_KEYS = (
     "target_hidden_layer_ids",
 )
 
+# The four mutually exclusive training modes.  ``training_mode`` is derived
+# once from the final CLI + YAML arguments; consumers read it (or the
+# compatibility flags derived from it) instead of recomputing the mode from
+# the speculative config.
+TRAINING_MODE_NORMAL = "normal"
+TRAINING_MODE_INTEGRATED_DSPARK = "integrated_dspark"
+TRAINING_MODE_EXTERNAL_DSPARK = "external_dspark"
+TRAINING_MODE_EXTERNAL_EAGLE3 = "external_eagle3"
+
 
 def external_draft_enabled(args: Namespace) -> bool:
     return bool(getattr(args, "enable_external_draft_training", False))
+
+
+def resolve_training_mode(args: Namespace) -> str:
+    """Resolve and record the one training mode for the final arguments.
+
+    This is the single place that decides between normal training, integrated
+    DSpark (``dspark_enabled``), and the two external-Draft modes.  It must run
+    after every CLI and YAML override and after external-draft activation so
+    that a YAML that enables external training cannot leave the integrated
+    DSpark path on at the same time.
+    """
+    if external_draft_enabled(args):
+        algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
+        if algorithm == "dspark":
+            mode = TRAINING_MODE_EXTERNAL_DSPARK
+        elif algorithm == "eagle3":
+            mode = TRAINING_MODE_EXTERNAL_EAGLE3
+        else:
+            raise ValueError(f"External Draft training supports --draft-algorithm=eagle3 or dspark, got {algorithm!r}")
+    else:
+        method = str(_speculative_config(args).get("method", "")).strip().lower()
+        mode = TRAINING_MODE_INTEGRATED_DSPARK if method == "dspark" else TRAINING_MODE_NORMAL
+
+    args.training_mode = mode
+    args.enable_external_draft_training = mode in {
+        TRAINING_MODE_EXTERNAL_DSPARK,
+        TRAINING_MODE_EXTERNAL_EAGLE3,
+    }
+    args.dspark_enabled = mode == TRAINING_MODE_INTEGRATED_DSPARK
+    return mode
 
 
 def parse_int_list(value: object) -> list[int] | None:
@@ -167,9 +206,11 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
             if num_layers <= 0:
                 raise ValueError("Negative Draft layer ids require --num-layers")
             layer_id += num_layers
-        if layer_id < 0 or (num_layers > 0 and layer_id >= num_layers):
+        if layer_id < 0 or (num_layers > 0 and layer_id > num_layers):
             raise ValueError(f"Draft feature layer id {layer_id} is outside Target depth {num_layers}")
         normalized.append(layer_id)
+    if not normalized or normalized != sorted(set(normalized)):
+        raise ValueError("Draft feature layer ids must be unique and strictly increasing")
     return normalized
 
 
@@ -217,11 +258,6 @@ def _activate_dspark_training_for_export(args: Namespace) -> None:
         )
 
     args.enable_external_draft_training = True
-    # vime_validate_args computes dspark_enabled earlier from the
-    # pre-activation flag value; flip it here so the megatron-side DSpark
-    # submodule path stays off once the export request becomes external
-    # training -- otherwise both training paths activate at once.
-    args.dspark_enabled = False
     args.draft_algorithm = "dspark"
     if not getattr(args, "draft_model_path", None):
         configured_model = spec_config.get("model")

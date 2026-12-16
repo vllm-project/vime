@@ -1576,20 +1576,23 @@ def loss_function(
     else:
         loss = loss * mpu.get_context_parallel_world_size()
 
-    metric_values = list(log.values())
     if args.calculate_per_token_loss:
         metric_count = num_tokens
+        normalizer = num_tokens
     else:
-        # The non-token denominator is ignored by reduce_train_step_metrics.
-        # Derive its placeholder from an existing device scalar instead of
-        # allocating torch.tensor(0, device=...) in Megatron's final
-        # microbatch synchronization context. That allocation can stall on
-        # Ascend when distributed gradient synchronization is enabled.
-        metric_count = metric_values[0].detach() * 0 if metric_values else loss.detach() * 0
+        # The non-token denominator is ignored by reduce_train_step_metrics, so a
+        # constant placeholder is enough. Derive it from the device scalar
+        # num_tokens instead of allocating torch.zeros/torch.ones inside
+        # Megatron's final microbatch synchronization context; that allocation can
+        # stall on Ascend when distributed gradient synchronization is enabled.
+        # Keep int64 so the stacked report keeps the dtype it always had: the
+        # non-per-token denominator is a count, not a value in the logits dtype.
+        metric_count = num_tokens.detach().to(torch.int64) * 0
+        normalizer = metric_count + 1
 
     return (
         loss,
-        (num_tokens if args.calculate_per_token_loss else num_tokens.detach() * 0 + 1),
+        normalizer,
         {
             "keys": list(log.keys()),
             # values[0] is the consumer's reporting denominator after

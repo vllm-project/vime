@@ -130,3 +130,62 @@ def test_dspark_collector_requires_one_complete_future_block(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("algorithm", "config", "expected_ids"),
+    [
+        ("eagle3", {"eagle_aux_hidden_state_layer_ids": [1, 17, 32]}, [1, 17, 32]),
+        ("dspark", {"target_layer_ids": [1, 9, 17, 25, 33]}, [2, 10, 18, 26, 34]),
+        ("eagle3", {"eagle_aux_hidden_state_layer_ids": [0, 1, 36]}, [0, 1, 36]),
+    ],
+)
+def test_qwen3_aux_hidden_state_parity(tmp_path, monkeypatch, algorithm, config, expected_ids):
+    import json
+
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    args = _args(
+        num_layers=36,
+        draft_model_path=str(tmp_path),
+        draft_algorithm=algorithm,
+        draft_feature_layer_ids=None,
+        draft_dspark_block_size=7 if algorithm == "dspark" else 0,
+        draft_hidden_window_tokens=12,
+    )
+    target = _Target()
+    target.decoder.layers = torch.nn.ModuleList(_Layer() for _ in range(36))
+    collector = DraftFeatureCollector(args, [target], rollout_id=1, target_weight_version="1")
+    monkeypatch.setattr(collector, "_gather_sequence_parallel", lambda x: x)
+    monkeypatch.setattr(collector, "_is_export_rank", lambda: True)
+    monkeypatch.setattr(collector, "_dp_rank", lambda: 0)
+    batch = {
+        "unconcat_tokens": [torch.arange(12)],
+        "total_lengths": [12],
+        "response_lengths": [10],
+        "loss_masks": [torch.ones(10)],
+    }
+    hidden = torch.arange(48, dtype=torch.float32).view(12, 1, 4)
+    try:
+        collector.begin_microbatch(batch, [0])
+        target(hidden)
+        collector.end_microbatch()
+        payload = collector.pop_payloads()[0]
+    finally:
+        collector.close()
+
+    # vLLM starts at state 0 and records block idx at state idx + 1.
+    # Each toy block adds one. The captured window starts at prompt_length - 1.
+    rows = hidden[1:, 0]
+    expected = torch.cat([rows + i for i in expected_ids], dim=-1)
+    torch.testing.assert_close(payload["aux_hidden_states"].float(), expected)
+    torch.testing.assert_close(payload["final_hidden_states"].float(), rows + 36)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("layer_ids", [[1, 1], [4, 2]])
+def test_collector_rejects_ambiguous_aux_order(layer_ids):
+    with pytest.raises(ValueError, match="unique"):
+        DraftFeatureCollector(
+            _args(draft_feature_layer_ids=layer_ids), [_Target()], rollout_id=0, target_weight_version="0"
+        )

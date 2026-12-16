@@ -1886,7 +1886,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--draft-feature-layer-ids",
                 type=str,
                 default=None,
-                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+                help="Ordered vLLM aux IDs (CSV or JSON). ID 0 is decoder input, " "k is the output of block k - 1.",
             )
             group.add_argument("--draft-collect-interval", type=int, default=1)
             group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)
@@ -2244,26 +2244,6 @@ def vime_validate_args(args):
     get_pg_loss_type(args)
     validate_score_centering_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
-    # External-draft training owns the draft: with --enable-external-draft-training,
-    # method=dspark in the speculative config only configures vLLM serving, and the
-    # megatron-side DSpark submodule stays off (its draft_model.* params break HF
-    # target loading and would hijack the draft publication path).
-    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get(
-        "method"
-    ) == "dspark" and not getattr(args, "enable_external_draft_training", False)
-
-    if args.dspark_enabled:
-        # Fail here rather than inside the weight loader: a pre-trained DSpark
-        # checkpoint whose MLP width differs from the model the builder derives
-        # otherwise dies much later with
-        # "start (0) + length (9728) exceeds dimension size (7168)".
-        from vime.speculative_training.dspark_geometry import validate_checkpoint_intermediate_size
-
-        validate_checkpoint_intermediate_size(
-            hidden_size=int(getattr(args, "hidden_size", 0) or 0),
-            requested=int(getattr(args, "dspark_intermediate_size", 0) or 0),
-            path=getattr(args, "dspark_pretrained_model", None),
-        )
 
     if args.rollout_temperature <= 0:
         raise ValueError(
@@ -2593,9 +2573,25 @@ def vime_validate_args(args):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
 
-    from vime.speculative_training.config import validate_external_draft_args
+    from vime.speculative_training.config import resolve_training_mode, validate_external_draft_args
 
+    # Resolve the training mode only after the YAML override and external-draft
+    # activation above, so CLI and YAML reach the same mutually exclusive mode.
     validate_external_draft_args(args)
+    resolve_training_mode(args)
+
+    if args.dspark_enabled:
+        # Fail here rather than inside the weight loader: a pre-trained DSpark
+        # checkpoint whose MLP width differs from the model the builder derives
+        # otherwise dies much later with
+        # "start (0) + length (9728) exceeds dimension size (7168)".
+        from vime.speculative_training.dspark_geometry import validate_checkpoint_intermediate_size
+
+        validate_checkpoint_intermediate_size(
+            hidden_size=int(getattr(args, "hidden_size", 0) or 0),
+            requested=int(getattr(args, "dspark_intermediate_size", 0) or 0),
+            path=getattr(args, "dspark_pretrained_model", None),
+        )
 
     if args.eval_max_context_len is None:
         logger.info(

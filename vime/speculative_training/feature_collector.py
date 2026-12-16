@@ -69,6 +69,24 @@ def find_target_output_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
     return weight
 
 
+def find_target_embedding_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
+    """The Target input-embedding weight that the Draft embedding must follow."""
+    if len(model) != 1:
+        raise RuntimeError("External Draft MVP requires one virtual pipeline model chunk")
+    root = _unwrap_module(model[0])
+    for path in (
+        "embedding.word_embeddings",
+        "language_model.embedding.word_embeddings",
+        "model.embed_tokens",
+        "embed_tokens",
+    ):
+        layer = _getattr_path(root, path)
+        weight = getattr(layer, "weight", None)
+        if torch.is_tensor(weight):
+            return weight
+    raise RuntimeError("Target model does not expose an input embedding weight")
+
+
 def _first_tensor(value: Any) -> torch.Tensor:
     if torch.is_tensor(value):
         return value
@@ -144,13 +162,23 @@ class DraftFeatureCollector:
 
         root = _unwrap_module(model[0])
         layers = _find_transformer_layers(root)
-        if max(self.layer_ids) >= len(layers):
+        if min(self.layer_ids) < 0 or max(self.layer_ids) > len(layers):
             raise RuntimeError(
                 f"Configured Draft layer ids {self.layer_ids} exceed local Target layer count {len(layers)}"
             )
+        # Match vLLM Qwen3. State 0 enters the decoder and state k exits block k - 1.
         for layer_id in self.layer_ids:
-            self._handles.append(layers[layer_id].register_forward_hook(self._make_layer_hook(layer_id)))
+            if layer_id == 0:
+                handle = layers[0].register_forward_pre_hook(self._capture_decoder_input, with_kwargs=True)
+            else:
+                handle = layers[layer_id - 1].register_forward_hook(self._make_layer_hook(layer_id))
+            self._handles.append(handle)
         self._handles.append(_find_output_layer(root).register_forward_pre_hook(self._final_hidden_hook))
+
+    def _capture_decoder_input(self, _module, inputs, kwargs):
+        if self._current_batch is not None:
+            hidden = kwargs["hidden_states"] if "hidden_states" in kwargs else inputs[0]
+            self._captured_layers[0] = _as_token_hidden(hidden).clone()
 
     def _make_layer_hook(self, layer_id: int):
         def hook(_module, _inputs, output):

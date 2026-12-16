@@ -18,10 +18,6 @@ from .common import HfWeightSource, VimeRayWeightSyncClient
 from .hf_weight_iterator_direct import HfWeightIteratorDirect
 
 
-# Seconds spent in the most recent weight update (read by the perf metrics).
-_vime_weight_update_time: float | None = None
-
-
 class UpdateWeightFromDistributed:
     """Update distributed vLLM engines through its stateful NCCL trainer API."""
 
@@ -37,6 +33,10 @@ class UpdateWeightFromDistributed:
         self.args = args
         self.quantization_config = quantization_config
         self.weight_version = 0
+        # Version stamped on a publication that is still in flight, so the
+        # client's version getter sees the version being published rather than
+        # the last committed one (see _update_weights_impl).
+        self._publishing_version: int | None = None
         self.update_weight_metrics: dict[str, float] = {}
         self._external_draft_named_tensors = None
         self._external_draft_version = None
@@ -56,7 +56,14 @@ class UpdateWeightFromDistributed:
             draft_weights_getter = self._get_external_draft_named_tensors
         else:
             draft_weights_getter = None
-        self._source = HfWeightSource(iterator, weights_getter, draft_weights_getter)
+        self._source = HfWeightSource(
+            iterator,
+            weights_getter,
+            draft_weights_getter,
+            # Target metadata from meta tensors is only for the external Draft
+            # publication path; regular training keeps the materialising path.
+            meta_manifest=bool(getattr(self.args, "enable_external_draft_training", False)),
+        )
         self._trainer = None
 
     def connect_rollout_engines(
@@ -75,7 +82,7 @@ class UpdateWeightFromDistributed:
         )
         client = VimeRayWeightSyncClient(
             self.rollout_engines,
-            lambda: self.weight_version,
+            self._weight_version_for_client,
             engine_gpu_counts,
         )
         self._trainer = connect_rollout_engines_from_distributed(
@@ -92,6 +99,16 @@ class UpdateWeightFromDistributed:
     def pop_metrics(self) -> dict[str, float]:
         metrics, self.update_weight_metrics = self.update_weight_metrics, {}
         return metrics
+
+    def _weight_version_for_client(self) -> int:
+        """Version the engines record for the weights in flight.
+
+        ``finish_weight_update`` is called from inside ``send_weights``, i.e.
+        before ``weight_version`` is bumped at the end of the publication, so
+        the getter must report the pending version while one is in flight.
+        """
+        pending = getattr(self, "_publishing_version", None)
+        return self.weight_version if pending is None else pending
 
     def set_external_draft_weights(self, payload: dict[str, Any] | None, draft_version: str | None) -> None:
         """Stage a CPU Draft state for publication in the next Target update pause."""
@@ -116,18 +133,6 @@ class UpdateWeightFromDistributed:
     @torch.no_grad()
     def update_weights(self, *, resume_generation: bool = True) -> None:
         assert self._trainer is not None
-        import time as _time
-
-        _t0 = _time.perf_counter()
-        try:
-            self._update_weights_impl()
-        finally:
-            # Wall clock of one publication round, published as a perf metric
-            # so a benchmark does not need an external profiler.
-            global _vime_weight_update_time
-            _vime_weight_update_time = _time.perf_counter() - _t0
-
-    def _update_weights_impl(self) -> None:
         # Bump only once every engine has the new weights; a failure halfway
         # through must leave the version untouched so the next attempt publishes
         # the same version instead of skipping one.
@@ -156,46 +161,52 @@ class UpdateWeightFromDistributed:
                 )
         dist.barrier(group=get_gloo_group())
 
-        client = self._trainer.client
-        client.draft = False
-        self._trainer.send_weights()
+        # The engines are told the version while the weights are in flight, so
+        # the client's version getter has to see the pending version.
+        self._publishing_version = next_version
+        try:
+            client = self._trainer.client
+            client.draft = False
+            self._trainer.send_weights()
 
-        if external_draft_pending:
-            # One full draft round through the trainer: client.draft routes
-            # start_weight_update to the engine's start_draft_weight_update,
-            # and source.draft yields the staged external snapshot.
-            try:
-                self._source.draft = True
-                client.draft = True
-                self._trainer.send_weights()
-            finally:
-                self._source.draft = False
-                client.draft = False
-                self._external_draft_named_tensors = None
-                self._external_draft_version = None
-        else:
-            update_draft = self.args.dspark_enabled or (
-                self.args.enable_mtp_training and (self.args.vllm_speculative_config or {}).get("method") == "mtp"
-            )
-            if update_draft:
-                self._source.draft = self.args.dspark_enabled
-                client.draft = True
-                self._trainer.send_weights()
-                self._source.draft = False
-                client.draft = False
-
-        if dist.get_rank() == 0:
-            if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
-                post_process_weights(
-                    restore_weights_before_load=False,
-                    post_process_quantization=True,
-                    rollout_engines=self.rollout_engines,
+            if external_draft_pending:
+                # One full draft round through the trainer: client.draft routes
+                # start_weight_update to the engine's start_draft_weight_update,
+                # and source.draft yields the staged external snapshot.
+                try:
+                    self._source.draft = True
+                    client.draft = True
+                    self._trainer.send_weights()
+                finally:
+                    self._source.draft = False
+                    client.draft = False
+                    self._external_draft_named_tensors = None
+                    self._external_draft_version = None
+            else:
+                update_draft = self.args.dspark_enabled or (
+                    self.args.enable_mtp_training and (self.args.vllm_speculative_config or {}).get("method") == "mtp"
                 )
-            if resume_generation:
-                ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
-        dist.barrier(group=get_gloo_group())
-        # All engines accepted the weights: commit the version.
-        self.weight_version = next_version
+                if update_draft:
+                    self._source.draft = self.args.dspark_enabled
+                    client.draft = True
+                    self._trainer.send_weights()
+                    self._source.draft = False
+                    client.draft = False
+
+            if dist.get_rank() == 0:
+                if self.quantization_config and self.quantization_config["quant_method"] in ["compressed-tensors"]:
+                    post_process_weights(
+                        restore_weights_before_load=False,
+                        post_process_quantization=True,
+                        rollout_engines=self.rollout_engines,
+                    )
+                if resume_generation:
+                    ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
+            dist.barrier(group=get_gloo_group())
+            # All engines accepted the weights: commit the version.
+            self.weight_version = next_version
+        finally:
+            self._publishing_version = None
 
 
 def connect_rollout_engines_from_distributed(

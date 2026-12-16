@@ -30,8 +30,8 @@ class _Actor:
         self.save_external_draft = _RemoteMethod(lambda rollout_id: f"draft-{rollout_id}.pt")
         self.export_external_draft = _RemoteMethod(lambda rollout_id: f"draft-hf-{rollout_id}")
 
-    def _collect(self, feature_refs, target_head, target_version):
-        self.calls.append((feature_refs, target_head, target_version))
+    def _collect(self, feature_refs, target_head, target_version, target_embedding=None):
+        self.calls.append((feature_refs, target_head, target_version, target_embedding))
         return {"accepted": self._accepted, "received": 2, "queued": 2, "rejected_version_mismatch": 0}
 
     def _state(self):
@@ -72,12 +72,13 @@ def test_draft_group_delegates_to_actor_rank_zero(monkeypatch):
                 "target_weight_version": "7",
                 "draft_features_ref": "features",
                 "draft_target_lm_head_ref": "head",
+                "draft_target_embedding_ref": "embed",
             }
         ]
     )
     assert result["placement"] == "actor_rank0"
     assert result["accepted"] == 2
-    assert rank_zero.calls == [(["features"], "head", "7")]
+    assert rank_zero.calls == [(["features"], "head", "7", "embed")]
     assert unused_rank.calls == []
 
     assert group.train_draft(3)["trained"] == 1
@@ -157,11 +158,25 @@ def test_draft_loop_save_schedule_matrix(monkeypatch):
     assert follows_actor.should_save(2, actor_save_due=False)
 
     explicit, _ = _make_loop(monkeypatch, draft_save_interval=2, num_rollout=10)
-    # An explicit draft interval ignores the Actor save cadence.
-    assert not explicit.should_save(0, actor_save_due=True)
+    # Every Actor checkpoint round carries a matching Draft checkpoint even
+    # when the Draft's own interval would not fire on that round.
+    assert explicit.should_save(0, actor_save_due=True)
     assert explicit.should_save(1, actor_save_due=False)
     assert not explicit.should_save(2, actor_save_due=False)
     assert explicit.should_save(9, actor_save_due=False)
+
+
+@pytest.mark.unit
+def test_draft_loop_save_covers_every_actor_save_round(monkeypatch):
+    """Actor save interval 2 with Draft save interval 3 (rounds 0-11)."""
+    loop, _ = _make_loop(monkeypatch, draft_save_interval=3, num_rollout=12)
+    actor_save_rounds = {0, 2, 4, 6, 8, 10}
+    # Every Actor checkpoint round saves the Draft, and the Draft interval
+    # (rounds 2, 5, 8) plus the final round still add their own saves.
+    saving_rounds = actor_save_rounds | {2, 5, 8, 11}
+    for rollout_id in range(12):
+        due = rollout_id in actor_save_rounds
+        assert loop.should_save(rollout_id, actor_save_due=due) is (rollout_id in saving_rounds)
 
 
 @pytest.mark.unit

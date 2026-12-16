@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
@@ -9,10 +8,6 @@ from vime.utils.accelerator import get_accelerator
 
 from ..feature_schema import DraftFeatureSample
 from .base import DraftAlgorithm
-
-
-# A/B switch for the prediction-semantics mask shift (see collate_dspark_samples).
-_SHIFT_TO_PREDICTION = os.environ.get("VIME_DSPARK_SHIFT_MASK", "1") == "1"
 
 
 def collate_dspark_samples(
@@ -58,19 +53,28 @@ def collate_dspark_samples(
         # ``select_anchors`` clears the last ``block_size`` of the packed tensor
         # itself (on a clone), so only document seams need help below.
         token_mask = sample.loss_mask.detach().clone().float()
-        if _SHIFT_TO_PREDICTION:
-            loss_mask = torch.zeros_like(token_mask)
-            loss_mask[:-1] = token_mask[1:]
-        else:
-            loss_mask = token_mask.clone()
-        if len(samples) > 1:
-            loss_mask[-block_size:] = 0
+        loss_mask = torch.zeros_like(token_mask)
+        loss_mask[:-1] = token_mask[1:]
         tensors["input_ids"].append(sample.input_ids.long())
         tensors["hidden_states"].append(sample.aux_hidden_states)
         tensors["loss_mask"].append(loss_mask)
         tensors["verifier_last_hidden_states"].append(sample.final_hidden_states)
         tensors["document_ids"].append(torch.full_like(sample.input_ids, document_id, dtype=torch.long))
         tensors["position_ids"].append(sample.position_ids.long())
+        if len(samples) > 1 and document_id != len(samples) - 1:
+            # A block anchored near one document's tail would spill into the
+            # next document.  Pad each document instead of clearing its tail
+            # mask: the pad rows carry loss_mask 0 (never supervised, never an
+            # anchor) while the document's own tail rows keep their supervision.
+            pad = block_size
+            tensors["input_ids"].append(torch.zeros(pad, dtype=torch.long))
+            tensors["hidden_states"].append(torch.zeros(pad, aux_width, dtype=sample.aux_hidden_states.dtype))
+            tensors["loss_mask"].append(torch.zeros(pad, dtype=torch.float32))
+            tensors["verifier_last_hidden_states"].append(
+                torch.zeros(pad, final_width, dtype=sample.final_hidden_states.dtype)
+            )
+            tensors["document_ids"].append(torch.full((pad,), document_id, dtype=torch.long))
+            tensors["position_ids"].append(torch.zeros(pad, dtype=torch.long))
 
     def packed(name: str, dtype: torch.dtype) -> torch.Tensor:
         return torch.cat(tensors[name], dim=0).to(device=device, dtype=dtype).unsqueeze(0).contiguous()

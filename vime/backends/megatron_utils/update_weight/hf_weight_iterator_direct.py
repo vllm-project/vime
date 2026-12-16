@@ -12,7 +12,33 @@ from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.types import ParamInfo
 
 from ..megatron_to_hf import convert_to_hf
-from .common import all_gather_params_async, named_params_and_buffers
+from .common import _effective_partition_dim, all_gather_params_async, named_params_and_buffers
+
+
+def _full_param_shape(info: ParamInfo) -> list[int]:
+    """Shape of the tensor the send path feeds to convert_to_hf().
+
+    ``ParamInfo.shape`` is the Megatron-local shard; the published tensor is
+    the TP all-gather of that shard.  Scale the partitioned dimension back up
+    so the manifest describes the same tensor the real path emits.
+    """
+    shape = list(info.shape)
+    attrs = info.attrs
+    if not attrs.get("tensor_model_parallel") or attrs.get("parallel_mode") == "duplicated":
+        return shape
+    if ".experts." in info.name:
+        tp_size = mpu.get_expert_tensor_parallel_world_size()
+    else:
+        tp_size = mpu.get_tensor_model_parallel_world_size()
+    partition_dim = _effective_partition_dim(
+        info.name,
+        attrs.get("partition_dim", -1),
+        attrs.get("partition_sections"),
+    )
+    if tp_size == 1 or partition_dim < 0:
+        return shape
+    shape[partition_dim] *= tp_size
+    return shape
 
 
 class HfWeightIteratorDirect:
@@ -67,7 +93,12 @@ class HfWeightIteratorDirect:
         """
         for bucket in self.megatron_local_param_info_buckets:
             for info in bucket:
-                fake = torch.empty(info.shape, dtype=info.dtype, device="meta")
+                fake = torch.empty(_full_param_shape(info), dtype=info.dtype, device="meta")
+                # convert_to_hf() reads the Megatron parallel attributes off the
+                # tensor (e.g. partition_sections for the QKV split), and the
+                # send path sets them from the same ParamInfo.
+                for key, value in info.attrs.items():
+                    setattr(fake, key, value)
                 converted = convert_to_hf(
                     self.args,
                     self.model_name,

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+import time
 from argparse import Namespace
+from contextlib import contextmanager
 
 import ray
 
@@ -26,8 +28,15 @@ def _log_draft_result(args, rollout_id, prefix, result):
     log(args, metrics, step_key="rollout/step")
 
 
-# Seconds spent in the most recent draft training round (benchmark hook).
-_vime_draft_train_time: float | None = None
+# Driver wall-clock metrics for the Draft stages ("prepare" is the publish
+# snapshot preparation). Each value is reported on the rollout whose Actor step
+# produced the features that drove the stage.
+_DRAFT_STAGE_METRICS = {
+    "collect": "perf/draft_collect_time",
+    "train": "perf/draft_train_time",
+    "prepare": "perf/draft_prepare_time",
+    "save": "perf/draft_save_time",
+}
 
 
 class ExternalDraftTrainGroup:
@@ -78,6 +87,11 @@ class ExternalDraftTrainGroup:
         head_refs = [
             value["draft_target_lm_head_ref"] for value in results if value.get("draft_target_lm_head_ref") is not None
         ]
+        embedding_refs = [
+            value["draft_target_embedding_ref"]
+            for value in results
+            if value.get("draft_target_embedding_ref") is not None
+        ]
         if not head_refs:
             raise RuntimeError("No Actor rank exported the Target LM Head for Draft supervision")
         worker_result = ray.get(
@@ -85,6 +99,7 @@ class ExternalDraftTrainGroup:
                 feature_refs,
                 head_refs[0],
                 target_version,
+                embedding_refs[0] if embedding_refs else None,
             )
         )
         return {
@@ -141,9 +156,9 @@ class DraftTrainingLoop:
     save -> attach -- and the two interleavings that are training-loop
     knowledge: the publish snapshot is attached before ``update_weights`` and
     publication is committed immediately after it.  Interval decisions, the
-    save-cadence fallback to the Actor schedule, and publish-snapshot
-    bookkeeping live here, so Draft saving/publication policy changes do not
-    touch the shared training loop.
+    save-cadence fallback to the Actor schedule, publish-snapshot bookkeeping,
+    and stage timing all live here, so Draft saving/publication policy changes
+    do not touch the shared training loop.
     """
 
     def __init__(self, args: Namespace, group: ExternalDraftTrainGroup) -> None:
@@ -151,6 +166,9 @@ class DraftTrainingLoop:
         self._group = group
         self._collected_this_rollout = False
         self._pending_snapshot: tuple[object, str] | None = None
+        # Wall-clock seconds per Draft stage, reset by ``report``.
+        self._stage_seconds: dict[str, float] = {}
+        self._reported_rollout_id: int | None = None
         if args.draft_save_hf:
             logger.info(
                 "External DSpark export enabled: template=%s, interval=%s. Artifacts are written on "
@@ -159,35 +177,51 @@ class DraftTrainingLoop:
                 args.draft_save_interval,
             )
 
+    def _now(self) -> float:
+        return time.perf_counter()
+
+    @contextmanager
+    def _time_stage(self, stage: str):
+        """Time one Draft stage on the driver.
+
+        The stages run after ``actor_model.async_train`` has returned, so these
+        are wall-clock durations that include Ray RPC latency and do not
+        overlap with Actor compute.  No accelerator synchronization is added
+        here; awaiting the RPC already orders the work.  Weight publication is
+        deliberately not timed: the Actor's ``update_weights`` timer already
+        covers it.
+        """
+        start = self._now()
+        try:
+            yield
+        finally:
+            self._stage_seconds[stage] = self._stage_seconds.get(stage, 0.0) + self._now() - start
+
     def collect(self, rollout_id: int, actor_train_results) -> None:
-        collect_result = self._group.collect_actor_results(actor_train_results)
-        self._collected_this_rollout = int(collect_result.get("accepted", 0)) > 0
-        if self._collected_this_rollout:
-            logger.info("External Draft feature collection: %s", collect_result)
-            _log_draft_result(self._args, rollout_id, "collect", collect_result)
+        with self._time_stage("collect"):
+            collect_result = self._group.collect_actor_results(actor_train_results)
+            self._collected_this_rollout = int(collect_result.get("accepted", 0)) > 0
+            if self._collected_this_rollout:
+                logger.info("External Draft feature collection: %s", collect_result)
+                _log_draft_result(self._args, rollout_id, "collect", collect_result)
 
     def should_train(self, rollout_id: int) -> bool:
         return self._collected_this_rollout and should_run_draft_interval(rollout_id, self._args.draft_train_interval)
 
     def train(self, rollout_id: int) -> None:
-        import time as _time
-
-        _t0 = _time.perf_counter()
-        try:
+        with self._time_stage("train"):
             draft_train_result = self._group.train_draft(rollout_id)
             logger.info("External Draft training: %s", draft_train_result)
             _log_draft_result(self._args, rollout_id, "train", draft_train_result)
-        finally:
-            global _vime_draft_train_time
-            _vime_draft_train_time = _time.perf_counter() - _t0
 
     def should_publish(self, rollout_id: int) -> bool:
         return should_run_draft_interval(rollout_id, self._args.draft_publish_interval)
 
     def prepare_snapshot(self) -> None:
-        prepared_snapshot = self._group.prepare_publish_snapshot()
-        if prepared_snapshot is not None:
-            self._pending_snapshot = prepared_snapshot
+        with self._time_stage("prepare"):
+            prepared_snapshot = self._group.prepare_publish_snapshot()
+            if prepared_snapshot is not None:
+                self._pending_snapshot = prepared_snapshot
 
     def resume_snapshot(self) -> None:
         """Stage the restored draft so the first rollout does not serve V0.
@@ -195,7 +229,9 @@ class DraftTrainingLoop:
         A restart brings up a fresh vLLM that only has the initial draft
         checkpoint, while the trainer resumes at the last saved version. The
         startup weight push must therefore re-publish even when the version
-        numbers say everything was already published.
+        numbers say everything was already published.  This restore preparation
+        happens before any rollout exists, so it is startup work and is not
+        charged to the first rollout's stage timing.
         """
 
         prepared_snapshot = self._group.prepare_publish_snapshot(force=True)
@@ -206,22 +242,51 @@ class DraftTrainingLoop:
             )
 
     def should_save(self, rollout_id: int, actor_save_due: bool) -> bool:
+        # Every recoverable Actor checkpoint needs a Draft checkpoint for the
+        # same round, so an Actor save round always saves the Draft even when
+        # the Draft's own save interval would not fire on that round. The
+        # Draft interval can add extra Draft-only saves, and the last rollout
+        # is always flushed.
         return (
-            (self._args.draft_save_interval is None and actor_save_due)
+            actor_save_due
             or should_run_draft_interval(rollout_id, self._args.draft_save_interval)
             or rollout_id == self._args.num_rollout - 1
         )
 
     def save(self, rollout_id: int) -> None:
-        draft_save_results = self._group.save_draft(
-            rollout_id,
-            export_hf=bool(self._args.draft_save_hf),
-        )
-        logger.info("External Draft save completed: %s", draft_save_results)
+        with self._time_stage("save"):
+            draft_save_results = self._group.save_draft(
+                rollout_id,
+                export_hf=bool(self._args.draft_save_hf),
+            )
+            logger.info("External Draft save completed: %s", draft_save_results)
 
     @property
     def pending_snapshot(self) -> tuple[object, str] | None:
         return self._pending_snapshot
+
+    def attach(self, actor_model) -> None:
+        """Stage the pending publication snapshot on the Actor before update_weights."""
+        if self._pending_snapshot is not None:
+            actor_model.set_external_draft_weights(*self._pending_snapshot)
+
+    def report(self, rollout_id: int) -> None:
+        """Report this rollout's stage timing once, on the rollout's own step.
+
+        The metric is emitted immediately, so the last rollout does not depend
+        on a later rollout line and no value survives into the next round.  A
+        stage skipped by its interval reports 0.0 seconds instead of keeping an
+        older value.
+        """
+        if rollout_id == self._reported_rollout_id:
+            return
+        metrics = {metric: self._stage_seconds.get(stage, 0.0) for stage, metric in _DRAFT_STAGE_METRICS.items()}
+        logger.info(f"perf {rollout_id}: {metrics}")
+        metrics["rollout/step"] = compute_rollout_step(self._args, rollout_id)
+        log(self._args, metrics, step_key="rollout/step")
+        self._stage_seconds.clear()
+        self._collected_this_rollout = False
+        self._reported_rollout_id = rollout_id
 
     def commit_publish(self, rollout_id: int) -> None:
         # A fresh run never stages a snapshot (nothing was trained yet), so the

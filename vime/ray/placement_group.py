@@ -20,17 +20,13 @@ logger = logging.getLogger(__name__)
 @ray.remote(num_gpus=1)
 class InfoActor:
     def get_ip_and_gpu_id(self):
-        if not accelerator.ray_uses_native_gpu_resource():
-            accelerator_ids = resources.accelerator_ids()
-            if accelerator_ids:
-                return ray.util.get_node_ip_address(), accelerator_ids[0]
-
+        accelerator_ids = resources.accelerator_ids()
+        if not accelerator_ids:
             raise RuntimeError(
-                f"No {accelerator.ray_device_key()} accelerator IDs found. "
+                f"No {accelerator.ray_device_key()} accelerator IDs are assigned to this actor. "
                 f"Accelerator IDs: {ray.get_runtime_context().get_accelerator_ids()}"
             )
-
-        return ray.util.get_node_ip_address(), ray.get_gpu_ids()[0]
+        return ray.util.get_node_ip_address(), accelerator_ids[0]
 
 
 def sort_key(x):
@@ -60,9 +56,7 @@ def _create_placement_group(num_gpus):
         return None, [], []
 
     resource_name = accelerator.ray_device_key()
-    bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
-    if not accelerator.ray_uses_native_gpu_resource():
-        bundles = [resources.bundle() for _ in range(num_gpus)]
+    bundles = [resources.bundle() for _ in range(num_gpus)]
     pg = placement_group(bundles, strategy="PACK")
     num_bundles = len(bundles)
 
@@ -87,14 +81,13 @@ def _create_placement_group(num_gpus):
     # use info actor to get the GPU id
     info_actors = []
     for i in range(num_bundles):
-        resource_options = resources.actor_options(1) if not accelerator.ray_uses_native_gpu_resource() else {}
         info_actors.append(
             InfoActor.options(
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg,
                     placement_group_bundle_index=i,
                 ),
-                **resource_options,
+                **resources.actor_options(1),
             ).remote()
         )
     gpu_ids = ray.get([actor.get_ip_and_gpu_id.remote() for actor in info_actors])
