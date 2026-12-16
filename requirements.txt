@@ -5,6 +5,7 @@ blobfile
 cloudpickle
 datasets
 e2b
+hs-connectors==0.9.0
 httpx[http2]
 mcp[cli]
 memray  # needed for debugging (but is lightweight), we can put it to dev mode when using pyproject.toml
@@ -19,6 +20,7 @@ pyyaml
 qwen_vl_utils # for VLM
 ray[default]
 safetensors
+speculators==0.9.0  # external draft training (EAGLE3/DSpark)
 straw-queue>=0.1.5
 sunabako>=0.1.2
 tensorboard

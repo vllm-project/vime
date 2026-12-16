@@ -192,6 +192,10 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             'ulimit -n "$(ulimit -Hn)"',
             'echo "RLIMIT_NOFILE=$(ulimit -Sn)/$(ulimit -Hn)"',
             "pip install -e . --no-deps --break-system-packages",
+            # External draft training imports speculators/hs-connectors.
+            """python3 -c "import importlib.util as u; assert u.find_spec('speculators') and u.find_spec('hs_connectors')" 2>/dev/null"""
+            " || pip install --no-deps --break-system-packages speculators hs-connectors"
+            " || pip install --no-deps speculators hs-connectors",
             *(
                 ["export VIME_AGENT_TEST_CACHE=$HF_HOME/agent-e2e/cache", "source tests/ci/setup_agent_e2e.sh"]
                 if agent_e2e
