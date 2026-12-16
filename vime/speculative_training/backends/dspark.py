@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
@@ -9,10 +8,6 @@ from vime.utils.accelerator import get_accelerator
 
 from ..feature_schema import DraftFeatureSample
 from .base import DraftAlgorithm
-
-
-# A/B switch for the prediction-semantics mask shift (see collate_dspark_samples).
-_SHIFT_TO_PREDICTION = os.environ.get("VIME_DSPARK_SHIFT_MASK", "1") == "1"
 
 
 def collate_dspark_samples(
@@ -58,11 +53,8 @@ def collate_dspark_samples(
         # ``select_anchors`` clears the last ``block_size`` of the packed tensor
         # itself (on a clone), so only document seams need help below.
         token_mask = sample.loss_mask.detach().clone().float()
-        if _SHIFT_TO_PREDICTION:
-            loss_mask = torch.zeros_like(token_mask)
-            loss_mask[:-1] = token_mask[1:]
-        else:
-            loss_mask = token_mask.clone()
+        loss_mask = torch.zeros_like(token_mask)
+        loss_mask[:-1] = token_mask[1:]
         tensors["input_ids"].append(sample.input_ids.long())
         tensors["hidden_states"].append(sample.aux_hidden_states)
         tensors["loss_mask"].append(loss_mask)
