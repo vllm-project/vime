@@ -330,7 +330,7 @@ def test_dspark_collate_shifts_mask_to_prediction_semantics():
 
     from vime.speculative_training.backends.dspark import collate_dspark_samples
 
-    # reviewer's table: A is prompt, then B C D E F with D masked out
+    # A is the prompt, followed by B C D E F, with D masked out.
     token_mask = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
     sample = _make_sample(6, 2)
     sample.loss_mask = token_mask
