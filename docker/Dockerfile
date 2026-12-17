@@ -184,6 +184,10 @@ COPY --from=sunabako-wheel /wheels/ /tmp/sunabako-wheels/
 RUN if ls /tmp/sunabako-wheels/*.whl >/dev/null 2>&1; then pip install --no-deps /tmp/sunabako-wheels/*.whl; fi
 RUN pip install --ignore-installed PyJWT && \
     pip install -r /tmp/requirements.txt "straw-queue==0.1.6" "wandb==0.31.0" "opentelemetry-exporter-otlp==1.45.1"
+
+# External draft training imports speculators/hs-connectors (Python >= 3.11), so
+# they are installed in the image rather than requirements.txt.
+RUN pip install --no-deps "speculators==0.9.0" "hs-connectors==0.9.0"
 RUN pip install --no-deps --force-reinstall "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
 COPY --from=vllm-router-wheel /wheels/ /tmp/router-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/router-wheels/*.whl && rm -rf /tmp/router-wheels
