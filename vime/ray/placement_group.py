@@ -160,9 +160,6 @@ def create_placement_groups(args):
     }
 
     result["critic"] = result["actor"] if args.use_critic else None
-    # External Draft optimization is colocated inside Actor rank zero and does
-    # not reserve an additional accelerator bundle.
-    result["draft"] = None
 
     return result
 

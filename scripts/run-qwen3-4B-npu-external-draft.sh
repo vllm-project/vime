@@ -1,22 +1,13 @@
 #!/bin/bash
-
-# Cleanup of a previous attempt.
+# Qwen3-4B external Draft training on Ascend, 8 NPUs (4 Actor + 4 rollout).
 #
-# The original block ran `pkill -9 python`, `pkill -9 ray`, `ray stop --force`
-# and `pkill -9 redis`, which on a shared host terminates every other user's Ray
-# cluster and training run. This script already isolates its Ray instance in its
-# own temp dir (RAY_TEMP_DIR), so stopping the processes that reference that dir
-# is both sufficient and safe. Set VIME_E2E_CLEANUP=0 to keep a previous
-# instance running.
-if [ "${VIME_E2E_CLEANUP:-1}" = "1" ]; then
-  # RAY_TEMP_DIR is also declared below; the same default is used here.
-  _temp_dir="${RAY_TEMP_DIR:-/tmp/ray_vime_new_dspark_8c}"
-  if pgrep -f -- "$_temp_dir" >/dev/null 2>&1; then
-    ray stop --force >/dev/null 2>&1 || true
-    pkill -9 -f -- "$_temp_dir" 2>/dev/null || true
-    sleep 3
-  fi
-fi
+# Select the draft algorithm with DRAFT_ALGORITHM:
+#   DRAFT_ALGORITHM=dspark  bash scripts/run-qwen3-4B-npu-external-draft.sh
+#   DRAFT_ALGORITHM=eagle3 bash scripts/run-qwen3-4B-npu-external-draft.sh
+#
+# DSpark and EAGLE3 keep separate default Ray ports/temp dirs and checkpoint
+# paths; running both on one host additionally needs distinct
+# ASCEND_RT_VISIBLE_DEVICES and HCCL_*_SOCKET_PORT_RANGE settings.
 
 set -ex
 
@@ -38,14 +29,45 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 source "${SCRIPT_DIR}/models/qwen3-4B.sh"
 
+DRAFT_ALGORITHM="${DRAFT_ALGORITHM:-dspark}"
+case "${DRAFT_ALGORITHM}" in
+  dspark)
+    DRAFT_MODEL="${DRAFT_MODEL:-/data/weights/dspark_qwen3_4b_block7}"
+    DRAFT_CHECKPOINT_PATH="${DRAFT_CHECKPOINT_PATH:-/data/dspark-output/draft}"
+    RAY_DASHBOARD_PORT="${RAY_DASHBOARD_PORT:-8865}"
+    RAY_GCS_PORT="${RAY_GCS_PORT:-8879}"
+    RAY_AGENT_LISTEN_PORT="${RAY_AGENT_LISTEN_PORT:-52577}"
+    RAY_TEMP_DIR="${RAY_TEMP_DIR:-/tmp/ray_vime_new_dspark_8c}"
+    SPEC_METHOD=dspark
+    SPEC_TOKENS=7
+    SPEC_EXTRA=""
+    DRAFT_ALGORITHM_ARGS=(
+      --draft-dspark-loss-fn '{"ce":0.1,"tv":0.9}'
+      --draft-dspark-max-anchors "${DSPARK_MAX_ANCHORS:-512}"
+    )
+    ;;
+  eagle3)
+    DRAFT_MODEL="${DRAFT_MODEL:-/data/weights/Qwen3-4B-eagle3-angelslim}"
+    DRAFT_CHECKPOINT_PATH="${DRAFT_CHECKPOINT_PATH:-/data/eagle3-output/draft}"
+    RAY_DASHBOARD_PORT="${RAY_DASHBOARD_PORT:-8665}"
+    RAY_GCS_PORT="${RAY_GCS_PORT:-8679}"
+    RAY_AGENT_LISTEN_PORT="${RAY_AGENT_LISTEN_PORT:-52377}"
+    RAY_TEMP_DIR="${RAY_TEMP_DIR:-/tmp/ray_vime_new_eagle3_8c}"
+    SPEC_METHOD=eagle3
+    SPEC_TOKENS=3
+    SPEC_EXTRA=',"disable_eagle_block_drop":true'
+    DRAFT_ALGORITHM_ARGS=(
+      --draft-feature-layer-ids 1,17,32
+    )
+    ;;
+  *)
+    echo "DRAFT_ALGORITHM must be 'dspark' or 'eagle3' (got '${DRAFT_ALGORITHM}')" >&2
+    exit 2
+    ;;
+esac
+
 TARGET_MODEL="${TARGET_MODEL:-/data/weights/Qwen3-4B}"
-DRAFT_MODEL="${DRAFT_MODEL:-/data/weights/dspark_qwen3_4b_block7}"
 PROMPT_DATA="${PROMPT_DATA:-/data/datasets/dapo-math-17k/dapo-math-17k.jsonl}"
-DRAFT_CHECKPOINT_PATH="${DRAFT_CHECKPOINT_PATH:-/data/dspark-output/draft}"
-RAY_DASHBOARD_PORT="${RAY_DASHBOARD_PORT:-8865}"
-RAY_GCS_PORT="${RAY_GCS_PORT:-8879}"
-RAY_AGENT_LISTEN_PORT="${RAY_AGENT_LISTEN_PORT:-52577}"
-RAY_TEMP_DIR="${RAY_TEMP_DIR:-/tmp/ray_vime_new_dspark_8c}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-1}"
 
 CKPT_ARGS=(
@@ -111,15 +133,14 @@ VLLM_ARGS=(
    --vllm-gpu-memory-utilization 0.6
    --vllm-max-num-seqs 32
    --vllm-max-num-batched-tokens 16384
-   --vllm-speculative-config "{\"method\":\"dspark\",\"model\":\"${DRAFT_MODEL}\",\"num_speculative_tokens\":7}"
+   --vllm-speculative-config "{\"method\":\"${SPEC_METHOD}\",\"model\":\"${DRAFT_MODEL}\",\"num_speculative_tokens\":${SPEC_TOKENS}${SPEC_EXTRA}}"
 )
 
 DRAFT_ARGS=(
    --enable-external-draft-training
-   --draft-algorithm dspark
+   --draft-algorithm "${DRAFT_ALGORITHM}"
    --draft-model-path "${DRAFT_MODEL}"
-   --draft-dspark-loss-fn '{"ce":0.1,"tv":0.9}'
-   --draft-dspark-max-anchors "${DSPARK_MAX_ANCHORS:-512}"
+   "${DRAFT_ALGORITHM_ARGS[@]}"
    --draft-checkpoint-path "${DRAFT_CHECKPOINT_PATH}"
    --draft-save-interval 1
    --update-weight-mode full

@@ -25,8 +25,6 @@ def _args(**overrides):
         "hf_checkpoint": "/models/target",
         "draft_target_embedding_path": None,
         "draft_target_embedding_key": "model.embed_tokens.weight",
-        "draft_num_nodes": 1,
-        "draft_num_gpus_per_node": 1,
         "train_backend": "megatron",
         "debug_rollout_only": False,
         "colocate": False,

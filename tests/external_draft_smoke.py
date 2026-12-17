@@ -1,10 +1,14 @@
-"""Shared body of the Qwen3-4B DSpark external-draft E2E smoke.
+"""Shared body of the Qwen3-4B external-draft E2E smokes (DSpark and EAGLE3).
 
 The CUDA and Ascend entries differ only in the output directory, the Ascend NZ
-vLLM config, and one Ascend environment variable. Everything that decides what is
-trained and asserted lives here so the two platforms cannot drift apart.
+vLLM config and one Ascend environment variable. The DSpark and EAGLE3 entries
+differ only in the draft checkpoint, the speculative budget, the acceptance
+floor, the vLLM memory utilization and the draft-specific training arguments.
+Everything that decides what is trained and asserted lives here so the variants
+cannot drift apart.
 """
 
+import json
 import os
 import shlex
 import shutil
@@ -15,15 +19,13 @@ import vime.utils.external_utils.command_utils as U
 
 TEST_ROOT = os.environ.get("HF_HOME") or "/root"
 MODEL_DIR = f"{TEST_ROOT}/models/Qwen3-4B"
-DRAFT_MODEL_DIR = f"{TEST_ROOT}/models/dspark_qwen3_4b_block7"
 DATASET_DIR = f"{TEST_ROOT}/datasets/dapo-math-17k"
 
-# Post-run evidence-check thresholds (tests/draft_update_checks.py): healthy
-# rounds measured 2.44-3.64, while the acceptance-collapse failure mode sits
-# at ~1.0-1.1 with every other signal green, so the floor is what actually
-# detects it. 2.0 splits the two regimes.
+# Post-run evidence-check thresholds (tests/draft_update_checks.py): the
+# acceptance-collapse failure mode sits near ~1.0 while every other signal stays
+# green, so the per-round acceptance floor is what actually detects it. Each
+# algorithm's floor splits its healthy rounds from the collapsed ones.
 NUM_ROLLOUT = 3
-MIN_ACCEPT_LENGTH = 2.0
 
 # Only the platform-specific settings live here.
 PLATFORMS = {
@@ -43,43 +45,107 @@ PLATFORMS = {
     },
 }
 
+# Only the algorithm-specific settings live here.
+ALGORITHMS = {
+    "dspark": {
+        "draft_model_dir": f"{TEST_ROOT}/models/dspark_qwen3_4b_block7",
+        "hf_repo": "deepseek-ai/dspark_qwen3_4b_block7",
+        "speculative_config": {"method": "dspark", "num_speculative_tokens": 7},
+        # Healthy rounds measured 2.44-3.64.
+        "min_accept_length": 2.0,
+        # The block-7 DSpark draft with 512 anchors needs a larger CUDA-graph
+        # workspace than the EAGLE-3 run; 0.6 and 0.5 both OOM during PIECEWISE
+        # capture, 0.4 leaves the capture pool enough headroom.
+        "vllm_gpu_memory_utilization": "0.4",
+        # Layer ids are omitted on purpose: the checkpoint's target_layer_ids
+        # [1, 9, 17, 25, 33] declaration drives both the vLLM serving hooks and
+        # (translated to the captured hidden states) the training-side
+        # collector, keeping the two sides on the same layers by construction.
+        "draft_args": '--draft-dspark-loss-fn \'{"ce":0.1,"tv":0.9}\' ',
+        "config_patch": None,
+    },
+    "eagle3": {
+        "draft_model_dir": f"{TEST_ROOT}/models/Qwen3-4B-eagle3-angelslim",
+        "hf_repo": "AngelSlim/Qwen3-4B_eagle3",
+        "speculative_config": {"method": "eagle3", "num_speculative_tokens": 3},
+        # Healthy rounds measured 1.46-1.99 (single-rollout E2E acceptance
+        # ~1.7), the acceptance-collapse failure mode sits at ~1.0. 1.3 splits
+        # the two.
+        "min_accept_length": 1.3,
+        "vllm_gpu_memory_utilization": "0.6",
+        "draft_args": "--draft-feature-layer-ids 1,17,32 ",
+        # AngelSlim ships no eagle_aux_hidden_state_layer_ids; vLLM would fall
+        # back to [2, num_layers // 2, num_layers - 3] and feed the fc layer
+        # hidden states it was never trained on (silent acceptance drop). The
+        # draft was trained with AngelSlim's default formula
+        # [1, total // 2 - 1, total - 4] = [1, 17, 32] on the 36-layer Qwen3-4B.
+        "config_patch": {"eagle_aux_hidden_state_layer_ids": [1, 17, 32]},
+    },
+}
 
-def draft_checkpoint_dir(platform):
-    return f"{TEST_ROOT}/dspark{PLATFORMS[platform]['output_suffix']}-draft-smoke-output/draft"
+
+def _settings(platform, algorithm):
+    if platform not in PLATFORMS:
+        raise ValueError(f"unknown platform {platform!r}; expected one of {sorted(PLATFORMS)}")
+    if algorithm not in ALGORITHMS:
+        raise ValueError(f"unknown draft algorithm {algorithm!r}; expected one of {sorted(ALGORITHMS)}")
+    return PLATFORMS[platform], ALGORITHMS[algorithm]
 
 
-def job_log_path(platform):
-    return f"{TEST_ROOT}/dspark{PLATFORMS[platform]['output_suffix']}-draft-smoke-output/job.log"
+def draft_checkpoint_dir(platform, algorithm):
+    return f"{TEST_ROOT}/{algorithm}{PLATFORMS[platform]['output_suffix']}-draft-smoke-output/draft"
 
 
-def prepare(platform):
+def job_log_path(platform, algorithm):
+    return f"{TEST_ROOT}/{algorithm}{PLATFORMS[platform]['output_suffix']}-draft-smoke-output/job.log"
+
+
+def prepare(platform, algorithm):
+    _, algorithm_settings = _settings(platform, algorithm)
     models_dir = shlex.quote(f"{TEST_ROOT}/models")
     datasets_dir = shlex.quote(f"{TEST_ROOT}/datasets")
     model_dir = shlex.quote(MODEL_DIR)
-    draft_model_dir = shlex.quote(DRAFT_MODEL_DIR)
+    draft_model_dir = shlex.quote(algorithm_settings["draft_model_dir"])
     dataset_dir = shlex.quote(DATASET_DIR)
 
     U.exec_command(f"mkdir -p {models_dir} {datasets_dir}")
     U.exec_command(f"hf download Qwen/Qwen3-4B --local-dir {model_dir}")
-    U.exec_command(f"hf download deepseek-ai/dspark_qwen3_4b_block7 --local-dir {draft_model_dir}")
+    U.exec_command(f"hf download {algorithm_settings['hf_repo']} --local-dir {draft_model_dir}")
     U.exec_command("hf download --repo-type dataset zhuzilin/dapo-math-17k " f"--local-dir {dataset_dir}")
+
+    config_patch = algorithm_settings["config_patch"]
+    if config_patch:
+        config_path = f"{algorithm_settings['draft_model_dir']}/config.json"
+        with open(config_path) as f:
+            config = json.load(f)
+        config.update(config_patch)
+        with open(config_path, "w") as f:
+            json.dump(config, f, indent=2)
+            f.write("\n")
 
     # A leftover draft checkpoint remembers its next rollout while a fresh
     # actor always restarts at 0 -- the draft/actor alignment guard in
     # create_draft_model rejects the run before training starts.
-    shutil.rmtree(draft_checkpoint_dir(platform), ignore_errors=True)
+    shutil.rmtree(draft_checkpoint_dir(platform, algorithm), ignore_errors=True)
 
 
-def build_train_args(platform):
+def build_train_args(platform, algorithm):
+    platform_settings, algorithm_settings = _settings(platform, algorithm)
     model_dir = shlex.quote(MODEL_DIR)
-    draft_model_dir = shlex.quote(DRAFT_MODEL_DIR)
-    draft_checkpoint = shlex.quote(draft_checkpoint_dir(platform))
+    draft_model_dir = shlex.quote(algorithm_settings["draft_model_dir"])
+    draft_checkpoint = shlex.quote(draft_checkpoint_dir(platform, algorithm))
     prompt_data = shlex.quote(f"{DATASET_DIR}/dapo-math-17k.jsonl")
 
     # No spaces inside: launch_commands forwards train_args as one shell
     # string, and the speculative config must stay a single shell word.
-    # block 7 matches the checkpoint's declared block_size.
-    speculative_config = '{"method":"dspark","model":"' + DRAFT_MODEL_DIR + '","num_speculative_tokens":7}'
+    speculative_config = json.dumps(
+        {
+            "method": algorithm_settings["speculative_config"]["method"],
+            "model": algorithm_settings["draft_model_dir"],
+            "num_speculative_tokens": algorithm_settings["speculative_config"]["num_speculative_tokens"],
+        },
+        separators=(",", ":"),
+    )
 
     checkpoint_args = f"--hf-checkpoint {model_dir} --ref-load {model_dir} --load {model_dir} --no-load-optim "
 
@@ -135,25 +201,19 @@ def build_train_args(platform):
     )
 
     vllm_args = (
-        PLATFORMS[platform]["vllm_extra_args"] + "--rollout-num-gpus-per-engine 4 "
-        # The block-7 DSpark draft with 512 anchors needs a larger CUDA-graph
-        # workspace than the EAGLE-3 run; 0.6 and 0.5 both OOM during
-        # PIECEWISE capture, 0.4 leaves the capture pool enough headroom.
-        "--vllm-gpu-memory-utilization 0.4 "
-        "--vllm-max-model-len 4096 "
-        f"--vllm-speculative-config '{speculative_config}' "
+        platform_settings["vllm_extra_args"]
+        + "--rollout-num-gpus-per-engine 4 "
+        + f"--vllm-gpu-memory-utilization {algorithm_settings['vllm_gpu_memory_utilization']} "
+        + "--vllm-max-model-len 4096 "
+        + f"--vllm-speculative-config '{speculative_config}' "
     )
 
     draft_args = (
         "--enable-external-draft-training "
-        "--draft-algorithm dspark "
+        f"--draft-algorithm {algorithm} "
         f"--draft-model-path {draft_model_dir} "
-        # Layer ids are omitted on purpose: the checkpoint's target_layer_ids
-        # [1, 9, 17, 25, 33] declaration drives both the vLLM serving hooks
-        # and (translated to the captured hidden states) the training-side
-        # collector, keeping the two sides on the same layers by construction.
-        '--draft-dspark-loss-fn \'{"ce":0.1,"tv":0.9}\' '
-        "--draft-hidden-window-tokens 64 "
+        + algorithm_settings["draft_args"]
+        + "--draft-hidden-window-tokens 64 "
         "--draft-max-samples-per-rollout-per-dp 2 "
         "--draft-max-tokens-per-rollout-per-dp 256 "
         "--draft-collect-interval 1 "
@@ -183,10 +243,10 @@ def build_train_args(platform):
         "--actor-num-gpus-per-node 4 "
         "--rollout-num-gpus 4 "
         "--ci-test "
-        # DSpark block verification records engine logprobs on a different
-        # kernel path than the Megatron re-forward, so the bit-exact
-        # first-step ppo_kl==0 checker does not apply with a draft in the
-        # loop; the abs-diff checker (threshold 0.1) stays on.
+        # Draft verification records engine logprobs on a different kernel path
+        # than the Megatron re-forward, so the bit-exact first-step ppo_kl==0
+        # checker does not apply with a draft in the loop; the abs-diff checker
+        # (threshold 0.1) stays on.
         "--ci-disable-kl-checker "
     )
 
@@ -203,30 +263,30 @@ def build_train_args(platform):
     )
 
 
-def execute(platform):
+def execute(platform, algorithm):
+    platform_settings, _ = _settings(platform, algorithm)
     U.execute_train(
-        train_args=build_train_args(platform),
+        train_args=build_train_args(platform, algorithm),
         num_gpus_per_node=8,
         megatron_model_type="qwen3-4B",
-        # The drafter form relies on spawn so engine workers do not inherit a
-        # device table built from the wide job env.
-        extra_env_vars=dict(PLATFORMS[platform]["extra_env_vars"]),
+        # The drafter form relies on spawn so engine workers do not inherit
+        # a device table built from the wide job env.
+        extra_env_vars=dict(platform_settings["extra_env_vars"]),
     )
 
 
-def run(platform):
-    if platform not in PLATFORMS:
-        raise ValueError(f"unknown platform {platform!r}; expected one of {sorted(PLATFORMS)}")
-    log_path = job_log_path(platform)
-    prepare(platform)
+def run(platform, algorithm):
+    _, algorithm_settings = _settings(platform, algorithm)
+    log_path = job_log_path(platform, algorithm)
+    prepare(platform, algorithm)
     for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(proxy_var, None)
     # exec_command lets the ray job write straight to this process's fd 1,
     # so the job log is captured at the descriptor level (tee_output).
     with draft_update_checks.tee_output(log_path):
-        execute(platform)
+        execute(platform, algorithm)
     draft_update_checks.check_draft_update_evidence(
         log_path,
         num_rollouts=NUM_ROLLOUT,
-        min_accept_length=MIN_ACCEPT_LENGTH,
+        min_accept_length=algorithm_settings["min_accept_length"],
     )

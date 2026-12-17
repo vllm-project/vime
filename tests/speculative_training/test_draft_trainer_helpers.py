@@ -722,6 +722,19 @@ def test_restore_refuses_latest_when_the_round_checkpoint_is_missing(tmp_path):
         select_draft_checkpoint(tmp_path, 20)
 
 
+@pytest.mark.unit
+def test_resume_refuses_a_silently_fresh_draft_when_no_checkpoint_exists(tmp_path):
+    with pytest.raises(RuntimeError, match="no external Draft checkpoint"):
+        _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5)
+
+
+@pytest.mark.unit
+def test_resume_can_explicitly_start_the_draft_from_initial_weights(tmp_path):
+    trainer = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5, allow_missing=True)
+    assert trainer.last_trained_rollout == -1
+    assert trainer.draft_version == 0
+
+
 class _DsparkHeadDraft(torch.nn.Module):
     """Small DSpark-shaped Draft used by the LM Head ownership tests."""
 
@@ -775,7 +788,9 @@ def _head_trainer(model, *, checkpoint_path=None, shared=None, draft_version=2, 
     return trainer
 
 
-def _restore_head_trainer(tmp_path, model, *, expected_round=5, fingerprint="fp", target_path=None):
+def _restore_head_trainer(
+    tmp_path, model, *, expected_round=5, fingerprint="fp", target_path=None, allow_missing=False
+):
     trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
     trainer.rank = 0
     trainer.algorithm = "dspark"
@@ -787,6 +802,7 @@ def _restore_head_trainer(tmp_path, model, *, expected_round=5, fingerprint="fp"
         draft_publish_dtype="bf16",
         hf_checkpoint=None if target_path is None else str(target_path),
         draft_target_embedding_key="model.embed_tokens.weight",
+        draft_allow_missing_checkpoint=allow_missing,
     )
     trainer.architecture_fingerprint = fingerprint
     trainer.draft_version = 0

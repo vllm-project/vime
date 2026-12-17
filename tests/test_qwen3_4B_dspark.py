@@ -1,14 +1,14 @@
-"""Qwen3-4B DSpark external-draft E2E smoke (CUDA).
+"""Qwen3-4B DSPARK external-draft E2E smoke (CUDA).
 
-The training arguments, thresholds, and evidence checks live in
-tests/external_draft_smoke.py; only the platform settings differ here.
+The algorithm and platform settings, thresholds, and evidence checks live in
+tests/external_draft_smoke.py; only the entry point differs here.
 """
 
 import external_draft_smoke
 
 
 def main():
-    external_draft_smoke.run("cuda")
+    external_draft_smoke.run("cuda", "dspark")
 
 
 if __name__ == "__main__":
