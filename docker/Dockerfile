@@ -184,6 +184,10 @@ COPY --from=sunabako-wheel /wheels/ /tmp/sunabako-wheels/
 RUN if ls /tmp/sunabako-wheels/*.whl >/dev/null 2>&1; then pip install --no-deps /tmp/sunabako-wheels/*.whl; fi
 RUN pip install --ignore-installed PyJWT && \
     pip install -r /tmp/requirements.txt "straw-queue==0.1.6" "wandb==0.31.0" "opentelemetry-exporter-otlp==1.45.1"
+
+# External draft training imports speculators/hs-connectors (Python >= 3.11), so
+# they are installed in the image rather than requirements.txt.
+RUN pip install --no-deps "speculators==0.9.0" "hs-connectors==0.9.0"
 RUN pip install --no-deps --force-reinstall "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
 COPY --from=vllm-router-wheel /wheels/ /tmp/router-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/router-wheels/*.whl && rm -rf /tmp/router-wheels
@@ -235,6 +239,7 @@ COPY docker/patch/${PATCH_VERSION}/vllm-tito-columnar-logprobs-render.patch /tmp
 COPY docker/patch/${PATCH_VERSION}/vllm-watchdog-fatal-action.patch /tmp/vllm-watchdog-fatal-action.patch
 COPY docker/patch/${PATCH_VERSION}/vllm-nemotron-reload.patch /tmp/vllm-nemotron-reload.patch
 COPY docker/patch/${PATCH_VERSION}/vllm-tito-placeholder-mask.patch /tmp/vllm-tito-placeholder-mask.patch
+COPY docker/patch/${PATCH_VERSION}/vllm-dflash-draft-reload.patch /tmp/vllm-dflash-draft-reload.patch
 RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')" && \
     cd "$VLLM_SITE" && \
     git apply -v /tmp/vllm-pull_weights.patch && \
@@ -249,6 +254,7 @@ RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirn
     git apply -v /tmp/vllm-watchdog-fatal-action.patch && \
     git apply -v /tmp/vllm-nemotron-reload.patch && \
     git apply -v /tmp/vllm-tito-placeholder-mask.patch && \
+    git apply -v /tmp/vllm-dflash-draft-reload.patch && \
     rm /tmp/vllm-pull_weights.patch \
        /tmp/vllm-score-centering.patch \
        /tmp/vllm-fine-grained-tracing.patch \
@@ -260,7 +266,8 @@ RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirn
        /tmp/vllm-tito-columnar-logprobs-render.patch \
        /tmp/vllm-watchdog-fatal-action.patch \
        /tmp/vllm-nemotron-reload.patch \
-       /tmp/vllm-tito-placeholder-mask.patch
+       /tmp/vllm-tito-placeholder-mask.patch \
+       /tmp/vllm-dflash-draft-reload.patch
 
 # ====================================== Install main package ============================================
 

@@ -208,6 +208,10 @@ RUN pip install \
       'opentelemetry-exporter-otlp==1.45.1' && \
     pip install --no-deps --no-build-isolation -e /root/vime
 
+# External draft training imports speculators/hs-connectors (Python >= 3.11), so
+# they are installed in the image rather than requirements.txt.
+RUN pip install --no-deps --constraint /tmp/vime-npu-constraints.txt "speculators==0.9.0" "hs-connectors==0.9.0"
+
 # Install the patched Python API and Rust extension together.
 COPY --from=vllm-router-wheel /wheels/ /tmp/router-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/router-wheels/*.whl && \
