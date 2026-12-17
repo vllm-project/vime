@@ -11,9 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Native sparse engine tests and a four-rank Qwen3-MoE regression (TP2/PP2/EP2, ETP1).
+"""Native sparse weight sync and transfer tests.
 
-The distributed test requires four visible GPUs or NPUs and Megatron Core.
+The Qwen3-MoE regression (TP2/PP2/EP2, ETP1) requires four GPUs or NPUs and Megatron Core.
+The NCCL transfer tests use three GPUs for one sender and two TP receivers.
 Selecting CUDA or NPU explicitly makes missing prerequisites an error.
 """
 
@@ -315,17 +316,20 @@ def _run_sparse_full_comparison(rank, cfg_dir):
 class _TPShardModel(torch.nn.Module):
     """Minimal loader fixture that owns one half of a full HF tensor."""
 
-    def __init__(self, rank):
+    def __init__(self, rank, shard=None):
         super().__init__()
         self.rank = rank
-        self.weight = torch.nn.Parameter(
-            torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)[rank * 2 : rank * 2 + 2].clone()
-        )
+        if shard is None:
+            shard = torch.arange(8, dtype=torch.bfloat16).reshape(4, 2)[rank * 2 : rank * 2 + 2].clone()
+        self.weight = torch.nn.Parameter(shard)
 
     def load_weights(self, weights):
-        for name, weight in dict(weights).items():
+        if isinstance(weights, dict):
+            weights = weights.items()
+        for name, weight in weights:
             assert name == "weight"
-            self.weight.data.copy_(weight[self.rank * 2 : self.rank * 2 + 2])
+            self.weight.data.copy_(weight.chunk(2)[self.rank])
+        return {"weight"}
 
 
 def make_updater(module, **args):
@@ -933,22 +937,13 @@ def test_update_failure_preserves_safe_state(updater, phase):
             updater.update_weights()
 
 
-@pytest.mark.integration
-def test_distributed_sparse_matches_full(distributed_rendezvous):
-    """Run real NCCL/HCCL boundaries and full-state equality; any rank failure fails pytest."""
-    # NOTE: Spawn four ranks, check real NCCL/HCCL gather boundaries, then build a
-    # TP2/PP2/EP2 Qwen3-MoE model. Save its full HF baseline, modify sparse
-    # positions and apply the gathered delta to that baseline. Compare every
-    # reconstructed tensor byte-for-byte with the independent native full export
-    # of the updated model, including untouched positions and BF16/FP32 dtypes.
-    # This checks trainer-side HF reconstruction, not the live vLLM receiver.
-    port, cfg_dir = distributed_rendezvous
-    context = mp.spawn(_distributed_worker, args=(port, cfg_dir), nprocs=TP * PP, join=False)
-    deadline = time.monotonic() + 600
+def _run_sparse_workers(worker, args, nprocs, timeout):
+    context = mp.spawn(worker, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + timeout
     try:
         while not context.join(timeout=1):
             if time.monotonic() >= deadline:
-                pytest.fail("Sparse workers did not finish within 600 seconds")
+                pytest.fail(f"{worker.__name__} did not finish within {timeout} seconds")
     finally:
         for process in context.processes:
             if process.is_alive():
@@ -958,6 +953,18 @@ def test_distributed_sparse_matches_full(distributed_rendezvous):
             if process.is_alive():
                 process.kill()
                 process.join(timeout=5)
+
+
+@pytest.mark.integration
+def test_distributed_sparse_matches_full(distributed_rendezvous):
+    """Run real NCCL/HCCL boundaries and full-state equality; any rank failure fails pytest."""
+    # NOTE: Spawn four ranks, check real NCCL/HCCL gather boundaries, then build a
+    # TP2/PP2/EP2 Qwen3-MoE model. Save its full HF baseline, modify sparse
+    # positions and apply the gathered delta to that baseline. Compare every
+    # reconstructed tensor byte-for-byte with the independent native full export
+    # of the updated model, including untouched positions and BF16/FP32 dtypes.
+    # This checks trainer-side HF reconstruction, not the live vLLM receiver.
+    _run_sparse_workers(_distributed_worker, distributed_rendezvous, nprocs=TP * PP, timeout=600)
 
 
 @pytest.mark.unit
@@ -973,6 +980,194 @@ def test_unordered_sparse_payload_keeps_value_pairing_and_rejects_duplicates(ind
         prepared = updater_module.prepare_sparse_patches([patch], torch.device("cpu"))[0]
         assert torch.equal(prepared.indices, patch.indices)
         assert torch.equal(prepared.values, patch.values)
+
+
+class _PipeEngine:
+    """Stand in for a Ray actor with two real vLLM worker processes."""
+
+    def __init__(self, connections):
+        self.connections = connections
+        self._actor_id = "receiver"
+        self.version = "0"
+        self.received_elements = 0
+        self.get_weight_version = SimpleNamespace(remote=lambda: self.version)
+        self.init_weight_transfer_engine = SimpleNamespace(remote=lambda data: self.call("init", data["init_info"]))
+        self.start_weight_update = SimpleNamespace(remote=lambda: self.call("start"))
+        self.update_weights = SimpleNamespace(remote=lambda data: self.call("update", data))
+        self.finish_weight_update = SimpleNamespace(remote=lambda weight_version: self.call("finish", weight_version))
+        self.pause_generation = SimpleNamespace(remote=lambda mode: None)
+        self.flush_cache = self.continue_generation = SimpleNamespace(remote=lambda: None)
+
+    def call(self, method, payload=None):
+        for connection in self.connections:
+            connection.send((method, payload))
+        replies = []
+        for connection in self.connections:
+            assert connection.poll(90), f"Receiver timed out during {method}"
+            replies.append(connection.recv())
+        if method == "finish":
+            # Both TP ranks receive the same payload and validate their own shard.
+            assert replies[0] == replies[1]
+            self.received_elements = replies[0]
+            self.version = payload
+        else:
+            assert all(reply == "ok" for reply in replies)
+
+
+def _nccl_transfer_worker(rank, connections, rendezvous, reconnect):
+    os.environ["VIME_ACCELERATOR"] = "cuda"
+    from vllm.config.weight_transfer import WeightTransferConfig
+    from vllm.distributed.weight_transfer.factory import WeightTransferEngineFactory
+
+    accelerator.set_device(rank)
+    expected = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4)
+    # The first round seeds the full tensor. Reconnect models PPO with one Critic-only step.
+    delta = {1: 0.0, 10: -7.0}
+    updates = ({}, {}, delta, {1: 5.0}) if reconnect else ({}, delta, {})
+    if rank:
+        connection = connections[rank - 1][1]
+        shard = torch.zeros((2, 4), dtype=torch.bfloat16, device=accelerator.device())
+        model = _TPShardModel(rank - 1, shard)
+        config = SimpleNamespace(
+            parallel_config=SimpleNamespace(data_parallel_index=0, world_size=2, rank=rank - 1),
+            model_config=None,
+        )
+        engine = WeightTransferEngineFactory.create_engine(
+            WeightTransferConfig(backend=accelerator.weight_transfer_backend("sparse")),
+            config,
+            accelerator.device(),
+            model,
+        )
+        rounds = 0
+        elements = 0
+        try:
+            while True:
+                assert connection.poll(90), "Sender timed out"
+                method, payload = connection.recv()
+                if method == "init":
+                    if rounds:
+                        engine.shutdown()
+                    engine.init_transfer_engine(engine.parse_init_info(payload))
+                elif method == "start":
+                    engine.start_weight_update()
+                elif method == "update":
+                    update = engine.parse_update_info(payload)
+                    elements += sum(update.num_updates_list)
+                    engine.receive_weights(update)
+                elif method == "finish":
+                    engine.finish_weight_update()
+                    assert payload == str(rounds + 1)
+                    edits = updates[rounds]
+                    assert elements == (expected.numel() if rounds == 0 else len(edits))
+                    for index, value in edits.items():
+                        expected.view(-1)[index] = value
+                    assert torch.equal(model.weight.cpu(), expected.chunk(2)[rank - 1])
+                    rounds += 1
+                    connection.send(elements)
+                    elements = 0
+                    continue
+                elif method == "stop":
+                    assert rounds == len(updates)
+                    connection.send("ok")
+                    break
+                else:
+                    raise AssertionError(method)
+                connection.send("ok")
+        finally:
+            engine.shutdown()
+        return
+
+    from vime.backends.megatron_utils.delta_sync.megatron_delta_export import McoreParamExport
+    from vime.backends.megatron_utils.update_weight import create_weight_updater
+    from vime.backends.megatron_utils.update_weight import update_weight_from_sparse as sparse
+    from vime.utils.distributed_utils import init_gloo_group
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=0, world_size=1, timeout=timedelta(seconds=90))
+    init_gloo_group()
+    engine = _PipeEngine([pair[0] for pair in connections])
+    args = SimpleNamespace(
+        update_weight_mode="delta",
+        update_weight_transport="sparse",
+        update_weight_buffer_size=24,
+        update_weight_delta_batch_diff=1,
+        update_weight_delta_batch_gather=1,
+        flush_cache_interval=1,
+        colocate=False,
+        offload_train=reconnect,
+        use_critic=reconnect,
+        ci_test=True,
+        num_critic_only_steps=1,
+        start_rollout_id=0,
+        use_fault_tolerance=False,
+    )
+    # The trainer owns one unsharded tensor. The identity mapping isolates the
+    # updater and native transport from Megatron's model layout conversion.
+    weight = expected.cuda()
+    exporter = SimpleNamespace(
+        local_weights=lambda: {"weight": weight},
+        get_hf_weight_chunks=lambda: iter([[("weight", weight)]]),
+    )
+    probe = SimpleNamespace(megatron_to_hf=lambda tensor: {"weight": tensor})
+    index = [McoreParamExport("weight", weight, probe, slots=[("weight", (4, 4))])]
+    try:
+        with (
+            mock_patch.object(sparse, "SparseHFExporter", return_value=exporter),
+            mock_patch.object(sparse, "build_local_export_index", return_value=index),
+            mock_patch.object(sparse.ray, "get", lambda refs: refs),
+            mock_patch.object(sparse.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1"),
+        ):
+            updater = create_weight_updater(args, [], lambda: {}, model_name="test", quantization_config=None)
+            try:
+                for version, edits in enumerate(updates, start=1):
+                    if reconnect and version > 1:
+                        updater.suspend_rollout_engines()
+                        # Restoring the Actor can replace its live parameter storage.
+                        weight = weight.clone()
+                    for offset, value in edits.items():
+                        weight.view(-1)[offset] = value
+                    if version == 1 or reconnect:
+                        updater.connect_rollout_engines([engine], None, engine_gpu_counts=[2])
+                    updater.update_weights()
+                    assert engine.version == str(version)
+                    phase = "seed" if version == 1 else ("delta" if engine.received_elements else "empty")
+                    print(
+                        f"[Sparse NCCL] mode={'reconnect' if reconnect else 'resident'} "
+                        f"version={engine.version} phase={phase} elements={engine.received_elements} "
+                        "weights_equal=True",
+                        flush=True,
+                    )
+                engine.call("stop")
+            finally:
+                updater.disconnect_rollout_engines()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("reconnect", [False, True], ids=["resident", "reconnect"])
+def test_sparse_nccl_seed_delta_and_empty_update(tmp_path, reconnect):
+    """Check seed, delta and empty updates on both vLLM TP shards, including after reconnect."""
+    selected = accelerator.initialize_accelerator()
+    if selected is None or selected.name != "cuda" or selected.device_count() < 3:
+        if os.getenv("VIME_ACCELERATOR", "").lower() == "cuda":
+            pytest.fail("Requires three visible GPUs")
+        pytest.skip("Requires three visible GPUs")
+    if not _require_accelerator():
+        pytest.importorskip("vllm.distributed.weight_transfer.sparse_nccl_engine")
+
+    context = mp.get_context("spawn")
+    connections = [context.Pipe() for _ in range(2)]
+    try:
+        _run_sparse_workers(
+            _nccl_transfer_worker,
+            (connections, f"file://{tmp_path / 'trainer'}", reconnect),
+            nprocs=3,
+            timeout=240,
+        )
+    finally:
+        for pair in connections:
+            for connection in pair:
+                connection.close()
 
 
 if __name__ == "__main__":
