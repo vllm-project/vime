@@ -176,10 +176,11 @@ update_vime_code() {
 
 install_vime_code() {
     pip install -e "$VIME_DIR" --no-deps --break-system-packages || pip install -e "$VIME_DIR" --no-deps
-    # External draft training imports speculators/hs-connectors. Images built
-    # before they entered requirements.txt still need them installed here.
-    if ! python3 -c "import importlib.util as u, sys; sys.exit(0 if u.find_spec('speculators') and u.find_spec('hs_connectors') else 1)"; then
-        pip install --no-deps --break-system-packages speculators hs-connectors || pip install --no-deps speculators hs-connectors
+    # External draft training imports speculators/hs-connectors. Only the draft
+    # CI jobs set the marker; images built before those packages entered
+    # requirements.txt still need them installed here, pinned to its versions.
+    if [ "" = "1" ] && ! python3 -c "import importlib.util as u, sys; sys.exit(0 if u.find_spec('speculators') and u.find_spec('hs_connectors') else 1)"; then
+        pip install --no-deps --break-system-packages 'speculators==0.9.0' 'hs-connectors==0.9.0' || pip install --no-deps 'speculators==0.9.0' 'hs-connectors==0.9.0'
     fi
 }
 

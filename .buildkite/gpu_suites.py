@@ -22,6 +22,8 @@ import os
 import shlex
 import subprocess
 
+EXTERNAL_DRAFT_TESTS = {"test_qwen3_4B_eagle3.py", "test_qwen3_4B_dspark.py"}
+
 GPU_QUEUE = "mithril-h100-pool"
 CI_IMAGE = os.environ.get("VIME_CI_IMAGE", "vllm/vime:latest")
 HF_HOME = "/root/.cache/huggingface"
@@ -192,10 +194,17 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             'ulimit -n "$(ulimit -Hn)"',
             'echo "RLIMIT_NOFILE=$(ulimit -Sn)/$(ulimit -Hn)"',
             "pip install -e . --no-deps --break-system-packages",
-            # External draft training imports speculators/hs-connectors.
-            """python3 -c "import importlib.util as u; assert u.find_spec('speculators') and u.find_spec('hs_connectors')" 2>/dev/null"""
-            " || pip install --no-deps --break-system-packages speculators hs-connectors"
-            " || pip install --no-deps speculators hs-connectors",
+            # External draft training imports speculators/hs-connectors; only
+            # the draft E2E jobs need them, pinned to requirements.txt.
+            *(
+                [
+                    """python3 -c "import importlib.util as u; assert u.find_spec('speculators') and u.find_spec('hs_connectors')" 2>/dev/null"""
+                    " || pip install --no-deps --break-system-packages 'speculators==0.9.0' 'hs-connectors==0.9.0'"
+                    " || pip install --no-deps 'speculators==0.9.0' 'hs-connectors==0.9.0'"
+                ]
+                if test_file in EXTERNAL_DRAFT_TESTS
+                else []
+            ),
             *(
                 ["export VIME_AGENT_TEST_CACHE=$HF_HOME/agent-e2e/cache", "source tests/ci/setup_agent_e2e.sh"]
                 if agent_e2e
