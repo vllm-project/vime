@@ -41,6 +41,9 @@ class SparseHFProbe:
                 attrs["partition_dim"],
                 attrs.get("partition_sections"),
             )
+        elif (sections := attrs.get("partition_sections")) is not None:
+            # The fresh probe has no parameter metadata when TP merging is skipped.
+            tensor.partition_sections = sections
         converted = convert_to_hf(self.args, self.model_name, self.info.name, tensor, quantization_config=None)
         result = {}
         for name, value in converted:
@@ -73,5 +76,5 @@ class SparseHFExporter:
         return dict(named_params_and_buffers(self.args, self.model))
 
     def get_hf_weight_chunks(self):
-        # Export the live model, never a possibly stale training CPU backup.
-        yield from self.direct.get_hf_weight_chunks(self.local_weights())
+        # Resolve local shards before the first export collective.
+        return self.direct.get_hf_weight_chunks(self.local_weights())

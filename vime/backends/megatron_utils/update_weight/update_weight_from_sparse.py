@@ -6,6 +6,7 @@ import logging
 import socket
 from argparse import Namespace
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from math import prod
 
 import ray
@@ -17,18 +18,24 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseWeightPatc
 
 from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
+from vime.utils.weight_sync import should_flush_cache
 
 from ..delta_sync.megatron_delta_export import (
-    build_export_index,
+    build_local_export_index,
+    exchange_slot_tables,
     iter_delta_entries,
     prime_delta_snapshots,
     validate_export_weights,
 )
-from ..delta_sync.sparse_gather import _GatherQueue
+from ..delta_sync.sparse_gather import gather_and_consume, iter_gather_batches
 from ..delta_sync.sparse_hf_export import SparseHFExporter
 from .common import VimeRayWeightSyncClient
 
 logger = logging.getLogger(__name__)
+
+
+class _PeerUpdateError(RuntimeError):
+    """A different rank owns the original traceback."""
 
 
 def prepare_sparse_patches(patches: Sequence[SparseWeightPatch], device) -> list[SparseWeightPatch]:
@@ -187,29 +194,21 @@ class UpdateWeightFromSparse:
             lambda: self.weight_version,
             gpu_counts,
         )
-        rendezvous = [None]
-        if dist.get_rank() == 0:
-            with socket.socket() as sock:
-                sock.bind(("", 0))
-                rendezvous[0] = (
-                    ray._private.services.get_node_ip_address(),
-                    sock.getsockname()[1],
+        # Only the sender needs the rendezvous. Propagate setup errors instead
+        # of leaving its peers in a barrier when trainer_init raises.
+        with self._sync_errors("trainer initialization"):
+            if dist.get_rank() == 0:
+                with socket.socket() as sock:
+                    sock.bind(("", 0))
+                    master_port = sock.getsockname()[1]
+                init_info = accelerator.weight_transfer_init_info(
+                    "sparse",
+                    master_address=ray._private.services.get_node_ip_address(),
+                    master_port=master_port,
+                    world_size=sum(gpu_counts) + 1,
+                    rank=0,
                 )
-        dist.broadcast_object_list(rendezvous, src=0, group=get_gloo_group())
-        master_address, master_port = rendezvous[0]
-        if dist.get_rank() == 0:
-            init_info = accelerator.weight_transfer_init_info(
-                "sparse",
-                master_address=master_address,
-                master_port=master_port,
-                world_size=sum(gpu_counts) + 1,
-                rank=0,
-            )
-            self._trainer = WeightTransferTrainerFactory.trainer_init(
-                init_info,
-                client=self._client,
-            )
-        dist.barrier(group=get_gloo_group())
+                self._trainer = WeightTransferTrainerFactory.trainer_init(init_info, client=self._client)
 
     def disconnect_rollout_engines(self) -> None:
         self._suspended_baseline = None
@@ -249,14 +248,17 @@ class UpdateWeightFromSparse:
 
     def _ensure_export_index(self) -> None:
         if self._index is None:
-            self._index = build_export_index(self._iterator)
+            # Only owners probe their PP rows. Agree on success before exchanging slots.
+            with self._sync_errors("export-index probe"):
+                index = build_local_export_index(self._iterator)
+            exchange_slot_tables(index)
+            self._index = index
             return
         if not self.args.offload_train:
             return
 
         # Validate the restored layout on every rank before replacing live references.
-        error = None
-        try:
+        with self._sync_errors("export-index refresh"):
             local_weights = self._iterator.local_weights()
             for record in self._index:
                 param = local_weights.get(record.megatron_name)
@@ -264,11 +266,6 @@ class UpdateWeightFromSparse:
                     param is not None and (param.shape != record.param.shape or param.dtype != record.param.dtype)
                 ):
                     raise ValueError(f"Sparse export layout changed after offload: {record.megatron_name}")
-        except BaseException as exc:
-            error = exc
-        failed, _ = self._sync_update_state(error)
-        if failed:
-            self._raise_synchronized_error(error, "export-index refresh")
 
         if any(record.gather_group is not dist.group.WORLD for record in self._index):
             self._gather_workspaces.clear()
@@ -281,8 +278,13 @@ class UpdateWeightFromSparse:
         if dist.get_rank() != 0:
             return
         assert self._client is not None
-        ray.get([engine.pause_generation.remote() for engine in self.rollout_engines])
-        ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
+        flush = self._requires_full_seed or should_flush_cache(
+            self.args.flush_cache_interval, self.weight_version, getattr(self.args, "update_weight_start_version", 0)
+        )
+        mode = "abort" if flush else "in_place"
+        ray.get([engine.pause_generation.remote(mode=mode) for engine in self.rollout_engines])
+        if flush:
+            ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
         self._client.start_weight_update()
 
     def _finish_update(self) -> None:
@@ -344,7 +346,7 @@ class UpdateWeightFromSparse:
     def _raise_synchronized_error(error: BaseException | None, stage: str) -> None:
         if error is not None:
             raise error
-        raise RuntimeError(f"Sparse weight sync weight update failed on another trainer rank during {stage}")
+        raise _PeerUpdateError(f"Sparse weight sync failed on another trainer rank during {stage}")
 
     def _publish_flush(self, patches: list[SparseWeightPatch]) -> None:
         if dist.get_rank() != 0 or not patches:
@@ -354,17 +356,29 @@ class UpdateWeightFromSparse:
         self._payload_started = True
         self._trainer.send_weight_chunk(patches)
 
-    def _sync_publish_error(self, error: BaseException | None) -> None:
+    @contextmanager
+    def _sync_errors(self, stage: str):
+        """All ranks must exit this stage before any enters the next collective."""
+        error = None
+        try:
+            yield
+        except BaseException as exc:
+            error = exc
         failed, _ = self._sync_update_state(error)
         if failed:
-            self._raise_synchronized_error(error, "gather/publish")
+            self._raise_synchronized_error(error, stage)
 
     def _send_seed(self) -> None:
         """Seed new or reconnected workers from the complete training weights."""
         bucket = _SparseFlushBucket(self.args.update_weight_buffer_size, self._publish_flush)
-        for chunk in self._iterator.get_hf_weight_chunks():
-            error = None
-            try:
+        with self._sync_errors("seed preparation"):
+            chunks = iter(self._iterator.get_hf_weight_chunks())
+        while True:
+            # Conversion happens inside next(), after the HF export collectives.
+            with self._sync_errors("seed export/publish"):
+                chunk = next(chunks, None)
+                if chunk is None:
+                    return
                 if dist.get_rank() == 0 and chunk:
                     for name, tensor in chunk:
                         flat = tensor.reshape(-1)
@@ -379,11 +393,7 @@ class UpdateWeightFromSparse:
                             bucket.add(name, tensor.shape, indices, flat[start:end])
                     # The native converter may return views into temporary export buffers.
                     bucket.flush()
-            except BaseException as exc:
-                error = exc
-            # Every rank must learn the publication result before the generator
-            # enters the next HF export collective, including ranks with no output.
-            self._sync_publish_error(error)
+            del chunk
 
     def _send_sparse_delta(self) -> None:
         assert self._index is not None
@@ -394,21 +404,18 @@ class UpdateWeightFromSparse:
                 buckets[dtype_name] = _SparseFlushBucket(self.args.update_weight_buffer_size, self._publish_flush)
             buckets[dtype_name].add(name, shape, indices, values)
 
-        queue = _GatherQueue(
-            self.args.update_weight_delta_batch_gather,
-            self.args.update_weight_buffer_size,
-            dist.get_rank() == 0,
-            consume,
-            workspaces=self._gather_workspaces,
-            sync_error=self._sync_publish_error,
-        )
-        for slots, dtype_name, counts, indices, values, group in iter_delta_entries(
-            self._index,
-            self._snapshots,
-            batch_size=self.args.update_weight_delta_batch_diff,
-        ):
-            queue.put(group, slots, dtype_name, counts, indices, values)
-        queue.flush_all()
+        entries = iter_delta_entries(self._index, self._snapshots, batch_size=self.args.update_weight_delta_batch_diff)
+        batches = iter_gather_batches(entries, self.args.update_weight_delta_batch_gather)
+        while True:
+            # Local diff batches can vary by rank. Only global gather boundaries
+            # are safe places to agree on conversion and publication failures.
+            with self._sync_errors("delta preparation"):
+                batch = next(batches, None)
+            if batch is None:
+                break
+            with self._sync_errors("gather/publish"):
+                gather_and_consume(batch, self.args.update_weight_buffer_size, self._gather_workspaces, consume)
+            del batch
         if dist.get_rank() == 0:
             for bucket in buckets.values():
                 bucket.flush()
@@ -429,6 +436,7 @@ class UpdateWeightFromSparse:
         try:
             self._begin_update()
         except BaseException as error:
+            logger.exception("Sparse update %s failed on rank %s during begin", self.weight_version, dist.get_rank())
             begin_error = error
         failed, _ = self._sync_update_state(begin_error)
         if failed:
@@ -437,20 +445,33 @@ class UpdateWeightFromSparse:
             self._raise_synchronized_error(begin_error, "begin")
 
         phase_error: BaseException | None = None
+        stage = "export index"
         try:
             self._ensure_export_index()
-            validate_export_weights(self._index)
+            stage = "weight validation"
+            with self._sync_errors(stage):
+                validate_export_weights(self._index)
             if self._requires_full_seed:
                 self._seeded = False
             is_seed = not self._seeded
             if is_seed:
+                stage = "seed publication"
                 self._send_seed()
+                stage = "snapshot allocation/copy"
                 prime_delta_snapshots(self._index, self._snapshots, pin=True)
+                stage = "snapshot synchronization"
                 accelerator.synchronize()
                 self._seeded = True
             else:
+                stage = "delta preparation/publication"
                 self._send_sparse_delta()
         except BaseException as error:
+            # Ray can surface a peer's exception first. Preserve the original
+            # traceback on the rank that actually failed, before cleanup.
+            if not isinstance(error, _PeerUpdateError):
+                logger.exception(
+                    "Sparse update %s failed on rank %s during %s", self.weight_version, dist.get_rank(), stage
+                )
             phase_error = error
         failed, payload_started = self._sync_update_state(phase_error)
         if failed:
@@ -471,6 +492,7 @@ class UpdateWeightFromSparse:
         try:
             self._finish_update()
         except BaseException as error:
+            logger.exception("Sparse update %s failed on rank %s during finish", self.weight_version, dist.get_rank())
             finish_error = error
         failed, _ = self._sync_update_state(finish_error)
         if failed:

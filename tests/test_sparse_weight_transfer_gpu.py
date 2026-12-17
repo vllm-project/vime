@@ -47,7 +47,8 @@ class _PipeEngine:
         self.start_weight_update = SimpleNamespace(remote=lambda: self.call("start"))
         self.update_weights = SimpleNamespace(remote=lambda data: self.call("update", data))
         self.finish_weight_update = SimpleNamespace(remote=lambda weight_version: self.call("finish", weight_version))
-        self.pause_generation = self.flush_cache = self.continue_generation = SimpleNamespace(remote=lambda: None)
+        self.pause_generation = SimpleNamespace(remote=lambda mode: None)
+        self.flush_cache = self.continue_generation = SimpleNamespace(remote=lambda: None)
 
     def call(self, method, payload=None):
         for connection in self.connections:
@@ -135,6 +136,7 @@ def _worker(rank, connections, rendezvous, reconnect):
         update_weight_buffer_size=24,
         update_weight_delta_batch_diff=1,
         update_weight_delta_batch_gather=1,
+        flush_cache_interval=1,
         colocate=False,
         offload_train=reconnect,
         use_critic=reconnect,
@@ -155,7 +157,7 @@ def _worker(rank, connections, rendezvous, reconnect):
     try:
         with (
             patch.object(sparse, "SparseHFExporter", return_value=exporter),
-            patch.object(sparse, "build_export_index", return_value=index),
+            patch.object(sparse, "build_local_export_index", return_value=index),
             patch.object(sparse.ray, "get", lambda refs: refs),
             patch.object(sparse.ray._private.services, "get_node_ip_address", lambda: "127.0.0.1"),
         ):

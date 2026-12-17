@@ -51,8 +51,8 @@ class McoreParamExport:
     dtype: torch.dtype | None = None
 
 
-def build_export_index(iterator) -> list[McoreParamExport]:
-    """Use VIME's global parameter directory; all ranks visit the same rows.
+def build_local_export_index(iterator) -> list[McoreParamExport]:
+    """Probe locally owned rows without entering any collective.
 
     src_rank chooses the PP owner within each TP lane. It is not a global
     unique sender: distinct TP shards and EP experts must all contribute.
@@ -80,27 +80,27 @@ def build_export_index(iterator) -> list[McoreParamExport]:
             replica = mpu.get_data_parallel_rank(with_context_parallel=True)
         sharded = info.attrs.get("tensor_model_parallel", False) and info.attrs.get("parallel_mode") != "duplicated"
         contributes = param is not None and info.src_rank == rank and replica == 0 and (sharded or tp_rank == 0)
-        index.append(
-            McoreParamExport(
-                megatron_name=info.name,
-                param=param,
-                probe=(
-                    SparseHFProbe(iterator.args, iterator.model_name, info, tp_rank, tp_size)
-                    if param is not None
-                    else None
-                ),
-                gather_group=torch.distributed.group.WORLD,
-                contributes=contributes,
-                dtype=info.dtype,
-            )
+        record = McoreParamExport(
+            megatron_name=info.name,
+            param=param,
+            probe=(
+                SparseHFProbe(iterator.args, iterator.model_name, info, tp_rank, tp_size)
+                if param is not None
+                else None
+            ),
+            gather_group=torch.distributed.group.WORLD,
+            contributes=contributes,
+            dtype=info.dtype,
         )
-    _exchange_slot_tables(index)
-    if any(record.slots is None for record in index):
-        raise ValueError("VIME sparse parameter directory contains an unowned row")
+        if param is not None:
+            empty_idx = torch.empty(0, dtype=torch.int64, device=param.device)
+            empty_val = torch.empty(0, dtype=param.dtype, device=param.device)
+            record.slots = mcore_hf_delta_entry(record, empty_idx, empty_val)[0]
+        index.append(record)
     return index
 
 
-def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
+def exchange_slot_tables(index: list[McoreParamExport]) -> None:
     """Exchange native VIME output slots for the shared global parameter rows.
 
     PP placeholders inherit owner shapes/dtypes. The ordered union is identical
@@ -108,18 +108,7 @@ def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
     """
     from vime.utils.distributed_utils import get_gloo_group
 
-    local_rows: list = []
-    for rec in index:
-        if rec.param is None:
-            local_rows.append(None)
-            continue
-        if rec.slots is None:
-            empty_idx = torch.empty(0, dtype=torch.int64, device=rec.param.device)
-            empty_val = torch.empty(0, dtype=rec.param.dtype, device=rec.param.device)
-            slots, *_ = mcore_hf_delta_entry(rec, empty_idx, empty_val)
-            rec.slots = slots
-        local_rows.append((rec.slots, rec.param.dtype))
-
+    local_rows = [(rec.slots, rec.param.dtype) if rec.param is not None else None for rec in index]
     group = get_gloo_group()
     world = torch.distributed.get_world_size(group=group)
     gathered: list = [None] * world
@@ -142,7 +131,9 @@ def _exchange_slot_tables(index: list[McoreParamExport]) -> None:
         if len(dtypes) > 1:
             raise ValueError(f"directory row {k} has inconsistent owner dtypes: {dtypes}")
         rec.dtype = next(iter(dtypes), None)
-        rec.slots = [(n, tuple(shape)) for (n, shape) in union.keys()] if union else None
+        if not union:
+            raise ValueError(f"VIME sparse parameter directory contains an unowned row: {rec.megatron_name}")
+        rec.slots = list(union)
 
 
 def mcore_hf_delta_entry(
@@ -245,21 +236,10 @@ def prime_delta_snapshots(index, snapshots, *, pin=False):
 
 
 def validate_export_weights(index):
-    """Reject NaN on every rank before payloads or snapshot changes.
-
-    NaN is the probe/loader sentinel. Reduce device-side flags once per update,
-    before ranks can enter different payload collectives; a local exception
-    during streaming would strand peers. No per-parameter host synchronization.
-    """
+    """Check local shards once. The updater synchronizes failures before publishing."""
     flags = [torch.isnan(rec.param.detach()).any() for rec in index if rec.param is not None]
-    invalid = (
-        torch.stack(flags).any().to(torch.int32)
-        if flags
-        else torch.zeros((), dtype=torch.int32, device=accelerator.device_name())
-    )
-    torch.distributed.all_reduce(invalid, op=torch.distributed.ReduceOp.MAX)
-    if bool(invalid):
-        raise ValueError("Sparse weight sync cannot export NaN weights; update rejected on all trainer ranks")
+    if flags and torch.stack(flags).any().item():
+        raise ValueError("Sparse weight sync cannot export NaN weights")
 
 
 class _SnapshotRefreshQueue:

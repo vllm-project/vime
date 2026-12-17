@@ -207,84 +207,45 @@ def gather_slot_entries_to_rank0(
     return result
 
 
-class _GatherQueue:
-    """Count-triggered queues preserving collective order on every rank."""
+def iter_gather_batches(entries, batch_size):
+    """Pack by global row order and dtype, including empty rows on every rank."""
+    queues = {}
+    for slots, dtype, counts, indices, values, group in entries:
+        batch = queues.setdefault((group, dtype), [])
+        batch.append((slots, counts, indices, values))
+        if len(batch) >= batch_size:
+            yield _pack_batch(group, dtype, batch)
+    for (group, dtype), batch in queues.items():
+        if batch:
+            yield _pack_batch(group, dtype, batch)
 
-    def __init__(
-        self, batch_size: int, max_round_bytes: int, is_wire_master: bool, consume, workspaces=None, sync_error=None
-    ):
-        self.batch_size = max(int(batch_size), 1)
-        self.max_round_bytes = int(max_round_bytes)
-        self.is_wire_master = is_wire_master
-        self.consume = consume
-        self.workspaces = workspaces if workspaces is not None else {}
-        self.sync_error = sync_error
-        self.queues: dict[tuple[int, str], tuple] = {}
 
-    def put(self, group, slots, dtype_name, counts, indices, values) -> None:
-        key = (id(group), dtype_name)
-        _group, _dtype, entries = self.queues.setdefault(key, (group, dtype_name, []))
-        entries.append((slots, counts, indices, values))
-        if len(entries) >= self.batch_size:
-            self._flush(group, dtype_name, entries)
+def _pack_batch(group, dtype, batch):
+    # Concatenation can fail locally. Finish it before the pre-gather error check.
+    slots = [slot for row in batch for slot in row[0]]
+    counts = torch.cat([row[1] for row in batch])
+    indices = torch.cat([row[2] for row in batch])
+    values = torch.cat([row[3] for row in batch])
+    batch.clear()
+    return group, dtype, slots, counts, indices, values
 
-    def flush_all(self) -> None:
-        for group, dtype_name, entries in self.queues.values():
-            self._flush(group, dtype_name, entries)
 
-    def _flush(self, group, dtype_name, entries) -> None:
-        if not entries:
-            return
-        error = None
-        try:
-            self._gather_and_consume(group, dtype_name, entries)
-        except BaseException as exc:
-            if self.sync_error is None:
-                raise
-            error = exc
-        # Every trainer rank visits the same queue boundaries, including empty
-        # payloads and replicated rows. Do not enter the next gather until the
-        # wire master's validation/publication outcome is known to every rank.
-        if self.sync_error is not None:
-            self.sync_error(error)
+def gather_and_consume(batch, max_round_bytes, workspaces, consume):
+    group, dtype, slots, counts, indices, values = batch
+    if group is None:
+        if dist.get_rank() == 0:
+            offset = 0
+            for (name, shape), count in zip(slots, counts.tolist(), strict=True):
+                consume(name, dtype, tuple(shape), indices[offset : offset + count], values[offset : offset + count])
+                offset += count
+        return
 
-    def _gather_and_consume(self, group, dtype_name, entries) -> None:
-        batch = list(entries)
-        entries.clear()
-        if group is None:
-            if self.is_wire_master:
-                for slots, counts, indices, values in batch:
-                    offset = 0
-                    for (name, shape), count in zip(slots, counts.tolist(), strict=True):
-                        self.consume(
-                            name,
-                            dtype_name,
-                            tuple(shape),
-                            indices[offset : offset + count],
-                            values[offset : offset + count],
-                        )
-                        offset += count
-            return
-
-        counts = torch.cat([entry[1] for entry in batch])
-        indices = torch.cat([entry[2] for entry in batch])
-        values = torch.cat([entry[3] for entry in batch])
-        workspace_key = (id(group), dtype_name)
-        workspace = self.workspaces.get(workspace_key)
-        if workspace is None:
-            workspace = self.workspaces[workspace_key] = GatherWorkspace()
-        gathered = gather_slot_entries_to_rank0(
-            indices,
-            values,
-            counts,
-            group=group,
-            max_round_bytes=self.max_round_bytes,
-            workspace=workspace,
-        )
-        if self.is_wire_master and gathered is not None:
-            gathered_index = 0
-            for slots, _counts, _indices, _values in batch:
-                for name, shape in slots:
-                    merged_indices, merged_values = gathered[gathered_index]
-                    gathered_index += 1
-                    self.consume(name, dtype_name, tuple(shape), merged_indices, merged_values)
+    key = (id(group), dtype)
+    if key not in workspaces:
+        workspaces[key] = GatherWorkspace()
+    gathered = gather_slot_entries_to_rank0(
+        indices, values, counts, group=group, max_round_bytes=max_round_bytes, workspace=workspaces[key]
+    )
+    if gathered is not None:
+        for (name, shape), (positions, payload) in zip(slots, gathered, strict=True):
+            consume(name, dtype, tuple(shape), positions, payload)
