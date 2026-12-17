@@ -203,5 +203,3 @@ _examples_synced/
 runtime/config/runtime_config.json
 runtime/config/runtime_config.json.lock
 
-# Editor/agent scratch copies
-*.bak.*

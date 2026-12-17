@@ -198,7 +198,7 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             # the draft E2E jobs need them, pinned to requirements.txt.
             *(
                 [
-                    """python3 -c "import importlib.util as u; assert u.find_spec('speculators') and u.find_spec('hs_connectors')" 2>/dev/null"""
+                    """python3 -c "import importlib.metadata as m, importlib.util as u, sys; sys.exit(0 if u.find_spec('speculators') and u.find_spec('hs_connectors') and m.version('speculators') == '0.9.0' and m.version('hs-connectors') == '0.9.0' else 1)" 2>/dev/null"""
                     " || pip install --no-deps --break-system-packages 'speculators==0.9.0' 'hs-connectors==0.9.0'"
                     " || pip install --no-deps 'speculators==0.9.0' 'hs-connectors==0.9.0'"
                 ]

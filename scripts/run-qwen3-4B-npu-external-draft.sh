@@ -6,7 +6,8 @@
 #   DRAFT_ALGORITHM=eagle3 bash scripts/run-qwen3-4B-npu-external-draft.sh
 #
 # DSpark and EAGLE3 keep separate default Ray ports/temp dirs and checkpoint
-# paths so both variants can run side by side on one host.
+# paths; running both on one host additionally needs distinct
+# ASCEND_RT_VISIBLE_DEVICES and HCCL_*_SOCKET_PORT_RANGE settings.
 
 set -ex
 
