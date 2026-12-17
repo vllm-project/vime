@@ -340,15 +340,13 @@ def validate_external_draft_args(args: Namespace) -> None:
         raise ValueError("The external Draft MVP does not yet support MoE routing replay during feature capture")
     if str(getattr(args, "update_weight_mode", "full")) != "full":
         raise ValueError("External Draft publication requires --update-weight-mode=full")
-    # Config validation runs on CPU-only hosts (and during --help), so it must
-    # not select an accelerator.  Both collective backends are accepted here;
-    # the accelerator-specific check happens where the backend is live.
-    _supported = ("nccl", "hccl")
+    # External publication reuses the existing full/NCCL transport path.  On
+    # Ascend the accelerator maps that transport to HCCL; the CLI and the weight
+    # update factory only accept "nccl", so keep this check consistent with them.
     _have = str(getattr(args, "update_weight_transport", "nccl"))
-    if _have not in _supported:
+    if _have != "nccl":
         raise ValueError(
-            "External Draft publication requires --update-weight-transport to be "
-            f"one of {_supported}, got {_have!r}"
+            "External Draft publication requires --update-weight-transport to be " f"'nccl', got {_have!r}"
         )
     if int(getattr(args, "pipeline_model_parallel_size", 1) or 1) != 1:
         raise ValueError("The external Draft MVP currently requires pipeline model parallel size 1")

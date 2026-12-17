@@ -933,6 +933,13 @@ class ExternalDraftTrainer:
         expected_round = int(getattr(self.args, "start_rollout_id", 0) or 0) - 1
         path = select_draft_checkpoint(checkpoint_path, expected_round)
         if path is None:
+            if expected_round >= 0 and not bool(getattr(self.args, "draft_allow_missing_checkpoint", False)):
+                raise RuntimeError(
+                    f"The Actor resumes at rollout {expected_round + 1} but no external Draft "
+                    f"checkpoint was found under {checkpoint_path!r}. Point --draft-checkpoint-path "
+                    "at the joint Draft checkpoint, or pass --draft-allow-missing-checkpoint to "
+                    "start the Draft from its initial weights."
+                )
             return
         state = torch.load(path, map_location=self.device)
         saved_fingerprint = state.get("architecture_fingerprint")

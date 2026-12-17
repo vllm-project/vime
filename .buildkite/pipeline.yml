@@ -266,6 +266,7 @@ steps:
             tests/speculative_training/test_draft_group.py \
             tests/speculative_training/test_weight_source_metadata.py \
             tests/speculative_training/test_precision.py \
+            tests/test_draft_stage_metrics.py \
             tests/speculative_training/test_dspark_checkpoint_geometry.py; do
             python -m pytest "$$test_file"
           done
