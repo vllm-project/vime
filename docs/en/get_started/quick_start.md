@@ -18,6 +18,7 @@ New builds use the same CUDA 13 image for Hopper and Blackwell. On supported dat
 GPU CI primarily covers H100/H200. Check each recipe's hardware and parallelism requirements before running it on other platforms.
 
 For AMD, see the [AMD tutorial](../platform_support/amd_tutorial.md).
+For Enflame GCU, see the [GCU tutorial](../platform_support/gcu_tutorial.md).
 
 ### Pull and Start Docker Container
 
