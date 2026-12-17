@@ -17,6 +17,7 @@ device, so nothing here may require one.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from collections.abc import Mapping
 from typing import Any
@@ -45,3 +46,11 @@ def current():
     if qualname is None:
         return sys.modules[__name__]
     return importlib.import_module(qualname)
+
+
+def run_vllm_server(kwargs, env):
+    os.environ.update(env)
+
+    from vime.backends.vllm_utils.vllm_engine import _run_vllm_server
+
+    _run_vllm_server(kwargs, env)

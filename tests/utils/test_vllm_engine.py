@@ -654,6 +654,32 @@ def test_launch_server_process_drops_trainer_allocator_config(vllm_args, monkeyp
 
 
 @pytest.mark.unit
+def test_launch_server_process_exports_child_env_during_spawn(vllm_args, monkeypatch):
+    child_env = {"ASCEND_RT_VISIBLE_DEVICES": "12,13,14,15"}
+    observed = {}
+    process = SimpleNamespace(start=lambda: None)
+    monkeypatch.setattr(mod.multiprocessing, "set_start_method", lambda *args, **kwargs: None)
+
+    def fake_process(*, target, args):
+        observed.update(
+            target=target,
+            env=args[1],
+            visible=os.environ.get("ASCEND_RT_VISIBLE_DEVICES"),
+        )
+        return process
+
+    monkeypatch.setattr(mod.multiprocessing, "Process", fake_process)
+    monkeypatch.setattr(mod, "_build_subprocess_env", lambda _: dict(child_env))
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "8,9,10,11,12,13,14,15")
+    mod.launch_server_process({"_args": vllm_args, "_visible_devices": "12,13,14,15", "node_rank": 1})
+
+    assert observed["target"] is mod.device_env.run_vllm_server
+    assert observed["env"] == child_env
+    assert observed["visible"] == "12,13,14,15"
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "8,9,10,11,12,13,14,15"
+
+
+@pytest.mark.unit
 def test_build_vllm_subprocess_env_sets_batch_invariant_when_deterministic(vllm_args, monkeypatch):
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     vllm_args.vllm_enable_deterministic_inference = True
