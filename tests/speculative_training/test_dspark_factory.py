@@ -254,3 +254,19 @@ def test_dspark_factory_rebuilds_target_owned_tensors_from_the_verifier(monkeypa
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+@pytest.mark.unit
+def test_dspark_factory_treats_missing_checkpoint_lm_head_as_shared(monkeypatch):
+    model, _, _ = _install_fake_speculators(
+        monkeypatch,
+        loading_info={
+            "missing_keys": ["lm_head.weight"],
+            "mismatched_keys": [],
+        },
+    )
+
+    speculators_dspark.build_model(_args(), torch.device("cpu"))
+
+    assert model._vime_draft_has_own_lm_head is False
+    assert model._vime_draft_lm_head_digest is None

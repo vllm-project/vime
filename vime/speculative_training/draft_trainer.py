@@ -22,9 +22,9 @@ from vime.utils.misc import load_function
 
 from .backends import get_algorithm
 from .backends.dspark import sync_speculator_lm_heads
-from .lm_head_ownership import should_share_target_lm_head, tensor_digest
 from .config import load_draft_checkpoint_config
 from .feature_schema import DraftFeatureSample, VersionedFeatureQueue
+from .lm_head_ownership import should_share_target_lm_head, tensor_digest
 
 logger = logging.getLogger(__name__)
 
@@ -301,7 +301,7 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
     """Pick the Draft checkpoint that belongs to the Actor's committed round.
 
     The Actor and the Draft save on independent schedules, and a crash between
-    their two saves leaves ``draft_latest.pt`` one round behind the Actor. The
+    their two saves leaves ``draft_latest.pt`` one round ahead of the Actor. The
     round-numbered copies survive that window, so the matching one is required
     when the Actor restored at a known round: falling back to
     ``draft_latest.pt`` would pair the Actor with a Draft from another round.

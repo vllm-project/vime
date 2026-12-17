@@ -5,8 +5,8 @@ from copy import deepcopy
 import torch
 
 from ..config import load_draft_checkpoint_config
+from ..lm_head_ownership import capture_load_time_lm_head, checkpoint_has_lm_head
 from .precision import promote_trainable_to_fp32
-from ..lm_head_ownership import capture_load_time_lm_head
 
 _TARGET_OWNED_PREFIXES = (
     "embed_tokens.",
@@ -113,7 +113,7 @@ def _load_model(model_type, args, config):
             "DSpark checkpoint is incomplete or incompatible with its config: "
             f"missing={missing}, mismatched={mismatched}"
         )
-    return model
+    return model, loading_info
 
 
 def build_model(args, device: torch.device) -> torch.nn.Module:
@@ -131,7 +131,7 @@ def build_model(args, device: torch.device) -> torch.nn.Module:
     if verifier is not None and target_path:
         verifier.name_or_path = str(target_path)
 
-    model = _load_model(model_type, args, config)
+    model, loading_info = _load_model(model_type, args, config)
     expected_layers = tuple(int(value) for value in args.draft_feature_layer_ids)
     if tuple(int(value) for value in model.target_layer_ids) != expected_layers:
         raise ValueError("Loaded DSpark model uses different Target feature layers")
@@ -143,7 +143,10 @@ def build_model(args, device: torch.device) -> torch.nn.Module:
     # produced by VIME - leaves ``embed_tokens`` and ``verifier_lm_head`` at their
     # zero-initialized values. Rebuild them from the Target before the norm is
     # replaced; afterwards load_verifier_weights cannot address ``verifier_norm``.
-    capture_load_time_lm_head(model)
+    checkpoint_head = checkpoint_has_lm_head(args.draft_model_path)
+    if checkpoint_head is None:
+        checkpoint_head = "lm_head.weight" not in set(loading_info.get("missing_keys", []))
+    capture_load_time_lm_head(model, has_own_lm_head=checkpoint_head)
     model.load_verifier_weights()
 
     # VIME captures the already-normalized tensor entering the Target LM head.
