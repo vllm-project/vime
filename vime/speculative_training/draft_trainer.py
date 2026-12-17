@@ -323,6 +323,18 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
     return latest if latest.is_file() else None
 
 
+def resolve_expected_draft_round(args: Namespace, restored_rollout_id: int | None) -> int:
+    """Round whose Draft checkpoint belongs to the Actor's committed round.
+
+    The Actor passes the round it actually restored from; ``args.start_rollout_id``
+    is only assigned after the Actor has initialized, so it stays as a fallback
+    for callers that construct the trainer on their own.
+    """
+    if restored_rollout_id is not None:
+        return int(restored_rollout_id)
+    return int(getattr(args, "start_rollout_id", 0) or 0) - 1
+
+
 def _atomic_torch_save(state: dict, path: Path) -> None:
     temporary = path.with_name(f".{path.name}.tmp")
     torch.save(state, temporary)
@@ -336,8 +348,10 @@ class ExternalDraftTrainer:
         *,
         distributed: bool = True,
         device: Any | None = None,
+        restored_rollout_id: int | None = None,
     ) -> None:
         self.args = args
+        self.restored_rollout_id = restored_rollout_id
         self.algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
         # The caller may inject a device (CPU tests do); otherwise ask the
         # selected accelerator.  Nothing here branches on the vendor.
@@ -930,7 +944,7 @@ class ExternalDraftTrainer:
             return
         # The Actor restores at its committed round; ask for the Draft version
         # saved in that round rather than whatever happens to be newest.
-        expected_round = int(getattr(self.args, "start_rollout_id", 0) or 0) - 1
+        expected_round = resolve_expected_draft_round(self.args, getattr(self, "restored_rollout_id", None))
         path = select_draft_checkpoint(checkpoint_path, expected_round)
         if path is None:
             if expected_round >= 0 and not bool(getattr(self.args, "draft_allow_missing_checkpoint", False)):

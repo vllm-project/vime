@@ -178,7 +178,11 @@ class MegatronTrainRayActor(TrainRayActor):
             from vime.speculative_training.draft_trainer import ExternalDraftTrainer
 
             logger.info("Initializing external Draft trainer on Actor rank 0 device")
-            self.external_draft_trainer = ExternalDraftTrainer(self.args, distributed=False)
+            self.external_draft_trainer = ExternalDraftTrainer(
+                self.args,
+                distributed=False,
+                restored_rollout_id=loaded_rollout_id,
+            )
 
         self.rollout_data_postprocess = None
         if self.args.rollout_data_postprocess_path is not None:

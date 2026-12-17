@@ -16,6 +16,7 @@ from vime.speculative_training.draft_trainer import (
     _architecture_fingerprint,
     _load_target_embedding,
     draft_checkpoint_for_round,
+    resolve_expected_draft_round,
     select_draft_checkpoint,
 )
 
@@ -1008,3 +1009,33 @@ def test_legacy_checkpoint_rebuilds_shared_head_ownership_from_load_time_heads(t
     assert resumed.target_lm_head_shared is True
     snapshot = resumed.prepare_publish_snapshot()
     assert "lm_head.weight" not in {name for name, _ in snapshot["named_tensors"]}
+
+@pytest.mark.unit
+def test_expected_draft_round_prefers_the_actors_restored_round():
+    args = Namespace(start_rollout_id=None)
+    assert resolve_expected_draft_round(args, 10) == 10
+    assert resolve_expected_draft_round(Namespace(start_rollout_id=11), None) == 10
+    assert resolve_expected_draft_round(args, None) == -1
+
+
+@pytest.mark.unit
+def test_resumed_draft_loads_the_actors_round_when_a_newer_one_exists(tmp_path):
+    draft_checkpoint_for_round(tmp_path, 10).write_bytes(b"")
+    draft_checkpoint_for_round(tmp_path, 11).write_bytes(b"")
+    (tmp_path / "draft_latest.pt").write_bytes(b"")
+
+    assert select_draft_checkpoint(tmp_path, 10) == draft_checkpoint_for_round(tmp_path, 10)
+
+
+@pytest.mark.unit
+def test_resumed_draft_rejects_a_checkpoint_from_a_newer_round(tmp_path):
+    draft_checkpoint_for_round(tmp_path, 11).write_bytes(b"")
+
+    with pytest.raises(RuntimeError, match="round 10"):
+        select_draft_checkpoint(tmp_path, 10)
+
+
+@pytest.mark.unit
+def test_fresh_training_has_no_expected_draft_round(tmp_path):
+    assert resolve_expected_draft_round(Namespace(start_rollout_id=None), None) == -1
+    assert select_draft_checkpoint(tmp_path, -1) is None
