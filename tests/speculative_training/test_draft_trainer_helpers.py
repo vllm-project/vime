@@ -11,6 +11,7 @@ from safetensors.torch import load_file, save_file
 # import it the same way pytest collects it.
 from test_draft_group import DraftTrainingLoop, ExternalDraftTrainGroup, _Actor  # noqa: E402
 
+from vime.speculative_training.lm_head_ownership import capture_load_time_lm_head, tensor_digest
 from vime.speculative_training.draft_trainer import (
     ExternalDraftTrainer,
     _architecture_fingerprint,
@@ -1039,3 +1040,114 @@ def test_resumed_draft_rejects_a_checkpoint_from_a_newer_round(tmp_path):
 def test_fresh_training_has_no_expected_draft_round(tmp_path):
     assert resolve_expected_draft_round(Namespace(start_rollout_id=None), None) == -1
     assert select_draft_checkpoint(tmp_path, -1) is None
+
+@pytest.mark.unit
+def test_load_time_head_digest_survives_the_verifier_overwrite():
+    model = _DsparkHeadDraft()
+    original = model.lm_head.weight.detach().clone()
+    capture_load_time_lm_head(model)
+    assert model._vime_draft_lm_head_digest == tensor_digest(original)
+    assert model._vime_draft_has_own_lm_head is True
+    with torch.no_grad():
+        model.lm_head.weight.copy_(torch.zeros_like(model.lm_head.weight))
+    assert model._vime_draft_lm_head_digest == tensor_digest(original)
+
+
+@pytest.mark.unit
+def test_ownership_uses_the_load_time_head_after_the_factory_overwrite(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    target_head = torch.zeros(4, 3)
+    model = _DsparkHeadDraft()
+    with torch.no_grad():
+        model.lm_head.weight.copy_(target_head)
+    model._vime_draft_lm_head_digest = tensor_digest(torch.ones(4, 3))
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=None)
+
+    trainer.sync_target_lm_head(target_head, "9")
+
+    assert trainer.target_lm_head_shared is False
+    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
+    assert "lm_head.weight" in names
+
+
+@pytest.mark.unit
+def test_ownership_is_shared_when_the_load_time_head_equals_the_target(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    target_head = torch.zeros(4, 3)
+    model = _DsparkHeadDraft()
+    model._vime_draft_lm_head_digest = tensor_digest(target_head)
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=None)
+
+    trainer.sync_target_lm_head(target_head, "9")
+
+    assert trainer.target_lm_head_shared is True
+    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
+    assert "lm_head.weight" not in names
+
+
+@pytest.mark.unit
+def test_explicit_independent_ownership_publishes_an_equal_head(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    target_head = torch.zeros(4, 3)
+    model = _DsparkHeadDraft()
+    with torch.no_grad():
+        model.lm_head.weight.copy_(target_head)
+    model._vime_draft_lm_head_digest = tensor_digest(target_head)
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=False)
+
+    trainer.sync_target_lm_head(target_head, "9")
+
+    assert trainer.target_lm_head_shared is False
+    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
+    assert "lm_head.weight" in names
+
+
+@pytest.mark.unit
+def test_reduced_vocab_head_is_published(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    target_head = torch.zeros(4, 3)
+    model = _DsparkHeadDraft()
+    model._vime_draft_lm_head_digest = tensor_digest(target_head)
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=None)
+    trainer.draft_to_target_rows = torch.arange(4)
+
+    trainer.sync_target_lm_head(target_head, "9")
+
+    assert trainer.target_lm_head_shared is False
+    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
+    assert "lm_head.weight" in names
+
+
+@pytest.mark.unit
+def test_independent_head_publishes_the_latest_target_version(monkeypatch):
+    import vime.speculative_training.draft_trainer as module
+
+    def _sync(raw_model, target_weight, rows, *, heads=()):
+        for head in heads:
+            getattr(raw_model, head).weight.copy_(target_weight)
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", _sync)
+    target_v1 = torch.zeros(4, 3)
+    target_v2 = torch.full((4, 3), 2.0)
+    model = _DsparkHeadDraft()
+    model._vime_draft_lm_head_digest = tensor_digest(torch.ones(4, 3))
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=False)
+
+    trainer.sync_target_lm_head(target_v1, "1")
+    trainer.sync_target_lm_head(target_v2, "2")
+
+    snapshot = dict(trainer.prepare_publish_snapshot()["named_tensors"])
+    assert torch.equal(snapshot["lm_head.weight"], target_v2.to(torch.bfloat16))

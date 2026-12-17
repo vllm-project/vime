@@ -6,6 +6,7 @@ import torch
 
 from ..config import load_draft_checkpoint_config
 from .precision import promote_trainable_to_fp32
+from ..lm_head_ownership import capture_load_time_lm_head
 
 _TARGET_OWNED_PREFIXES = (
     "embed_tokens.",
@@ -142,6 +143,7 @@ def build_model(args, device: torch.device) -> torch.nn.Module:
     # produced by VIME - leaves ``embed_tokens`` and ``verifier_lm_head`` at their
     # zero-initialized values. Rebuild them from the Target before the norm is
     # replaced; afterwards load_verifier_weights cannot address ``verifier_norm``.
+    capture_load_time_lm_head(model)
     model.load_verifier_weights()
 
     # VIME captures the already-normalized tensor entering the Target LM head.

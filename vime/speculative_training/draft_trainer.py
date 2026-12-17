@@ -22,6 +22,7 @@ from vime.utils.misc import load_function
 
 from .backends import get_algorithm
 from .backends.dspark import sync_speculator_lm_heads
+from .lm_head_ownership import should_share_target_lm_head, tensor_digest
 from .config import load_draft_checkpoint_config
 from .feature_schema import DraftFeatureSample, VersionedFeatureQueue
 
@@ -486,22 +487,28 @@ class ExternalDraftTrainer:
     def _record_target_lm_head_sharing(self, target_lm_head_weight: torch.Tensor) -> None:
         """Record whether the serving draft aliases the Target LM head.
 
-        vLLM gives the draft the Target's ``lm_head`` when the two are identical
-        at load time.  Run this comparison before the sync overwrites the
-        draft's own copy: if they match, the engine no longer owns a separate
-        head, and publishing the synced copy back would revert the Target head
-        to the previous Target version.
+        vLLM gives the draft the Target's ``lm_head`` when the draft declares no
+        head of its own, or when its load-time head equals the Target's.  The
+        load-time head is captured by the Speculators factory before
+        ``load_verifier_weights()`` replaces it with the verifier copy.  Only
+        when the engine aliases the head is publishing the synced copy unsafe:
+        it would revert the Target head to the previous Target version.
         """
         raw = _unwrap_model(self.model)
         current = getattr(getattr(raw, "lm_head", None), "weight", None)
-        self.target_lm_head_shared = bool(
-            self.draft_to_target_rows is None
-            and torch.is_tensor(current)
-            and current.shape == target_lm_head_weight.shape
-            and torch.equal(
-                current.detach().to(device="cpu", dtype=target_lm_head_weight.dtype),
-                target_lm_head_weight.detach().to(device="cpu"),
-            )
+        digest = getattr(raw, "_vime_draft_lm_head_digest", None)
+        has_own = getattr(raw, "_vime_draft_has_own_lm_head", None)
+        if digest is None:
+            # Trainers built without the Speculators factories (unit tests,
+            # older Draft models) fall back to the in-memory head.
+            digest = tensor_digest(current) if torch.is_tensor(current) else None
+        if has_own is None:
+            has_own = torch.is_tensor(current)
+        self.target_lm_head_shared = should_share_target_lm_head(
+            has_own_lm_head=bool(has_own),
+            draft_digest=digest,
+            target_digest=tensor_digest(target_lm_head_weight),
+            reduced_vocab=self.draft_to_target_rows is not None,
         )
 
     def _resolve_target_lm_head_sharing_from_checkpoint(self) -> None:
@@ -964,10 +971,25 @@ class ExternalDraftTrainer:
             )
         saved_shared = state.get("target_lm_head_shared")
         if saved_shared is not None:
-            # Decide before restoring the model weights: a resumed Draft head
-            # was already synced to the Target, so comparing it again would
-            # misclassify an independent head as shared.
-            self.target_lm_head_shared = bool(saved_shared)
+            # An explicit saved ownership wins; only flag configurations that
+            # the current serving layout cannot honour.
+            shared = bool(saved_shared)
+            raw = _unwrap_model(self.model)
+            has_own = getattr(raw, "_vime_draft_has_own_lm_head", None)
+            if self.draft_to_target_rows is not None and shared:
+                logger.warning(
+                    "The saved Draft checkpoint records a shared Target LM Head, but the "
+                    "current reduced-vocabulary configuration keeps the Draft head separate; "
+                    "publishing the Draft head."
+                )
+                shared = False
+            elif has_own is False and not shared:
+                logger.warning(
+                    "The saved Draft checkpoint records an independent Target LM Head, but the "
+                    "Draft model has no head of its own; treating it as shared."
+                )
+                shared = True
+            self.target_lm_head_shared = shared
         elif getattr(self, "target_lm_head_shared", None) is None:
             # Checkpoints written before the ownership flag was persisted still
             # need a decision before their first publication, which can precede

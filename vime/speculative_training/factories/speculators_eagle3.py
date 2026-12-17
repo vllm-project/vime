@@ -11,6 +11,7 @@ from transformers import LlamaConfig
 
 from ..config import load_draft_checkpoint_config
 from .precision import promote_trainable_to_fp32
+from ..lm_head_ownership import capture_load_time_lm_head
 
 # vLLM Eagle3LlamaForCausalLM checkpoints name the single draft decoder
 # layer "midlayer.*" while Speculators (and vLLM after its own load-time
@@ -165,6 +166,7 @@ def build_model(args: Any, device: torch.device) -> torch.nn.Module:
             t2d.to(torch.bool) if torch.is_tensor(t2d) else t2d,
             d2t.to(torch.long) if torch.is_tensor(d2t) else d2t,
         )
+    capture_load_time_lm_head(model)
     model.load_verifier_weights()
     # VIME collects the already-normalized tensor that feeds the Target LM
     # head, so the Speculators verifier norm must be an identity.
