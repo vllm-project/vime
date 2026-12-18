@@ -68,8 +68,23 @@ def launch_server_process(server_args_dict: dict):
         p = launch_server_subprocess(executable, kwargs, environ=env)
     else:
         multiprocessing.set_start_method("spawn", force=True)
-        p = multiprocessing.Process(target=_run_vllm_server, args=(kwargs, env))
-        p.start()
+        previous_env = os.environ.copy()
+        to_update = {key: value for key, value in env.items() if os.environ.get(key) != value}
+        to_delete = [key for key in os.environ if key not in env]
+        try:
+            for key in to_delete:
+                del os.environ[key]
+            os.environ.update(to_update)
+            p = multiprocessing.Process(target=device_env.run_vllm_server, args=(kwargs, env))
+            p.start()
+        finally:
+            for key in to_update:
+                if key in previous_env:
+                    os.environ[key] = previous_env[key]
+                else:
+                    del os.environ[key]
+            for key in to_delete:
+                os.environ[key] = previous_env[key]
 
     if server_args_dict.get("node_rank", 0) != 0:
         return p

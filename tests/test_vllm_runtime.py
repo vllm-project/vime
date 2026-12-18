@@ -1,3 +1,4 @@
+import builtins
 import io
 import json
 import multiprocessing
@@ -170,6 +171,31 @@ def test_runtime_entrypoint_constructs_server_args_in_serving_process(monkeypatc
     assert args == server_args
     assert environ == dict(os.environ)
     assert engine._run_vllm_server.call_args.kwargs == {"config_keys": []}
+
+
+def test_server_launcher_applies_env_before_importing_engine(monkeypatch):
+    from vime.utils import device_env
+
+    calls = []
+    engine = ModuleType("vime.backends.vllm_utils.vllm_engine")
+    engine._run_vllm_server = lambda kwargs, env: calls.append((dict(os.environ), kwargs, env))
+    monkeypatch.setitem(sys.modules, "vime.backends.vllm_utils.vllm_engine", engine)
+    original_import = builtins.__import__
+
+    def checking_import(name, *args, **kwargs):
+        if name == "vime.backends.vllm_utils.vllm_engine":
+            assert os.environ.get("ASCEND_RT_VISIBLE_DEVICES") == "4,5"
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", checking_import)
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3,4,5")
+    kwargs = {"model": "/checkpoint", "port": 15000}
+    env = {"ASCEND_RT_VISIBLE_DEVICES": "4,5"}
+
+    device_env.run_vllm_server(kwargs, env)
+
+    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] == "4,5"
+    assert calls == [(dict(os.environ), kwargs, env)]
 
 
 def test_isolated_runtime_reconstructs_typed_config_with_serving_parser(monkeypatch):
