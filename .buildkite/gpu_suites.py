@@ -29,6 +29,7 @@ HF_HOME = "/root/.cache/huggingface"
 # (test_file, num_gpus, extra_args, env overrides)
 SUITES = {
     "short": [
+        ("test_cuda_environment_short.py", 1, "", {}),  # Temporary PR #645 runtime checks.
         ("test_qwen3.5_0.8B_gsm8k_short.py", 4, "", {}),
         ("test_qwen2.5_0.5B_fully_async_short.py", 4, "", {}),
     ],
