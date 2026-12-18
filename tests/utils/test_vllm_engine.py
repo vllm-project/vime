@@ -1415,7 +1415,7 @@ def test_check_weights_worker_rank_skips_http(vllm_engine, monkeypatch, action):
 
 
 @pytest.mark.unit
-def test_weight_checker_uses_native_checksums(vllm_engine, monkeypatch):
+def test_weight_checker_uses_native_checksum_reset_and_compare(vllm_engine, monkeypatch):
     rank = "dp0:pp0:pcp0:tp0"
     name = f"{rank}:model.weight"
     monkeypatch.setattr(mod, "get_server_info", lambda *args, **kwargs: {})
@@ -1424,7 +1424,7 @@ def test_weight_checker_uses_native_checksums(vllm_engine, monkeypatch):
         side_effect=[
             _MockResponse(json_data={"checksums": {name: "a" * 64}}),
             _MockResponse(json_data={"status": "reset"}),
-            _MockResponse(json_data={"checksums": {name: "a" * 64}}),
+            _MockResponse(json_data={"match": True, "mismatches": []}),
         ]
     )
     monkeypatch.setattr(mod.requests, "post", post)
@@ -1434,11 +1434,11 @@ def test_weight_checker_uses_native_checksums(vllm_engine, monkeypatch):
     baseline = vllm_engine.check_weights("checksum", expected_ranks=ranks)
     assert baseline == {name: "a" * 64}
     assert vllm_engine.check_weights("reset") is None
-    assert vllm_engine.check_weights("compare", expected_ranks=ranks, baseline=baseline) is None
+    assert vllm_engine.check_weights("compare", baseline=baseline) is None
     assert [request.kwargs["json"] for request in post.call_args_list] == [
         {"action": "checksum"},
         {"action": "reset"},
-        {"action": "checksum"},
+        {"action": "compare", "baseline": {name: "a" * 64}},
     ]
 
 

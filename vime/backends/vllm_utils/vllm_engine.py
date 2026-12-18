@@ -473,17 +473,26 @@ class VLLMEngine(RayActor):
             if not isinstance(response, dict) or response.get("status") != "reset":
                 raise ValueError(f"invalid weight checker reset response {response!r}")
             return None
-        if action == "compare" and baseline is None:
-            raise ValueError("Weight checker compare requires a baseline")
-        if expected_ranks is None:
-            raise ValueError("Weight checker requires the expected ranks")
-        response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
-        current = validate_checksums(response, expected_ranks)
         if action == "checksum":
-            return current
+            if expected_ranks is None:
+                raise ValueError("Weight checker requires the expected ranks")
+            response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
+            return validate_checksums(response, expected_ranks)
 
-        assert baseline is not None
-        mismatches = sorted(key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key))
+        if not baseline:
+            raise ValueError("Weight checker compare requires a baseline")
+        response = self._make_request("weight_checker", {"action": "compare", "baseline": baseline}, timeout=timeout)
+        if not isinstance(response, dict):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
+        matched = response.get("match")
+        mismatches = response.get("mismatches")
+        if (
+            not isinstance(matched, bool)
+            or not isinstance(mismatches, list)
+            or not all(isinstance(key, str) and key for key in mismatches)
+            or matched == bool(mismatches)
+        ):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
         if mismatches:
             raise ValueError(f"mismatches={mismatches}")
         return None

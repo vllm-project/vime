@@ -21,6 +21,11 @@ pytestmark = pytest.mark.unit
 KEY = "dp0:pp0:pcp0:tp0:model.weight"
 
 
+def compare_response(current, baseline):
+    mismatches = sorted(key for key in current.keys() | baseline.keys() if current.get(key) != baseline.get(key))
+    return {"match": not mismatches, "mismatches": mismatches}
+
+
 class Reply:
     def __init__(self, value=None, error=None, ready=True):
         self.value = value
@@ -62,18 +67,20 @@ class Engine:
             assert self.paused
             value = copy.deepcopy(self.info)
         else:
-            self.client._make_request = lambda endpoint, payload, *, timeout: self.weight_checker_response(
-                action, payload["action"]
-            )
+            self.client._make_request = self.weight_checker_response
             try:
                 value = self.client.check_weights(action, **kwargs)
             except Exception as error:
                 return Reply(error=error)
         return Reply(value)
 
-    def weight_checker_response(self, phase, action):
-        if phase in self.responses:
-            return self.responses[phase]
+    def weight_checker_response(self, endpoint, payload, *, timeout):
+        assert endpoint == "weight_checker"
+        action = payload["action"]
+        if action in self.responses:
+            return self.responses[action]
+        if action == "compare":
+            return compare_response(self.values, payload["baseline"])
         if action == "reset":
             self.values = {key: "0" * 64 for key in self.values}
             return {"status": "reset"}
@@ -196,15 +203,20 @@ def test_missing_baseline_result_stops_before_reset(manager):
         None,
         [],
         {},
-        {"checksums": []},
-        {"checksums": {}},
+        {"match": True},
+        {"mismatches": []},
+        {"match": 1, "mismatches": []},
+        {"match": True, "mismatches": {}},
+        {"match": True, "mismatches": [KEY]},
+        {"match": False, "mismatches": []},
+        {"match": False, "mismatches": [None]},
     ],
 )
 def test_malformed_compare_never_enters_ready(manager, response):
     manager.prepare_weight_check()
     restore(manager)
     manager.engines[1].responses["compare"] = response
-    with pytest.raises(RuntimeError, match="actor1.*checksum response"):
+    with pytest.raises(RuntimeError, match="actor1.*compare response"):
         manager.finish_weight_check()
     assert manager._weight_check_state == "failed"
     assert not any(action == "resume" for _, action in manager.events)
@@ -218,7 +230,7 @@ def test_missing_rank_after_update_keeps_generation_paused(manager):
     manager.prepare_weight_check()
     restore(manager)
 
-    with pytest.raises(RuntimeError, match=rf"actor1.*missing=.*{missing_rank}"):
+    with pytest.raises(RuntimeError, match=rf"actor1.*mismatches=.*{missing_rank}"):
         manager.finish_weight_check()
 
     assert manager.producer.paused
@@ -435,6 +447,8 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt):
             elif payload["action"] == "checksum":
                 assert payload == {"action": "checksum"}
                 body = {"checksums": checksums()}
+            elif payload["action"] == "compare":
+                body = compare_response(checksums(), payload["baseline"])
             elif payload["action"] == "reset":
                 with torch.no_grad():
                     model.weight.zero_()

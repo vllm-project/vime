@@ -120,9 +120,9 @@ vime 支持将训练部分和推理部分分开进行调试，从而实现：
 
 在训练启动参数中加入 `--check-weight-update-equal`，检查新建 serving 引擎的首次权重同步。训练与推理初始化应对应同一份逻辑 checkpoint。检查会暂停接收更新的引擎，保存 target model 参数的 SHA-256 摘要，并通过 vLLM 的 `/weight_checker` 将参数清零。首次完整权重同步结束后，每个引擎分别与自己的基线比较，全部通过后恢复 rollout。
 
-推理 worker 使用 vLLM 的摘要函数对参数字节计算哈希，VIME 保存基线并在供权后逐项比较摘要。错误包含引擎 endpoint，以及形如 `dp0:pp0:pcp0:tp0:<tensor_name>` 的参数 key。检查覆盖实际接收权重更新的第一个模型。冻结的 reference 和 reward 模型保留原有权重。如果某个参数在基线中已经全零，清零不会改变其字节内容，即使供权时漏传，该参数仍可能通过校验。
+推理 worker 使用 vLLM 的摘要函数对参数字节计算哈希，VIME 检查 rank 覆盖范围并保存各引擎的基线。供权后，VIME 将基线发回对应引擎，由 vLLM 的 `/weight_checker` 接口执行比较。错误包含引擎 endpoint，以及形如 `dp0:pp0:pcp0:tp0:<tensor_name>` 的参数 key。检查覆盖实际接收权重更新的第一个模型。冻结的 reference 和 reward 模型保留原有权重。如果某个参数在基线中已经全零，清零不会改变其字节内容，即使供权时漏传，该参数仍可能通过校验。
 
-CUDA 环境使用 `docker/Dockerfile`，Ascend 环境请参阅 [Ascend NPU 环境搭建指南](../platform_support/npu_tutorial.md)。推理后端需支持原生 `/weight_checker` 的 `checksum` 和 `reset` 操作。外部引擎需设置 `VLLM_SERVER_DEV_MODE=1` 并传入 `--enable-scale-out`。校验期间请保持 worker 实例稳定。清零后重新加载初始 checkpoint 可能掩盖漏传的参数。
+CUDA 环境使用 `docker/Dockerfile`，Ascend 环境请参阅 [Ascend NPU 环境搭建指南](../platform_support/npu_tutorial.md)。推理后端需支持原生 `/weight_checker` 的 `checksum`、`reset` 和 `compare` 操作。外部引擎需设置 `VLLM_SERVER_DEV_MODE=1` 并传入 `--enable-scale-out`。校验期间请保持 worker 实例稳定。清零后重新加载初始 checkpoint 可能掩盖漏传的参数。
 
 在三张 CUDA GPU 上运行 `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py`，Ascend 使用 `VIME_ACCELERATOR=npu`。共享用例先检查 worker 协议，再以两卡 Megatron EP2 训练和一卡 rollout 分别验证开启校验及默认启动时的首次供权和一个训练步。另有一个用例修改推理存档中的一项权重，检查发现差异后会报告对应参数，并阻止生成和训练。
 

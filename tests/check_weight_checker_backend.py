@@ -43,20 +43,18 @@ def test_native_route_reset_and_restore(monkeypatch):
     )
     monkeypatch.setattr(api_router, "engine_client", lambda request: client)
 
-    def request(action):
-        return json.loads(asyncio.run(api_router.weight_checker(None, action, None)).body)
+    def request(action, baseline=None):
+        return json.loads(asyncio.run(api_router.weight_checker(None, action, baseline)).body)
 
     ranks = ["dp0:pp1:pcp2:tp3", "dp1:pp1:pcp2:tp3"]
     digests = validate_checksums(request("checksum"), ranks)
     assert request("reset") == {"status": "reset"}
     assert all(not model.weight.count_nonzero() for model in models)
-    cleared = validate_checksums(request("checksum"), ranks)
-    assert cleared.keys() == digests.keys()
-    assert all(value != digests[name] for name, value in cleared.items())
+    assert request("compare", digests) == {"match": False, "mismatches": sorted(digests)}
     with torch.no_grad():
         for model, saved in zip(models, originals, strict=True):
             model.weight.copy_(saved)
-    assert validate_checksums(request("checksum"), ranks) == digests
+    assert request("compare", digests) == {"match": True, "mismatches": []}
 
 
 if __name__ == "__main__":
