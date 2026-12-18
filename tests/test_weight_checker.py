@@ -534,6 +534,8 @@ def test_train_group_propagates_initial_resume_control(monkeypatch, tmp_path, tr
         release_train=False,
     )
     group._actor_handlers = [Mock(), Mock()]
+    for actor in group._actor_handlers:
+        actor.update_weights.remote.return_value = True
     group._disk_weight_version = 0
     group._reload_rollout_weights_from_disk = Mock()
     monkeypatch.setattr(actor_group.ray, "get", lambda value: value)

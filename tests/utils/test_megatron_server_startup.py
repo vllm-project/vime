@@ -131,5 +131,36 @@ def test_disk_update_keeps_version_when_no_engine_updated(monkeypatch):
     assert group._disk_weight_version == 3
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("result", [False, None])
+def test_incomplete_disk_publication_keeps_version_and_skips_reload(monkeypatch, result):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+    group = object.__new__(actor_group.RayTrainGroup)
+    group.role = "actor"
+    group.args = Namespace(
+        update_weight_mode="full",
+        update_weight_transport="disk",
+        update_weight_disk_dir="/nonexistent",
+        release_train=False,
+        update_weight_disk_keep_files=True,
+    )
+    group._disk_weight_version = 3
+    group._actor_handlers = [_UpdateHandle(True), _UpdateHandle(result)]
+    group._reload_rollout_weights_from_disk = Mock()
+
+    assert group.update_weights() is False
+    assert group._disk_weight_version == 3
+    group._reload_rollout_weights_from_disk.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("result", [False, None])
+def test_incomplete_distributed_publication_reports_failure(monkeypatch, result):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+    group = _group_returning(result)
+
+    assert group.update_weights() is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

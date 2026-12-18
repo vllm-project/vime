@@ -193,14 +193,14 @@ class RayTrainGroup:
             results = ray.get(
                 [actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers]
             )
-            return all(result is not None for result in results)
+            return all(result is True for result in results)
 
         weight_version = self._disk_weight_version + 1
         disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
         results = ray.get(
             [actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers]
         )
-        if not all(result is not None for result in results):
+        if not all(result is True for result in results):
             return False
         self._disk_weight_version = weight_version
         if self._release_train_enabled():
