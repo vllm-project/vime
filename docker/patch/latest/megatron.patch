@@ -1,8 +1,15 @@
 diff --git a/megatron/core/dist_checkpointing/strategies/common.py b/megatron/core/dist_checkpointing/strategies/common.py
-index b01f466f1..b9902a534 100644
+index b01f466f1..a12788eff 100644
 --- a/megatron/core/dist_checkpointing/strategies/common.py
 +++ b/megatron/core/dist_checkpointing/strategies/common.py
-@@ -45,7 +45,7 @@ def load_common(checkpoint_dir: str):
+@@ -13,5 +13,6 @@
+ from ..mapping import CheckpointingException
+
+ COMMON_STATE_FNAME = 'common.pt'
++VIME_CI_PROBE = 'pr-645'
+
+ logger = logging.getLogger(__name__)
+@@ -45,7 +46,7 @@ def load_common(checkpoint_dir: str):
 
      load_path = os.path.join(checkpoint_dir, COMMON_STATE_FNAME)
      try:

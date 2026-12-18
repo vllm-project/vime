@@ -29,6 +29,7 @@ HF_HOME = "/root/.cache/huggingface"
 # (test_file, num_gpus, extra_args, env overrides)
 SUITES = {
     "short": [
+        ("test_cuda_environment_short.py", 1, "", {}),  # Temporary PR #645 runtime checks.
         ("test_qwen3.5_0.8B_gsm8k_short.py", 4, "", {}),
         ("test_qwen2.5_0.5B_fully_async_short.py", 4, "", {}),
     ],
@@ -195,7 +196,7 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             'export GITHUB_COMMIT_NAME="${BUILDKITE_COMMIT}_${PR}"',
             'ulimit -n "$(ulimit -Hn)"',
             'echo "RLIMIT_NOFILE=$(ulimit -Sn)/$(ulimit -Hn)"',
-            "pip install -e . --no-deps --break-system-packages",
+            "bash .buildkite/scripts/update-cuda-environment.sh || exit 1",
             *(
                 ["export VIME_AGENT_TEST_CACHE=$HF_HOME/agent-e2e/cache", "source tests/ci/setup_agent_e2e.sh"]
                 if agent_e2e
