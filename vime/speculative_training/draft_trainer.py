@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 from argparse import Namespace
 from collections.abc import Sequence
@@ -334,6 +335,27 @@ def resolve_expected_draft_round(args: Namespace, restored_rollout_id: int | Non
     if restored_rollout_id is not None:
         return int(restored_rollout_id)
     return int(getattr(args, "start_rollout_id", 0) or 0) - 1
+
+
+def restored_rollout_id_from_load(args: Namespace, loaded_rollout_id: int | None) -> int | None:
+    """Rollout the Actor restored from, or None when it starts from initial weights.
+
+    ``load_checkpoint`` reports iteration 0 both for a fresh HuggingFace
+    initialization and for a Megatron checkpoint saved at round 0, so the
+    checkpoint source decides whether a Draft checkpoint is expected.
+    Mirrors ``vime.backends.megatron_utils.checkpoint._is_megatron_checkpoint``
+    without importing Megatron from the Draft trainer.
+    """
+    if loaded_rollout_id is None:
+        return None
+    load_path = getattr(args, "load", None)
+    if not load_path:
+        return None
+    path = Path(str(load_path))
+    is_training_checkpoint = (path / "latest_checkpointed_iteration.txt").is_file() or bool(
+        re.fullmatch(r"iter_\d{7}", path.name)
+    )
+    return int(loaded_rollout_id) if is_training_checkpoint else None
 
 
 def _atomic_torch_save(state: dict, path: Path) -> None:

@@ -17,6 +17,7 @@ from vime.speculative_training.draft_trainer import (
     _load_target_embedding,
     draft_checkpoint_for_round,
     resolve_expected_draft_round,
+    restored_rollout_id_from_load,
     select_draft_checkpoint,
 )
 from vime.speculative_training.lm_head_ownership import capture_load_time_lm_head, tensor_digest
@@ -1193,3 +1194,24 @@ def test_checkpoint_lm_head_probe_reads_the_safetensors_header(tmp_path):
     assert checkpoint_has_lm_head(with_lm) is True
     assert checkpoint_has_lm_head(without_lm) is False
     assert checkpoint_has_lm_head(tmp_path / "missing") is None
+
+
+@pytest.mark.unit
+def test_fresh_hf_start_does_not_expect_a_draft_checkpoint(tmp_path):
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+
+    assert restored_rollout_id_from_load(Namespace(load=str(hf)), 0) is None
+
+
+@pytest.mark.unit
+def test_training_checkpoint_passes_the_loaded_round(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt)), 0) == 0
+    iter_dir = tmp_path / "iter_0000005"
+    iter_dir.mkdir()
+    assert restored_rollout_id_from_load(Namespace(load=str(iter_dir)), 5) == 5
