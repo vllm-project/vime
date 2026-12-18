@@ -231,7 +231,7 @@ def prime_delta_snapshots(index, snapshots, *, pin=False):
             continue
         local = _device_shard(record)
         snapshot = torch.empty_like(local, device="cpu", pin_memory=pin)
-        snapshot.copy_(local, non_blocking=True)
+        snapshot.copy_(local, non_blocking=pin)
         snapshots[record.megatron_name] = snapshot
 
 

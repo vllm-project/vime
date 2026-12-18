@@ -459,7 +459,7 @@ class UpdateWeightFromSparse:
                 stage = "seed publication"
                 self._send_seed()
                 stage = "snapshot allocation/copy"
-                prime_delta_snapshots(self._index, self._snapshots, pin=True)
+                prime_delta_snapshots(self._index, self._snapshots, pin=getattr(self.args, "pin_cpu_params", True))
                 stage = "snapshot synchronization"
                 accelerator.synchronize()
                 self._seeded = True

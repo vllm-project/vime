@@ -707,6 +707,28 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     assert torch.equal(snapshots[name], live.detach())
 
 
+@pytest.mark.parametrize(
+    "args, pin", [({}, True), ({"pin_cpu_params": True}, True), ({"pin_cpu_params": False}, False)]
+)
+def test_sparse_seed_respects_cpu_pinning(monkeypatch, args, pin):
+    module = _cpu_updater_module()
+    module.accelerator = SimpleNamespace(synchronize=lambda: None)
+    updater = make_updater(module, offload_train=False, **args)
+    updater._seeded = False
+    updater._begin_update = updater._finish_update = updater._send_seed = MagicMock()
+    updater._sync_update_state = lambda error: (error is not None, False)
+    local = torch.ones(2)
+    updater._index = [SimpleNamespace(param=local, contributes=True, megatron_name="weight")]
+    monkeypatch.setattr(megatron_delta_export, "_device_shard", lambda record: local)
+    allocate = MagicMock()
+    monkeypatch.setattr(torch, "empty_like", allocate)
+
+    updater.update_weights()
+
+    allocate.assert_called_once_with(local, device="cpu", pin_memory=pin)
+    allocate.return_value.copy_.assert_called_once_with(local, non_blocking=pin)
+
+
 @pytest.mark.parametrize("resume_generation", [True, False])
 @pytest.mark.parametrize(
     "interval,version,recovering,flush",
