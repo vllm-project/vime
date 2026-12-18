@@ -6,7 +6,8 @@ completed samples and training batches. Generation and training processes read
 and write payloads in parallel across machines; Ray carries control messages
 and references.
 
-The supported shared-filesystem target is JuiceFS. All nodes must mount the
+The supported shared-filesystem target is
+[JuiceFS](https://juicefs.com/docs/community/introduction/). All nodes must mount the
 storage pool at the same absolute path. Other network filesystems, including
 NFS, require separate verification of locking, visibility and durability.
 
