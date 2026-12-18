@@ -124,10 +124,7 @@ Add `--check-weight-update-equal` to the training launch to check the first weig
 
 The serving worker hashes the parameter bytes using vLLM’s checksum utility. VIME stores the baseline and compares each digest after the update. Errors include the engine endpoint and keys of the form `dp0:pp0:pcp0:tp0:<tensor_name>`. The checker covers the first model selected for weight updates. Frozen reference and reward models retain their weights. A parameter that is already all zero in the baseline can still match if the update omits it, because reset leaves its bytes unchanged.
 
-Use the CUDA environment from `docker/Dockerfile` or follow the [Ascend NPU setup guide](../platform_support/npu_tutorial.md). Managed engines using the default worker select the matching checker worker when the flag is enabled. For external engines, install this VIME revision in the serving interpreter, set `VLLM_SERVER_DEV_MODE=1`, pass `--enable-scale-out`, and set `--worker-cls` to the corresponding class:
-
-- CUDA: `vime.utils.accelerator.cuda.CudaWeightCheckerWorker`
-- Ascend: `vime.utils.accelerator.npu.AscendWeightCheckerWorker`
+Use the CUDA environment from `docker/Dockerfile` or follow the [Ascend NPU setup guide](../platform_support/npu_tutorial.md). Use a serving backend that supports the native `/weight_checker` checksum and reset actions. For external engines, set `VLLM_SERVER_DEV_MODE=1` and pass `--enable-scale-out`. Keep the same workers running throughout the check. Reloading the initial checkpoint after reset can mask an incomplete update.
 
 Run `VIME_ACCELERATOR=cuda python tests/test_qwen3_moe_weight_checker.py` on three CUDA GPUs, or set `VIME_ACCELERATOR=npu` for Ascend. The shared test runs the worker protocol check and uses two Megatron EP ranks and one rollout device. It covers the first weight update and one training step with the checker enabled and with default startup. It also changes one serving checkpoint weight to verify that a mismatch is reported before generation or training starts.
 

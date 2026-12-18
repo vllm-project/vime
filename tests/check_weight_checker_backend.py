@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Exercise the stock checksum route and VIME worker with CPU tensors."""
+"""Exercise the native checksum route and platform workers with CPU tensors."""
 
 import asyncio
 import json
@@ -12,18 +12,18 @@ import pytest
 import torch
 from vllm.entrypoints.rl.online import api_router
 
-from vime.backends.vllm_utils.weight_checker import unpack_native_checksums, validate_checksums, validate_worker_ids
+from vime.backends.vllm_utils.weight_checker import validate_checksums
 
 
-def test_native_route_reset_restore_and_replacement(monkeypatch):
+def test_native_route_reset_and_restore(monkeypatch):
     if os.environ["VIME_ACCELERATOR"] == "npu":
         from vllm_ascend.worker import worker as rank_module
 
-        from vime.utils.accelerator.npu import AscendWeightCheckerWorker as Worker
+        Worker = rank_module.NPUWorker
     else:
         from vllm.v1.worker import gpu_worker as rank_module
 
-        from vime.utils.accelerator.cuda import CudaWeightCheckerWorker as Worker
+        Worker = rank_module.Worker
 
     for name, rank in (("get_pp_group", 1), ("get_pcp_group", 2), ("get_tp_group", 3)):
         monkeypatch.setattr(rank_module, name, lambda rank=rank: SimpleNamespace(rank_in_group=rank))
@@ -47,24 +47,16 @@ def test_native_route_reset_restore_and_replacement(monkeypatch):
         return json.loads(asyncio.run(api_router.weight_checker(None, action, None)).body)
 
     ranks = ["dp0:pp1:pcp2:tp3", "dp1:pp1:pcp2:tp3"]
-    snapshot = unpack_native_checksums(request("checksum"))
-    digests = validate_checksums(snapshot, ranks)
-    ids = validate_worker_ids(snapshot, ranks)
+    digests = validate_checksums(request("checksum"), ranks)
     assert request("reset") == {"status": "reset"}
     assert all(not model.weight.count_nonzero() for model in models)
-    cleared = unpack_native_checksums(request("checksum"))
-    assert validate_worker_ids(cleared, ranks) == ids
-    assert all(value != digests[name] for name, value in validate_checksums(cleared, ranks).items())
+    cleared = validate_checksums(request("checksum"), ranks)
+    assert cleared.keys() == digests.keys()
+    assert all(value != digests[name] for name, value in cleared.items())
     with torch.no_grad():
         for model, saved in zip(models, originals, strict=True):
             model.weight.copy_(saved)
-    assert unpack_native_checksums(request("checksum")) == snapshot
-    workers[1] = worker(1, models[1])
-    replaced = unpack_native_checksums(request("checksum"))
-    assert validate_checksums(replaced, ranks) == digests
-    new_ids = validate_worker_ids(replaced, ranks)
-    assert new_ids[ranks[0]] == ids[ranks[0]]
-    assert new_ids[ranks[1]] != ids[ranks[1]]
+    assert validate_checksums(request("checksum"), ranks) == digests
 
 
 if __name__ == "__main__":

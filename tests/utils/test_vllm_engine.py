@@ -785,36 +785,14 @@ def test_compute_server_args_adds_sleep_mode_for_offload_rollout(vllm_args):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "device,checker_cls",
-    [
-        ("cuda", "vime.utils.accelerator.cuda.CudaWeightCheckerWorker"),
-        ("npu", "vime.utils.accelerator.npu.AscendWeightCheckerWorker"),
-    ],
-)
-@pytest.mark.parametrize(
-    "enabled,external,worker",
-    [(True, False, "auto"), (False, False, "auto"), (True, True, "auto"), (True, False, "user.Worker")],
-)
-def test_compute_server_args_selects_checksum_worker(
-    vllm_args, monkeypatch, device, checker_cls, enabled, external, worker
-):
-    monkeypatch.setenv("VIME_ACCELERATOR", device)
-    monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+@pytest.mark.parametrize("worker", ["auto", "user.Worker"])
+def test_weight_checker_preserves_worker_cls(vllm_args, monkeypatch, worker):
     monkeypatch.setattr(mod, "_VLLM_SERVER_FIELDS", {"worker_cls"})
-    vllm_args.check_weight_update_equal = enabled
-    vllm_args.rollout_external = external
+    vllm_args.check_weight_update_equal = True
     server_args, _ = mod._compute_server_args(
         vllm_args, rank=0, dist_init_addr=None, host="127.0.0.1", port=8000, vllm_overrides={"worker_cls": worker}
     )
-    expected = checker_cls if enabled and not external and worker == "auto" else worker
-    assert server_args["worker_cls"] == expected
-
-
-@pytest.mark.unit
-def test_cpu_launcher_selects_default_cuda_checksum_worker(monkeypatch):
-    monkeypatch.setattr(mod.accelerator, "_describing_backend", lambda: mod.accelerator.Accelerator)
-    assert mod.accelerator.weight_checker_worker_qualname() == mod.accelerator.CUDAAccelerator.weight_checker_worker
+    assert server_args["worker_cls"] == worker
 
 
 @pytest.mark.unit
@@ -1437,19 +1415,16 @@ def test_check_weights_worker_rank_skips_http(vllm_engine, monkeypatch, action):
 
 
 @pytest.mark.unit
-def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_engine, monkeypatch):
-    from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
-
+def test_weight_checker_uses_native_checksums(vllm_engine, monkeypatch):
     rank = "dp0:pp0:pcp0:tp0"
     name = f"{rank}:model.weight"
-    marker = NATIVE_WORKER_ID_PREFIX + rank
     monkeypatch.setattr(mod, "get_server_info", lambda *args, **kwargs: {})
     monkeypatch.setattr(mod.requests, "get", lambda *args, **kwargs: _MockResponse(json_data={"is_paused": True}))
     post = Mock(
         side_effect=[
-            _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
+            _MockResponse(json_data={"checksums": {name: "a" * 64}}),
             _MockResponse(json_data={"status": "reset"}),
-            _MockResponse(json_data={"checksums": {name: "a" * 64, marker: "1" * 32}}),
+            _MockResponse(json_data={"checksums": {name: "a" * 64}}),
         ]
     )
     monkeypatch.setattr(mod.requests, "post", post)
@@ -1457,11 +1432,9 @@ def test_weight_checker_uses_native_snapshots_for_configured_ascend_worker(vllm_
     ranks = vllm_engine.get_weight_check_info()["rank_prefixes"]
     assert ranks == [rank]
     baseline = vllm_engine.check_weights("checksum", expected_ranks=ranks)
-    assert baseline.rank_prefixes == (rank,)
-    assert baseline.checksums == {name: "a" * 64}
-    assert baseline.worker_ids == {rank: "1" * 32}
+    assert baseline == {name: "a" * 64}
     assert vllm_engine.check_weights("reset") is None
-    assert vllm_engine.check_weights("compare", baseline=baseline) is None
+    assert vllm_engine.check_weights("compare", expected_ranks=ranks, baseline=baseline) is None
     assert [request.kwargs["json"] for request in post.call_args_list] == [
         {"action": "checksum"},
         {"action": "reset"},

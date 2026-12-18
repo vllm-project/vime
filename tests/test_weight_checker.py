@@ -14,7 +14,6 @@ _unit_stubs.install_rollout_optional_stubs()
 _unit_stubs.install_vllm_cli_stubs()
 
 from vime.backends.vllm_utils.vllm_engine import VLLMEngine
-from vime.backends.vllm_utils.weight_checker import NATIVE_WORKER_ID_PREFIX
 from vime.ray import rollout
 
 NUM_GPUS = 0
@@ -35,7 +34,6 @@ class Engine:
         self.events = events
         self._actor_id = SimpleNamespace(hex=lambda: name)
         self.values = {KEY: "a" * 64}
-        self.worker_ids = {"dp0:pp0:pcp0:tp0": "1" * 32}
         self.info = {"url": f"http://{name}:8000", "generation": 1, "rank_prefixes": ["dp0:pp0:pcp0:tp0"]}
         self.paused = False
         self.errors = {}
@@ -79,8 +77,7 @@ class Engine:
         if action == "reset":
             self.values = {key: "0" * 64 for key in self.values}
             return {"status": "reset"}
-        identities = {NATIVE_WORKER_ID_PREFIX + rank: value for rank, value in self.worker_ids.items()}
-        return {"checksums": {**self.values, **identities}}
+        return {"checksums": self.values}
 
 
 @pytest.fixture
@@ -218,7 +215,6 @@ def test_missing_rank_after_update_keeps_generation_paused(manager):
     missing_rank = "dp1:pp0:pcp0:tp0"
     engine.info["rank_prefixes"].append(missing_rank)
     engine.values[f"{missing_rank}:model.weight"] = "a" * 64
-    engine.worker_ids[missing_rank] = "2" * 32
     manager.prepare_weight_check()
     restore(manager)
 
@@ -260,32 +256,6 @@ def test_engine_changes_invalidate_baseline(manager, replacement):
     assert not any(action == "compare" for _, action in manager.events)
 
 
-def test_external_worker_restart_invalidates_equal_weights(manager):
-    manager.prepare_weight_check()
-    restore(manager)
-    # Rebooting the backend can reload the HF baseline without reinitializing
-    # the adapter. URL, Ray actor and layout all remain unchanged.
-    manager.engines[1].worker_ids["dp0:pp0:pcp0:tp0"] = "2" * 32
-    with pytest.raises(RuntimeError, match="actor1.*worker instances changed"):
-        manager.finish_weight_check()
-    assert manager._weight_check_state == "failed"
-    assert manager.producer.paused
-    assert not any(action == "resume" for _, action in manager.events)
-
-
-@pytest.mark.parametrize("phase", ["checksum", "compare"])
-def test_missing_worker_identity_fails_closed(manager, phase):
-    if phase == "compare":
-        manager.prepare_weight_check()
-        restore(manager)
-    manager.engines[1].responses[phase] = {"checksums": {KEY: "a" * 64}}
-    operation = manager.prepare_weight_check if phase == "checksum" else manager.finish_weight_check
-    with pytest.raises(RuntimeError, match="actor1.*worker_ids"):
-        operation()
-    assert manager.producer.paused
-    assert not any(action == ("reset" if phase == "checksum" else "resume") for _, action in manager.events)
-
-
 @pytest.mark.parametrize("mode", ["reused", "debug_train_only", "debug_rollout_only"])
 def test_reused_and_debug_serving_skip_destructive_check(manager, mode):
     if mode != "reused":
@@ -304,7 +274,7 @@ def test_partial_reset_failure_keeps_all_engines_paused(manager, invalid_receipt
     with pytest.raises(RuntimeError, match=r"actor1.*reset"):
         manager.prepare_weight_check()
     assert all(engine.paused for engine in manager.engines)
-    assert manager._weight_check_records[0]["baseline"].checksums == {KEY: "a" * 64}
+    assert manager._weight_check_records[0]["baseline"] == {KEY: "a" * 64}
     with pytest.raises(RuntimeError, match="state"):
         manager.training_ready()
 
@@ -419,8 +389,7 @@ def test_full_disk_reload_honors_resume_generation(monkeypatch, tmp_path, resume
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
-@pytest.mark.parametrize("restart", [False, True])
-def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
+def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt):
     """Exercise the real HTTP adapter against CPU tensors and a protocol fixture."""
     import hashlib
     import json
@@ -432,7 +401,7 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
     model = torch.nn.Linear(2, 2, bias=False)
     model.register_buffer("cache", torch.tensor(7.0))
     original = model.weight.detach().clone()
-    state = SimpleNamespace(paused=False, worker_id="1" * 32)
+    state = SimpleNamespace(paused=False)
 
     def checksums():
         return {
@@ -465,7 +434,7 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
                 body = {"status": "paused" if state.paused else "resumed"}
             elif payload["action"] == "checksum":
                 assert payload == {"action": "checksum"}
-                body = {"checksums": {**checksums(), "__vime_worker_id__:dp0:pp0:pcp0:tp0": state.worker_id}}
+                body = {"checksums": checksums()}
             elif payload["action"] == "reset":
                 with torch.no_grad():
                     model.weight.zero_()
@@ -504,11 +473,8 @@ def test_cpu_http_checksum_reset_restore_and_compare(manager, corrupt, restart):
                 model.weight.copy_(original)
                 if corrupt:
                     model.weight[0, 0].add_(1)
-            if restart:
-                state.worker_id = "2" * 32
-            if corrupt or restart:
-                error = "worker instances changed" if restart else "dp0:pp0:pcp0:tp0:model.weight"
-                with pytest.raises(RuntimeError, match=error):
+            if corrupt:
+                with pytest.raises(RuntimeError, match="dp0:pp0:pcp0:tp0:model.weight"):
                     manager.finish_weight_check()
                 assert state.paused and manager.producer.paused
             else:
