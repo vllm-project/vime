@@ -5,6 +5,7 @@ import importlib
 import sys
 import types
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -468,7 +469,7 @@ def test_cp_wrapper_preserves_packed_outputs_and_gradients(monkeypatch, cp_size,
 @pytest.mark.unit
 @pytest.mark.parametrize("cp_size", [1, 2, 4])
 @pytest.mark.parametrize("allgather_cp", [False, True])
-@pytest.mark.parametrize("lengths", [(5, 8), (8, 24)])
+@pytest.mark.parametrize("lengths", [(5,), (16,), (5, 8), (8, 24)])
 def test_batch_keeps_host_offsets_aligned_with_padded_device_offsets(monkeypatch, cp_size, allgather_cp, lengths):
     install_megatron_stubs()
     from vime.backends.megatron_utils import data
@@ -477,7 +478,7 @@ def test_batch_keeps_host_offsets_aligned_with_padded_device_offsets(monkeypatch
     monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda: 0)
     monkeypatch.setattr(data.mpu, "get_tensor_model_parallel_world_size", lambda: 2, raising=False)
     monkeypatch.setattr(data.accelerator, "device", lambda: "cpu")
-    tokens = [torch.arange(length) for length in lengths]
+    tokens = [torch.arange(1, length + 1) + 32 * index for index, length in enumerate(lengths)]
     batch = {
         "tokens": tokens,
         "loss_masks": [torch.ones(length - 2) for length in lengths],
@@ -491,12 +492,31 @@ def test_batch_keeps_host_offsets_aligned_with_padded_device_offsets(monkeypatch
     assert packed.max_seqlen_q == max(torch.diff(packed.cu_seqlens_q).tolist())
     assert packed.max_seqlen_kv == packed.max_seqlen_q
     assert result["full_loss_masks"].shape == result["tokens"].shape
+    full_input_ids = packed.get_full_input_ids()
     if allgather_cp:
-        assert packed.cu_seqlens_q_cpu[:3] == (0, lengths[0], sum(lengths))
+        assert packed.cu_seqlens_q_cpu[1 : len(lengths) + 1] == tuple(accumulate(lengths))
+        assert full_input_ids is None
     else:
         multiple = 2 * cp_size if cp_size > 1 else 1
         padded_lengths = [(length + multiple - 1) // multiple * multiple for length in lengths]
-        assert packed.cu_seqlens_q_cpu[:3] == (0, padded_lengths[0], sum(padded_lengths))
+        offsets = packed.cu_seqlens_q_cpu
+        assert [end - start for start, end in pairwise(offsets[: len(lengths) + 1])] == padded_lengths
+        if cp_size == 1:
+            assert full_input_ids is None
+        else:
+            from vime_plugins.models.qwen3_5_vl_utils import get_packed_cp_local_indices
+
+            assert full_input_ids is not None
+            expected = torch.zeros_like(full_input_ids)
+            for start, sample in zip(offsets[: len(tokens)], tokens, strict=True):
+                expected[0, start : start + sample.numel()] = sample
+            torch.testing.assert_close(full_input_ids, expected, rtol=0, atol=0)
+
+            for rank in range(cp_size):
+                monkeypatch.setattr(data.mpu, "get_context_parallel_rank", lambda rank=rank: rank)
+                rank_batch = data.get_batch(SimpleNamespace(get_next=lambda keys: batch.copy()), list(batch), 4)
+                local_indices = get_packed_cp_local_indices(offsets, cp_size, rank, full_input_ids.device)
+                torch.testing.assert_close(full_input_ids[:, local_indices], rank_batch["tokens"], rtol=0, atol=0)
 
 
 def _get_multimodal_batch(monkeypatch, inputs):
