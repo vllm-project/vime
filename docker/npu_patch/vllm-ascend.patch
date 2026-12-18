@@ -208,10 +208,18 @@ index 1133400e7ac44a5c614d3ba9285f20aea16ca0e0..54c286aaec528dcc2aa7d35ee1f31cad
 +            logprobs = torch.empty((num_output_rows, vocab_size), dtype=torch.float32, device=logits.device)
 +    return cls(token_ids, packed_mask, counts, vocab_size, rows_per_request, logprobs)
 diff --git a/vllm_ascend/worker/worker.py b/vllm_ascend/worker/worker.py
-index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48ffe12e010 100644
+index b210c51358a316595bfa33749f0dfbb9c777f48f..80c8510e9a008bfbf0edaa12dc452ca70fca64c4 100644
 --- a/vllm_ascend/worker/worker.py
 +++ b/vllm_ascend/worker/worker.py
-@@ -226,6 +226,7 @@ class NPUWorker(WorkerBase):
+@@ -50,6 +50,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandsha
+ from vllm.distributed.parallel_state import Handle, get_pp_group, get_tp_group
+ from vllm.logger import logger
+ from vllm.lora.request import LoRARequest
++from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests, zero_weights
+ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
+ from vllm.tasks import SupportedTask
+@@ -226,6 +227,7 @@ class NPUWorker(WorkerBase):
          # Buffers and parameters saved before sleep.
          self._sleep_saved_buffers: dict[str, torch.Tensor] = {}
          self._sleep_saved_parameters: dict[str, torch.Tensor] = {}
@@ -219,7 +227,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          self.sleep_wakeup_manager = SleepWakeupManager(vllm_config, self, lambda: getattr(self, "model_runner", None))
  
          # Weight transfer engine is created in `load_model` once the model
-@@ -293,17 +294,29 @@ class NPUWorker(WorkerBase):
+@@ -293,17 +295,29 @@ class NPUWorker(WorkerBase):
                  except Exception:
                      return
  
@@ -251,7 +259,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
                  raise ValueError(f"No parameter matches sleep retention: {pattern}")
              names.update(matches)
          self._sleep_saved_parameters = {
-@@ -312,8 +325,9 @@ class NPUWorker(WorkerBase):
+@@ -312,8 +326,9 @@ class NPUWorker(WorkerBase):
  
      @torch.no_grad()
      def _restore_sleep_parameters(self, model: nn.Module) -> None:
@@ -262,7 +270,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          self._sleep_saved_parameters.clear()
  
      def sleep(self, level: int = 1) -> None:
-@@ -325,11 +339,16 @@ class NPUWorker(WorkerBase):
+@@ -325,11 +340,16 @@ class NPUWorker(WorkerBase):
          if level == 1:
              self._sleep_saved_buffers = {}
              self._sleep_saved_parameters = {}
@@ -279,7 +287,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
  
          rl_config = get_ascend_config().rl_config
          cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
-@@ -378,6 +397,14 @@ class NPUWorker(WorkerBase):
+@@ -378,6 +398,14 @@ class NPUWorker(WorkerBase):
                      buffer.data.copy_(self._sleep_saved_buffers[name].data)
              self._sleep_saved_buffers = {}
  
@@ -294,7 +302,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          rl_config = get_ascend_config().rl_config
          cleanup_enabled = rl_config.enabled and rl_config.sleep_mode_extra_cleanup
          if cleanup_enabled:
-@@ -397,6 +424,13 @@ class NPUWorker(WorkerBase):
+@@ -397,6 +425,13 @@ class NPUWorker(WorkerBase):
          typed_init_info = self.weight_transfer_engine.parse_init_info(init_info)
          self.weight_transfer_engine.init_transfer_engine(typed_init_info)
  
@@ -308,7 +316,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
      def _check_nz_disabled(self) -> None:
          if get_ascend_config().weight_nz_mode:
              raise ValueError(
-@@ -408,7 +442,48 @@ class NPUWorker(WorkerBase):
+@@ -408,7 +443,48 @@ class NPUWorker(WorkerBase):
  
      def start_weight_update(self) -> None:
          """Begin a new weight update; prepares the model for layerwise reload."""
@@ -357,7 +365,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
  
          if self._weight_update_active:
              raise RuntimeError(
-@@ -417,11 +492,16 @@ class NPUWorker(WorkerBase):
+@@ -417,11 +493,16 @@ class NPUWorker(WorkerBase):
  
          self._check_nz_disabled()
  
@@ -377,7 +385,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
          """Receive a chunk of weights from the trainer and load them in place."""
          self._check_weight_transfer_engine()
          assert self.weight_transfer_engine is not None
-@@ -430,11 +510,19 @@ class NPUWorker(WorkerBase):
+@@ -430,11 +511,19 @@ class NPUWorker(WorkerBase):
          if not self._weight_update_active:
              raise RuntimeError("start_weight_update must be called before update_weights.")
  
@@ -402,7 +410,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
  
      def finish_weight_update(self) -> None:
          """Finish the current weight update; runs layerwise postprocessing."""
-@@ -444,9 +532,13 @@ class NPUWorker(WorkerBase):
+@@ -444,9 +533,13 @@ class NPUWorker(WorkerBase):
              raise RuntimeError("start_weight_update must be called before finish_weight_update.")
  
          assert self.weight_transfer_engine is not None
@@ -419,7 +427,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
  
      def shutdown(self) -> None:
          state = getattr(getattr(self, "model_runner", None), "eplb_state", None)
-@@ -544,7 +636,9 @@ class NPUWorker(WorkerBase):
+@@ -544,7 +637,9 @@ class NPUWorker(WorkerBase):
          # take current memory snapshot
          self.init_snapshot = MemorySnapshot(device=device)
          self.requested_memory = self.init_snapshot.total_memory * self.cache_config.gpu_memory_utilization
@@ -430,7 +438,7 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
              GiB = lambda b: round(b / GiB_bytes, 2)
              raise ValueError(
                  f"Free memory on device "
-@@ -722,7 +816,9 @@ class NPUWorker(WorkerBase):
+@@ -722,7 +817,9 @@ class NPUWorker(WorkerBase):
          self.non_torch_memory = profile_result.non_torch_increase
  
          free_gpu_memory = profile_result.after_profile.free_memory
@@ -441,7 +449,30 @@ index b210c51358a316595bfa33749f0dfbb9c777f48f..f87bf5c37396f66b2549e3df99bef48f
              "Error in memory profiling. "
              f"Initial free memory {GiB(self.init_snapshot.free_memory)} GiB, "
              f"current free memory {GiB(free_gpu_memory)} GiB. "
-@@ -1474,6 +1570,23 @@ class NPUWorker(WorkerBase):
+@@ -1105,6 +1202,22 @@ class NPUWorker(WorkerBase):
+     def get_model(self) -> nn.Module:
+         return self.model_runner.get_model()
+ 
++    def _weight_checksum_prefix(self) -> str:
++        # Dense workers can remap data_parallel_rank to zero. Use the global DP index.
++        dp_rank = self.parallel_config.data_parallel_index
++        pp_rank = get_pp_group().rank_in_group
++        pcp_rank = get_pcp_group().rank_in_group
++        tp_rank = get_tp_group().rank_in_group
++        return f"dp{dp_rank}:pp{pp_rank}:pcp{pcp_rank}:tp{tp_rank}:"
++
++    def compute_weight_checksums(self) -> dict[str, str]:
++        prefix = self._weight_checksum_prefix()
++        digests = compute_tensor_digests(self.get_model())
++        return {prefix + name: digest for name, digest in digests.items()}
++
++    def reset_weights(self) -> None:
++        zero_weights(self.get_model())
++
+     @torch.inference_mode()
+     def profile_prefill_latency(self, num_tokens: int) -> float:
+         """
+@@ -1474,6 +1587,23 @@ class NPUWorker(WorkerBase):
      def reload_weights(self, *args, **kwargs) -> None:
          self.model_runner.reload_weights(*args, **kwargs)
  

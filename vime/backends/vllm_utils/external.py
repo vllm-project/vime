@@ -78,7 +78,14 @@ def external_engine_init_kwargs(info: ExternalEngineInfo) -> dict:
 def get_server_info(url: str, timeout: float = 30.0) -> dict:
     response = requests.get(f"{url}/server_info?config_format=json", timeout=timeout)
     response.raise_for_status()
-    return _normalize_server_info(response.json())
+    error_message = f"Invalid /server_info response from {url}: expected a JSON object"
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise ValueError(error_message) from error
+    if not isinstance(payload, dict):
+        raise ValueError(error_message)
+    return _normalize_server_info(payload)
 
 
 def get_disaggregation_bootstrap_port(kv_transfer_config, *, nixl_port=None, mooncake_port=None):

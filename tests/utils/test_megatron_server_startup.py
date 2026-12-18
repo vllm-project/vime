@@ -93,7 +93,7 @@ class _UpdateHandle:
 
     @property
     def update_weights(self):
-        return SimpleNamespace(remote=lambda: self._result)
+        return SimpleNamespace(remote=lambda **kwargs: self._result)
 
 
 def _group_returning(result, **overrides):
