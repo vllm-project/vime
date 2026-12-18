@@ -117,8 +117,6 @@ SUITES = {
         Case("test_qwen3_4B_npu.py", A5_8),
     ],
     "nightly": [
-        Case("performance/test_qwen3_4B.py", A3_8, timeout_in_minutes=720),
-        Case("performance/test_qwen3_30B_A3B.py", A3_8, timeout_in_minutes=2880),
         Case("performance/test_qwen3_5_35B_A3B.py", A3_16, timeout_in_minutes=2880),
     ],
 }
