@@ -7,21 +7,29 @@ cd "$(dirname "$0")/.."
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 python -m build --wheel --outdir "$stage"
-python -m twine check --strict "$stage"/*.whl
+shopt -s nullglob
+wheels=("$stage"/*.whl)
+if (( ${#wheels[@]} != 1 )) || [[ ${wheels[0]} != "$stage"/vime-*-py3-none-any.whl ]]; then
+    printf 'Expected exactly one vime-*-py3-none-any.whl, found %s\n' "${wheels[*]:-none}" >&2
+    exit 1
+fi
+wheel=${wheels[0]}
+python -m twine check --strict "$wheel"
 
 # Check the installed layout without importing the training dependencies.
-python - "$stage" <<'PY'
+python - "$wheel" <<'PY'
 import sys
 from pathlib import Path
 from zipfile import ZipFile
 
-wheel, = Path(sys.argv[1]).glob("vime-*-py3-none-any.whl")
+wheel = Path(sys.argv[1])
+int4_dir = Path("vime/backends/megatron_utils/kernels/int4_qat")
 with ZipFile(wheel) as archive:
     expected = {
         path.as_posix()
         for root in ("vime", "vime_plugins")
         for path in Path(root).rglob("*.py")
-        if path.name != "setup.py"
+        if not path.is_relative_to(int4_dir)
     }
     missing = expected.difference(archive.namelist())
     if missing:
@@ -29,4 +37,4 @@ with ZipFile(wheel) as archive:
 PY
 
 mkdir -p dist
-mv "$stage"/*.whl dist/
+mv "$wheel" dist/

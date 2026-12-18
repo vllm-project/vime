@@ -1,5 +1,7 @@
 from setuptools import find_namespace_packages, setup
 
+INT4_PACKAGE = "vime.backends.megatron_utils.kernels.int4_qat"
+
 
 def _fetch_requirements(path):
     with open(path) as fd:
@@ -25,7 +27,7 @@ setup(
     # INT4 CUDA extension has its own build and is not part of this wheel.
     packages=find_namespace_packages(
         include=["vime", "vime.*", "vime_plugins", "vime_plugins.*"],
-        exclude=["vime.backends.megatron_utils.kernels.int4_qat*", "*.__pycache__"],
+        exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],
     ),
     include_package_data=True,
     install_requires=_fetch_requirements("requirements.txt"),
