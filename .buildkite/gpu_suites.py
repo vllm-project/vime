@@ -195,7 +195,7 @@ def gpu_step(suite: str, test_file: str, num_gpus: int, extra_args: str, env: di
             'export GITHUB_COMMIT_NAME="${BUILDKITE_COMMIT}_${PR}"',
             'ulimit -n "$(ulimit -Hn)"',
             'echo "RLIMIT_NOFILE=$(ulimit -Sn)/$(ulimit -Hn)"',
-            "pip install -e . --no-deps --break-system-packages",
+            "bash .buildkite/scripts/update-cuda-environment.sh || exit 1",
             *(
                 ["export VIME_AGENT_TEST_CACHE=$HF_HOME/agent-e2e/cache", "source tests/ci/setup_agent_e2e.sh"]
                 if agent_e2e
