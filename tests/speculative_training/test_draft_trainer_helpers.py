@@ -1215,3 +1215,50 @@ def test_training_checkpoint_passes_the_loaded_round(tmp_path):
     iter_dir = tmp_path / "iter_0000005"
     iter_dir.mkdir()
     assert restored_rollout_id_from_load(Namespace(load=str(iter_dir)), 5) == 5
+
+
+@pytest.mark.unit
+def test_finetune_from_megatron_weights_does_not_expect_a_draft_checkpoint(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=True), 0) is None
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=False), 0) == 0
+
+
+@pytest.mark.unit
+def test_resumed_draft_loads_round_zero(tmp_path):
+    source = _head_trainer(_DsparkHeadDraft(), checkpoint_path=tmp_path, shared=False)
+    source.save_checkpoint(0)
+
+    resumed = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=0)
+
+    assert resumed.last_trained_rollout == 0
+
+
+@pytest.mark.unit
+def test_missing_round_with_other_checkpoints_is_an_error(tmp_path):
+    draft_checkpoint_for_round(tmp_path, 3).write_bytes(b"old")
+    (tmp_path / "draft_latest.pt").write_bytes(b"old")
+
+    with pytest.raises(RuntimeError, match="round 4"):
+        _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=4)
+
+
+@pytest.mark.unit
+def test_missing_round_can_start_from_initial_weights_with_allow_missing(tmp_path):
+    draft_checkpoint_for_round(tmp_path, 3).write_bytes(b"old")
+    (tmp_path / "draft_latest.pt").write_bytes(b"old")
+
+    trainer = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=4, allow_missing=True)
+
+    assert trainer.last_trained_rollout == -1
+    assert trainer.draft_version == 0
+
+
+@pytest.mark.unit
+def test_fresh_training_restores_the_latest_draft_when_the_directory_is_reused(tmp_path):
+    (tmp_path / "draft_latest.pt").write_bytes(b"old")
+
+    assert select_draft_checkpoint(tmp_path, -1) == tmp_path / "draft_latest.pt"

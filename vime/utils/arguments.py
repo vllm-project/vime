@@ -1867,7 +1867,17 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 choices=["bf16", "fp16", "fp32"],
                 default="bf16",
             )
-            group.add_argument("--draft-checkpoint-path", type=str, default=None)
+            group.add_argument(
+                "--draft-checkpoint-path",
+                type=str,
+                default=None,
+                help=(
+                    "Directory holding the external Draft checkpoints (draft_round_XXXXX.pt and "
+                    "draft_latest.pt). A fresh training start restores draft_latest.pt when the "
+                    "directory already has one; use a new directory to start the Draft from its "
+                    "initial weights."
+                ),
+            )
             group.add_argument("--draft-save-interval", type=int, default=None)
             group.add_argument(
                 "--draft-allow-missing-checkpoint",
@@ -1876,7 +1886,8 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Allow the external Draft to start from its initial weights when the Actor "
                     "resumes at a round whose Draft checkpoint is missing under "
-                    "--draft-checkpoint-path. Without this flag a missing Draft checkpoint is an error."
+                    "--draft-checkpoint-path. Without this flag a missing Draft checkpoint is an "
+                    "error. With it the Draft never loads another round's checkpoint."
                 ),
             )
             group.add_argument(

@@ -298,7 +298,9 @@ def draft_checkpoint_for_round(directory: str | Path, rollout_id: int) -> Path:
     return Path(directory) / f"draft_round_{int(rollout_id):05d}.pt"
 
 
-def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -> Path | None:
+def select_draft_checkpoint(
+    directory: str | Path, expected_round: int | None, *, allow_missing: bool = False
+) -> Path | None:
     """Pick the Draft checkpoint that belongs to the Actor's committed round.
 
     The Actor and the Draft save on independent schedules, and a crash between
@@ -306,6 +308,14 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
     round-numbered copies survive that window, so the matching one is required
     when the Actor restored at a known round: falling back to
     ``draft_latest.pt`` would pair the Actor with a Draft from another round.
+    With ``allow_missing`` the missing round is accepted so the Draft starts
+    from its initial weights; it still never loads another round's checkpoint.
+
+    A fresh training start (``expected_round < 0`` or ``None``) restores
+    ``draft_latest.pt`` when the directory already has one, for example a Draft
+    warmed up by an earlier run using the same ``--draft-checkpoint-path``. The
+    rollout handshake rejects a mismatched Actor/Draft pair, so use a new
+    directory to start the Draft from its initial weights.
     """
     directory = Path(directory)
     if expected_round is not None and int(expected_round) >= 0:
@@ -315,6 +325,8 @@ def select_draft_checkpoint(directory: str | Path, expected_round: int | None) -
         others = sorted(directory.glob("draft_round_*.pt"))
         latest = directory / "draft_latest.pt"
         if others or latest.is_file():
+            if allow_missing:
+                return None
             available = [path.name for path in others] + ([latest.name] if latest.is_file() else [])
             raise RuntimeError(
                 f"External Draft checkpoint for round {int(expected_round)} is missing under {directory}; "
@@ -346,7 +358,7 @@ def restored_rollout_id_from_load(args: Namespace, loaded_rollout_id: int | None
     Mirrors ``vime.backends.megatron_utils.checkpoint._is_megatron_checkpoint``
     without importing Megatron from the Draft trainer.
     """
-    if loaded_rollout_id is None:
+    if loaded_rollout_id is None or getattr(args, "finetune", False):
         return None
     load_path = getattr(args, "load", None)
     if not load_path:
@@ -974,9 +986,10 @@ class ExternalDraftTrainer:
         # The Actor restores at its committed round; ask for the Draft version
         # saved in that round rather than whatever happens to be newest.
         expected_round = resolve_expected_draft_round(self.args, getattr(self, "restored_rollout_id", None))
-        path = select_draft_checkpoint(checkpoint_path, expected_round)
+        allow_missing = bool(getattr(self.args, "draft_allow_missing_checkpoint", False))
+        path = select_draft_checkpoint(checkpoint_path, expected_round, allow_missing=allow_missing)
         if path is None:
-            if expected_round >= 0 and not bool(getattr(self.args, "draft_allow_missing_checkpoint", False)):
+            if expected_round >= 0 and not allow_missing:
                 raise RuntimeError(
                     f"The Actor resumes at rollout {expected_round + 1} but no external Draft "
                     f"checkpoint was found under {checkpoint_path!r}. Point --draft-checkpoint-path "
