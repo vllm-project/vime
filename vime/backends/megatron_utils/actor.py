@@ -627,7 +627,7 @@ class MegatronTrainRayActor(TrainRayActor):
             self.sleep()
 
     @timer
-    def update_weights(self) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> None:
         if self.args.debug_train_only or self.args.debug_rollout_only:
             return
 
@@ -689,7 +689,7 @@ class MegatronTrainRayActor(TrainRayActor):
                         if ".draft_model." in name:
                             param.data = backup[name].to(param.device)
                 print_memory("before update_weights")
-                self.weight_updater.update_weights()
+                self.weight_updater.update_weights(resume_generation=resume_generation)
                 print_memory("after update_weights")
         finally:
             if wake_actor:

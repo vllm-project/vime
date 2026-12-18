@@ -647,7 +647,8 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     )
     sent = []
 
-    def send():
+    def send(*, resume_generation):
+        assert not resume_generation
         events.append("send")
         if fail_update:
             raise RuntimeError("sparse update failed")
@@ -662,11 +663,11 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     actor.wake_up = wake
     if fail_update:
         with pytest.raises(RuntimeError, match="sparse update failed"):
-            actor.update_weights()
+            actor.update_weights(resume_generation=False)
         assert events == ["wake", "actor", "send", "sleep"]
         return
 
-    actor.update_weights()
+    actor.update_weights(resume_generation=False)
     assert actor._active_model_tag == "actor"
     assert torch.equal(sent[0], original)
     expected_events = (
@@ -706,24 +707,31 @@ def test_sparse_update_restores_actor_before_seed_and_snapshot(
     assert torch.equal(snapshots[name], live.detach())
 
 
+@pytest.mark.parametrize("resume_generation", [True, False])
 @pytest.mark.parametrize(
     "interval,version,recovering,flush",
     [(0, 5, False, True), (0, 6, False, False), (2, 6, False, False), (2, 7, False, True), (0, 6, True, True)],
 )
-def test_sparse_cache_policy(interval, version, recovering, flush):
+def test_sparse_cache_policy(interval, version, recovering, flush, resume_generation):
     module = _cpu_updater_module()
     module.dist = SimpleNamespace(get_rank=lambda: 0)
     module.ray = SimpleNamespace(get=lambda refs: refs)
+    module.accelerator = SimpleNamespace(synchronize=lambda: None)
     updater = make_updater(module, flush_cache_interval=interval, update_weight_start_version=4)
     updater.weight_version = version
     updater._requires_full_seed = recovering
     engine = MagicMock()
     updater.rollout_engines = [engine]
     updater._client = MagicMock()
-    updater._begin_update()
-    engine.pause_generation.remote.assert_called_once_with(mode="abort" if flush else "in_place")
+    updater._begin_update(resume_generation=resume_generation)
+    expected_mode = "abort" if flush or not resume_generation else "in_place"
+    engine.pause_generation.remote.assert_called_once_with(mode=expected_mode)
     assert engine.flush_cache.remote.call_count == int(flush)
     updater._client.start_weight_update.assert_called_once_with()
+    engine.get_weight_version.remote.return_value = str(version)
+    updater._finish_update(resume_generation=resume_generation)
+    updater._client.finish_weight_update.assert_called_once_with(str(version))
+    assert engine.continue_generation.remote.call_count == int(resume_generation)
 
 
 def _local_failure_worker(rank, rendezvous):
@@ -763,7 +771,7 @@ def _local_failure_worker(rank, rendezvous):
             updater._iterator = object()
             value = float("nan") if rank == 1 and stage == "validation" else 1.0
             updater._index = None if stage == "probe" else [SimpleNamespace(param=torch.tensor([value]))]
-            updater._begin_update = lambda: None
+            updater._begin_update = lambda resume_generation: None
             updater._recover_before_payload = MagicMock()
             updater._seeded = stage != "snapshot"
             updater._send_seed = lambda u=updater: setattr(u, "_payload_started", rank == 0)
@@ -777,7 +785,7 @@ def _local_failure_worker(rank, rendezvous):
                 if rank == 1:
                     assert module.logger.exception.call_args.args[1:] == (2, rank, "snapshot allocation/copy")
             else:
-                updater._recover_before_payload.assert_called_once_with()
+                updater._recover_before_payload.assert_called_once_with(resume_generation=True)
             assert module.logger.exception.call_count == int(rank == 1)
             module.exchange_slot_tables.assert_not_called()
             module.gather_and_consume.assert_not_called()

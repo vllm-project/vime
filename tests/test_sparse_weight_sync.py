@@ -350,7 +350,7 @@ def make_updater(module, **args):
 @pytest.fixture
 def updater(monkeypatch):
     instance = make_updater(updater_module)
-    instance._begin_update = lambda: None
+    instance._begin_update = lambda resume_generation: None
     instance._ensure_export_index = lambda: None
     monkeypatch.setattr(updater_module, "validate_export_weights", lambda index: None)
     instance._sync_update_state = lambda error: (error is not None, instance._payload_started)
@@ -472,7 +472,7 @@ def test_suspend_connect_update_preserves_only_verified_baseline(
     sent = []
     updater._send_sparse_delta = lambda: sent.append("delta")
     updater._send_seed = lambda: sent.append("seed")
-    updater._finish_update = lambda: None
+    updater._finish_update = lambda resume_generation: None
     updater.update_weights()
     assert sent == [expected_send]
 
@@ -589,10 +589,11 @@ def _run_publish_failure_regression():
                     update_weight_delta_batch_diff=1,
                     update_weight_buffer_size=8,
                 )
-                instance._begin_update = instance._ensure_export_index = lambda: None
+                instance._begin_update = lambda resume_generation: None
+                instance._ensure_export_index = lambda: None
                 recovered, finished, visited, sent = [], [], [], []
-                instance._recover_before_payload = lambda recovered=recovered: recovered.append(True)
-                instance._finish_update = lambda finished=finished: finished.append(True)
+                instance._recover_before_payload = lambda resume_generation, out=recovered: out.append(True)
+                instance._finish_update = lambda resume_generation, out=finished: out.append(True)
 
                 def send(patches, sent=sent, failure=failure):
                     sent.extend(patches)
@@ -849,7 +850,7 @@ def test_sparse_updates_do_not_replay_seed(updater):
     finishes = []
     updater._send_sparse_delta = lambda: None
     updater._send_seed = lambda: pytest.fail("steady updates must not replay seed")
-    updater._finish_update = lambda: finishes.append(updater.weight_version)
+    updater._finish_update = lambda resume_generation: finishes.append(updater.weight_version)
     for _ in range(3):
         updater.update_weights()
     assert finishes == [2, 3, 4]
@@ -864,7 +865,7 @@ def test_sparse_ci_rejects_stale_receiver_before_resume(updater, monkeypatch):
     ]
     monkeypatch.setattr(updater_module.ray, "get", lambda refs: refs)
     with pytest.raises(RuntimeError, match="expected receiver version 1"):
-        updater._finish_update()
+        updater._finish_update(resume_generation=True)
 
 
 @pytest.mark.unit
@@ -884,7 +885,7 @@ def test_sparse_ppo_ci_payload(updater, monkeypatch, step, seed, payload, valid)
     )
     updater.weight_version = step
     updater._seeded = not seed
-    updater._finish_update = lambda: None
+    updater._finish_update = lambda resume_generation: None
     updater._send_seed = updater._send_sparse_delta = lambda: setattr(updater, "_payload_started", payload)
     monkeypatch.setattr(updater_module, "prime_delta_snapshots", lambda *args, **kwargs: None)
     monkeypatch.setattr(updater_module.accelerator, "synchronize", lambda: None)
@@ -898,7 +899,7 @@ def test_nan_guard_precedes_payload_and_snapshots(updater, monkeypatch, seeded):
     updater._index = [SimpleNamespace(param=torch.tensor([float("nan")]))]
     monkeypatch.setattr(updater_module, "validate_export_weights", megatron_delta_export.validate_export_weights)
     recovered = []
-    updater._recover_before_payload = lambda: recovered.append(True)
+    updater._recover_before_payload = lambda resume_generation: recovered.append(resume_generation)
     updater._send_seed = lambda: pytest.fail("NaN seed must not be sent")
     updater._send_sparse_delta = lambda: pytest.fail("NaN delta must not be sent")
     monkeypatch.setattr(updater_module, "prime_delta_snapshots", lambda *a, **kw: pytest.fail("snapshot changed"))
@@ -924,9 +925,9 @@ def test_update_failure_preserves_safe_state(updater, phase):
 
     updater._send_sparse_delta = send
     updater._ensure_export_index = fail if phase == "prepare" else lambda: None
-    updater._recover_before_payload = lambda: recovered.append(True)
-    updater._finish_update = (
-        fail if phase == "finish" else lambda: pytest.fail("failed update must not resume generation")
+    updater._recover_before_payload = lambda resume_generation: recovered.append(resume_generation)
+    updater._finish_update = lambda resume_generation: (
+        fail() if phase == "finish" else pytest.fail("failed update must not resume generation")
     )
     with pytest.raises(RuntimeError, match=f"{phase} failed"):
         updater.update_weights()

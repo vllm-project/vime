@@ -18,7 +18,7 @@ from vllm.distributed.weight_transfer.sparse_nccl_engine import SparseWeightPatc
 
 from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
-from vime.utils.weight_sync import should_flush_cache
+from vime.utils.weight_sync import should_flush_cache, weight_update_pause_mode
 
 from ..delta_sync.megatron_delta_export import (
     build_local_export_index,
@@ -274,20 +274,20 @@ class UpdateWeightFromSparse:
             # Wake-up can recreate WORLD. None would route the row to the local-only path.
             record.gather_group = dist.group.WORLD
 
-    def _begin_update(self) -> None:
+    def _begin_update(self, *, resume_generation: bool) -> None:
         if dist.get_rank() != 0:
             return
         assert self._client is not None
         flush = self._requires_full_seed or should_flush_cache(
             self.args.flush_cache_interval, self.weight_version, getattr(self.args, "update_weight_start_version", 0)
         )
-        mode = "abort" if flush else "in_place"
+        mode = weight_update_pause_mode(flush_cache=flush, resume_generation=resume_generation)
         ray.get([engine.pause_generation.remote(mode=mode) for engine in self.rollout_engines])
         if flush:
             ray.get([engine.flush_cache.remote() for engine in self.rollout_engines])
         self._client.start_weight_update()
 
-    def _finish_update(self) -> None:
+    def _finish_update(self, *, resume_generation: bool) -> None:
         if dist.get_rank() != 0:
             return
         assert self._client is not None
@@ -299,7 +299,8 @@ class UpdateWeightFromSparse:
                     f"Sparse weight sync expected receiver version {self.weight_version}, got {versions}"
                 )
         accelerator.synchronize()
-        ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
+        if resume_generation:
+            ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
 
     def _sync_update_state(self, error: BaseException | None) -> tuple[bool, bool]:
         """Replace the existing phase barrier with synchronized failure state."""
@@ -310,7 +311,7 @@ class UpdateWeightFromSparse:
         dist.all_reduce(state, op=dist.ReduceOp.MAX, group=get_gloo_group())
         return bool(state[0].item()), bool(state[1].item())
 
-    def _recover_before_payload(self) -> None:
+    def _recover_before_payload(self, *, resume_generation: bool) -> None:
         """Restore a no-payload session; reconnect before a new dense baseline."""
         cleanup_error = None
         if dist.get_rank() == 0:
@@ -324,7 +325,7 @@ class UpdateWeightFromSparse:
                     exc_info=True,
                 )
             try:
-                if cleanup_error is None and not self._requires_full_seed:
+                if resume_generation and cleanup_error is None and not self._requires_full_seed:
                     ray.get([engine.continue_generation.remote() for engine in self.rollout_engines])
             except Exception as error:
                 cleanup_error = error
@@ -421,7 +422,7 @@ class UpdateWeightFromSparse:
                 bucket.flush()
 
     @torch.no_grad()
-    def update_weights(self) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> None:
         if self._client is None:
             raise RuntimeError("Sparse weight sync updater is not connected")
         if self._failed:
@@ -434,13 +435,13 @@ class UpdateWeightFromSparse:
         self._payload_started = False
         begin_error: BaseException | None = None
         try:
-            self._begin_update()
+            self._begin_update(resume_generation=resume_generation)
         except BaseException as error:
             logger.exception("Sparse update %s failed on rank %s during begin", self.weight_version, dist.get_rank())
             begin_error = error
         failed, _ = self._sync_update_state(begin_error)
         if failed:
-            self._recover_before_payload()
+            self._recover_before_payload(resume_generation=resume_generation)
             dist.barrier(group=get_gloo_group())
             self._raise_synchronized_error(begin_error, "begin")
 
@@ -484,13 +485,13 @@ class UpdateWeightFromSparse:
                         "Sparse weight sync update failed after payload transmission began; generation remains paused"
                     )
             else:
-                self._recover_before_payload()
+                self._recover_before_payload(resume_generation=resume_generation)
             dist.barrier(group=get_gloo_group())
             self._raise_synchronized_error(phase_error, "prepare/publish")
 
         finish_error: BaseException | None = None
         try:
-            self._finish_update()
+            self._finish_update(resume_generation=resume_generation)
         except BaseException as error:
             logger.exception("Sparse update %s failed on rank %s during finish", self.weight_version, dist.get_rank())
             finish_error = error

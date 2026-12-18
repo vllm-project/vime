@@ -270,7 +270,7 @@ def run_e2e(args):
                 self._seed_baseline = self._baseline_state()
             super().sleep()
 
-        def update_weights(self):
+        def update_weights(self, *, resume_generation: bool = True):
             updater = self.weight_updater
             root = self._rank == 0
             publish = updater._publish_flush
@@ -306,7 +306,7 @@ def run_e2e(args):
             updater._publish_flush = observe
             updater._send_seed = observe_seed
             try:
-                super().update_weights()
+                super().update_weights(resume_generation=resume_generation)
             finally:
                 updater._publish_flush = publish
                 updater._send_seed = send_seed
@@ -411,7 +411,9 @@ def run_e2e(args):
             actor, _ = create_training_models(args, pgs, manager, actor_cls=OracleTrainActor)
         finally:
             faulthandler.cancel_dump_traceback_later()
-        actor.update_weights()
+        actor.update_weights(resume_generation=not startup.weight_check_prepared)
+        if startup.weight_check_prepared:
+            ray.get(manager.finish_weight_check.remote())
         ray.get(manager.training_ready.remote())
         for rollout_id in range(args.start_rollout_id, args.num_rollout):
             data = ray.get(manager.generate.remote(rollout_id))

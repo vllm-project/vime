@@ -16,7 +16,7 @@ from tqdm import tqdm
 from vime.utils import accelerator
 from vime.utils.distributed_utils import get_gloo_group
 from vime.utils.types import ParamInfo
-from vime.utils.weight_sync import should_flush_cache
+from vime.utils.weight_sync import should_flush_cache, weight_update_pause_mode
 
 from ..dspark.export import export_dspark_model_weights
 from ..megatron_to_hf import convert_to_hf
@@ -353,7 +353,7 @@ class UpdateWeightFromTensor:
         accelerator.empty_cache()
 
     @torch.no_grad()
-    def update_weights(self) -> None:
+    def update_weights(self, *, resume_generation: bool = True) -> None:
         """
         version++, pause generation, optionally flush caches, process buckets.
         """
@@ -364,7 +364,9 @@ class UpdateWeightFromTensor:
         if self.rank == 0:
             ray.get(
                 [
-                    engine.pause_generation.remote(mode="abort" if flush_cache else "in_place")
+                    engine.pause_generation.remote(
+                        mode=weight_update_pause_mode(flush_cache=flush_cache, resume_generation=resume_generation)
+                    )
                     for engine in self._all_rollout_engines
                 ]
             )
@@ -408,7 +410,8 @@ class UpdateWeightFromTensor:
                     post_process_quantization=True,
                     rollout_engines=self._all_rollout_engines,
                 )
-            ray.get([engine.continue_generation.remote() for engine in self._all_rollout_engines])
+            if resume_generation:
+                ray.get([engine.continue_generation.remote() for engine in self._all_rollout_engines])
         dist.barrier(group=get_gloo_group())
 
     def _update_rollout_weights(self, megatron_local_weights, *, draft: bool) -> None:
