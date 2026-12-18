@@ -99,6 +99,7 @@ def execute():
         "--rollout-num-gpus-per-engine 4 "
         "--vllm-gpu-memory-utilization 0.7 "
         f"--vllm-cudagraph-capture-sizes {capture_sizes} "
+        "--vllm-enable-expert-parallel "
         "--vllm-max-model-len 10240 "
     )
 
@@ -114,7 +115,13 @@ def execute():
         "--qwen-gdn-implementation fused_tp "
     )
 
-    runtime_args = "--actor-num-nodes 1 " "--actor-num-gpus-per-node 8 " "--rollout-num-gpus 8 " "--ci-test "
+    runtime_args = (
+        "--train-backend megatron "
+        "--actor-num-nodes 1 "
+        "--actor-num-gpus-per-node 8 "
+        "--rollout-num-gpus 8 "
+        "--ci-test "
+    )
 
     train_args = (
         checkpoint_args
@@ -138,8 +145,9 @@ def execute():
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             "DISABLE_L2_CACHE": "1",
             "VLLM_USE_AOT_COMPILE": "0",
-            "HCCL_BUFFSIZE": "512",
-            "HCCL_BUFFSIZE_EP": "512",
+            "HCCL_BUFFSIZE": "1024",
+            "HCCL_BUFFSIZE_EP": "2048",
+            "TASK_QUEUE_ENABLE": "1",
         },
         num_rollout=NUM_ROLLOUT,
     )
