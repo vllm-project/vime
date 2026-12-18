@@ -460,6 +460,8 @@ def make_vime_validate_args(**overrides):
         update_weight_disk_dir=None,
         update_weight_local_checkpoint_dir=None,
         update_weight_mode="full",
+        update_weight_delta_batch_diff=32,
+        update_weight_delta_batch_gather=32,
         rollout_temperature=1.0,
     )
     values.update(overrides)
@@ -770,7 +772,69 @@ def test_update_weight_delta_disk_is_valid(monkeypatch):
 
 
 @pytest.mark.unit
-def test_update_weight_delta_requires_disk_transport(monkeypatch):
+@pytest.mark.parametrize(
+    "script, sparse_ppo, estimator, num_gpus, num_rollout",
+    [
+        ("test_qwen3_4B_npu.py", False, "grpo", 8, 3),
+        ("test_qwen3_4B_npu.py", True, "ppo", 8, 3),
+        ("test_qwen3_4B_ppo_disaggregate.py", False, "ppo", 8, 2),
+        ("test_qwen3_4B_ppo_disaggregate.py", True, "ppo", 4, 3),
+    ],
+)
+def test_qwen3_4b_smoke_modes(monkeypatch, script, sparse_ppo, estimator, num_gpus, num_rollout):
+    from vime.utils import external_utils
+
+    commands = []
+    launcher = types.ModuleType("vime.utils.external_utils.command_utils")
+    launcher.execute_train = lambda **kwargs: commands.append(kwargs)
+    launcher.get_default_wandb_args = lambda _: ""
+    monkeypatch.setitem(sys.modules, launcher.__name__, launcher)
+    monkeypatch.setattr(external_utils, "command_utils", launcher, raising=False)
+    test = runpy.run_path(str(Path(__file__).with_name(script)))
+    test["execute"](sparse_ppo=sparse_ppo)
+
+    [command] = commands
+    assert command["num_gpus_per_node"] == num_gpus
+    module = load_vime_arguments_module(monkeypatch)
+    parser = module.get_vime_extra_args_provider()(argparse.ArgumentParser(allow_abbrev=False))
+    cli = shlex.split(command["train_args"])
+    args, _ = parser.parse_known_args(cli)
+    assert args.ci_test
+    assert args.actor_num_gpus_per_node == args.rollout_num_gpus == num_gpus // 2
+    assert args.num_rollout == num_rollout
+    assert args.num_critic_only_steps == (1 if estimator == "ppo" else 0)
+    assert args.advantage_estimator == estimator
+    assert args.update_weight_mode == ("delta" if sparse_ppo else "full")
+    assert args.update_weight_transport == ("sparse" if sparse_ppo else "nccl")
+    if sparse_ppo:
+        assert Path(args.load) == Path(args.ref_load) == Path(args.hf_checkpoint)
+        assert "--no-load-optim" in cli
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("estimator", ["ppo", "grpo"])
+@pytest.mark.parametrize("platform", ["cuda", "npu"])
+def test_sparse_training_offload_with_and_without_critic(monkeypatch, estimator, platform):
+    from vime.utils import accelerator
+
+    monkeypatch.setattr(accelerator, "_ACCELERATOR", None)
+    monkeypatch.setenv("VIME_ACCELERATOR", platform)
+    module = load_vime_arguments_module(monkeypatch)
+    args = make_vime_validate_args(
+        update_weight_mode="delta",
+        update_weight_transport="sparse",
+        advantage_estimator=estimator,
+        offload_train=True if estimator == "grpo" else None,
+    )
+
+    args, _ = module.vime_validate_args(args)
+    assert args.update_weight_transport == "sparse"
+    assert args.offload_train
+    assert args.use_critic == (estimator == "ppo")
+
+
+@pytest.mark.unit
+def test_update_weight_delta_rejects_dense_transport(monkeypatch):
     module = load_vime_arguments_module(monkeypatch)
     args = make_vime_validate_args(
         update_weight_mode="delta",

@@ -36,3 +36,10 @@ def hccl_trainer_init_info(**kwargs: Any) -> Any:
     from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLTrainerInitInfo
 
     return HCCLTrainerInitInfo(**kwargs)
+
+
+def sparse_hccl_trainer_init_info(**kwargs: Any) -> Any:
+    _load_vllm_ascend()
+    from vllm_ascend.distributed.weight_transfer.sparse_hccl_engine import SparseHCCLTrainerInitInfo
+
+    return SparseHCCLTrainerInitInfo(**kwargs)

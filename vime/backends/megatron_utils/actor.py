@@ -188,7 +188,10 @@ class MegatronTrainRayActor(TrainRayActor):
             and not self.args.colocate
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
-            self.weight_updater.disconnect_rollout_engines()
+            if hasattr(self.weight_updater, "suspend_rollout_engines"):
+                self.weight_updater.suspend_rollout_engines()
+            else:
+                self.weight_updater.disconnect_rollout_engines()
         destroy_process_groups()
 
         torch_memory_saver.pause()
@@ -651,40 +654,48 @@ class MegatronTrainRayActor(TrainRayActor):
                 logger.info("No updatable vLLM engines are running; skip weight update.")
             return
 
-        if reconnect_rollout_engines:
+        # Updaters that read live shards need model allocations back before export.
+        requires_live_weights = getattr(self.weight_updater, "requires_live_weights", False)
+        wake_actor = reconnect_rollout_engines or (self.args.offload_train and requires_live_weights)
+        if wake_actor:
             self.wake_up()
         elif self.args.offload_train:
             reload_process_groups()
 
-        if num_new_engines > 0 or reconnect_rollout_engines:
-            # A replacement trainer must reconnect even to surviving engines;
-            # their previous update groups belonged to the old trainer ranks.
-            self.weight_updater.connect_rollout_engines(
-                rollout_engines,
-                rollout_engine_lock,
-                engine_gpu_counts=engine_gpu_counts,
-                engine_gpu_offsets=engine_gpu_offsets,
-                engine_parallel_configs=engine_parallel_configs,
-            )
-            dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
-                # Clear connection markers only after every rank is connected.
-                ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
+        try:
+            # The active actor can be newer than its backup. Only restore when switching roles.
+            if requires_live_weights and self._active_model_tag != "actor":
+                self._switch_model("actor")
 
-        with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
-            if self.args.dspark_enabled and self.args.offload_train:
-                backup = self.weights_backuper.get("actor")
-                for name, param in named_params_and_buffers(self.args, self.model):
-                    if ".draft_model." in name:
-                        param.data = backup[name].to(param.device)
-            print_memory("before update_weights")
-            self.weight_updater.update_weights(resume_generation=resume_generation)
-            print_memory("after update_weights")
+            if num_new_engines > 0 or reconnect_rollout_engines:
+                # A replacement trainer must reconnect even to surviving engines;
+                # their previous update groups belonged to the old trainer ranks.
+                self.weight_updater.connect_rollout_engines(
+                    rollout_engines,
+                    rollout_engine_lock,
+                    engine_gpu_counts=engine_gpu_counts,
+                    engine_gpu_offsets=engine_gpu_offsets,
+                    engine_parallel_configs=engine_parallel_configs,
+                )
+                dist.barrier(group=get_gloo_group())
+                if dist.get_rank() == 0:
+                    # Clear connection markers only after every rank is connected.
+                    ray.get(self.rollout_manager.clear_updatable_num_new_engines.remote())
 
-        if reconnect_rollout_engines:
-            self.sleep()
-        elif self.args.offload_train:
-            destroy_process_groups()
+            with torch_memory_saver.disable() if self.args.offload_train else nullcontext():
+                if self.args.dspark_enabled and self.args.offload_train:
+                    backup = self.weights_backuper.get("actor")
+                    for name, param in named_params_and_buffers(self.args, self.model):
+                        if ".draft_model." in name:
+                            param.data = backup[name].to(param.device)
+                print_memory("before update_weights")
+                self.weight_updater.update_weights(resume_generation=resume_generation)
+                print_memory("after update_weights")
+        finally:
+            if wake_actor:
+                self.sleep()
+            elif self.args.offload_train:
+                destroy_process_groups()
 
     def load_other_checkpoint(self, model_tag: str, path: str) -> None:
         old_args = (
