@@ -116,7 +116,9 @@ SUITES = {
         ),
         Case("test_qwen3_4B_npu.py", A5_8),
     ],
-    "nightly": [],
+    "nightly": [
+        Case("performance/test_qwen3_5_35B_A3B.py", A3_16, timeout_in_minutes=2880),
+    ],
 }
 
 
@@ -227,6 +229,13 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
+    if suite == "nightly":
+        # baseline json + charts + judgement json are the guard's outputs
+        step["artifact_paths"] = [
+            "tests/performance/test_*_baseline.json",
+            "perf_output/*.png",
+            "perf_output/*.json",
+        ]
     return step
 
 
