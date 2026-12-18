@@ -68,4 +68,4 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 注意 MTP 训练需要一个包含了 MTP 权重的 checkpoint，所以在将 huggingface checkpoint 转为 torch dist 时，也需要加上 `--mtp-num-layers 1`。
 
-外部 draft model 的训练还在 WIP。
+也可以训练 *外部* draft model —— 即使用独立训练器的 DSpark 或 EAGLE3 draft，而不是 target model 的 MTP 层 —— 该功能通过 `--enable-external-draft-training` 开启。它要求 Actor 与 rollout 各自使用独立的设备，并进行全量权重发布。模块结构、支持的配置以及如何新增算法，请参见[包内指南](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)。

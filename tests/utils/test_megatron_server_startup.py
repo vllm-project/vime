@@ -87,5 +87,80 @@ def test_ray_train_group_create_registers_with_sample_manager(
     worker.set_rollout_manager.remote.assert_called_once_with(manager_handle)
 
 
+class _UpdateHandle:
+    def __init__(self, result):
+        self._result = result
+
+    @property
+    def update_weights(self):
+        return SimpleNamespace(remote=lambda **kwargs: self._result)
+
+
+def _group_returning(result, **overrides):
+    group = object.__new__(actor_group.RayTrainGroup)
+    group.role = "actor"
+    group.args = Namespace(update_weight_mode="distributed", update_weight_transport="nccl")
+    group._actor_handlers = [_UpdateHandle(result)]
+    return group
+
+
+@pytest.mark.unit
+def test_update_weights_reports_whether_engines_received_weights(monkeypatch):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+
+    assert _group_returning(True).update_weights() is True
+    assert _group_returning(None).update_weights() is False
+
+
+@pytest.mark.unit
+def test_disk_update_keeps_version_when_no_engine_updated(monkeypatch):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+    group = object.__new__(actor_group.RayTrainGroup)
+    group.role = "actor"
+    group.args = Namespace(
+        update_weight_mode="full",
+        update_weight_transport="disk",
+        update_weight_disk_dir="/nonexistent",
+        release_train=False,
+        update_weight_disk_keep_files=True,
+    )
+    group._disk_weight_version = 3
+    group._actor_handlers = [_UpdateHandle(None)]
+
+    assert group.update_weights() is False
+    assert group._disk_weight_version == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("result", [False, None])
+def test_incomplete_disk_publication_keeps_version_and_skips_reload(monkeypatch, result):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+    group = object.__new__(actor_group.RayTrainGroup)
+    group.role = "actor"
+    group.args = Namespace(
+        update_weight_mode="full",
+        update_weight_transport="disk",
+        update_weight_disk_dir="/nonexistent",
+        release_train=False,
+        update_weight_disk_keep_files=True,
+    )
+    group._disk_weight_version = 3
+    group._actor_handlers = [_UpdateHandle(True), _UpdateHandle(result)]
+    group._reload_rollout_weights_from_disk = Mock()
+
+    assert group.update_weights() is False
+    assert group._disk_weight_version == 3
+    group._reload_rollout_weights_from_disk.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("result", [False, None])
+def test_incomplete_distributed_publication_reports_failure(monkeypatch, result):
+    monkeypatch.setattr(actor_group.ray, "get", lambda value: value)
+    group = _group_returning(result)
+
+    assert group.update_weights() is False
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

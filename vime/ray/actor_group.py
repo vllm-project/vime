@@ -100,6 +100,8 @@ class RayTrainGroup:
             env_vars["TMS_INIT_ENABLE"] = "1"
             env_vars["TMS_INIT_ENABLE_CPU_BACKUP"] = "1"
 
+        # Unconditional: the backend-specific override (current()) must apply
+        # whether or not training offload is enabled.
         env_vars = device_env.current().train_actor_env(self.args, env_vars)
 
         # We cannot do routing replay for critic.
@@ -153,7 +155,8 @@ class RayTrainGroup:
         """Do one rollout training. Returns a list of Ray refs (one per worker).
 
         For critics, each ref resolves to ``{"values": [cpu tensors...]}`` (or ``{}``
-        for non-last-PP-stage workers). Actor refs resolve to ``None``.
+        for non-last-PP-stage workers). Actors normally resolve to ``None``; when
+        external Draft collection is enabled they return feature manifests.
 
         ``external_data`` may be a list (one item per worker) or a single dict
         broadcast to all workers.
@@ -179,23 +182,55 @@ class RayTrainGroup:
             self.args.no_load_optim = self.args.no_save_optim
             self.args.no_load_rng = False
 
-    def update_weights(self, *, resume_generation: bool = True) -> None:
-        """Publish actor weights; disk reload is coordinated after all ranks save."""
+    def update_weights(self, *, resume_generation: bool = True) -> bool:
+        """Publish actor weights; disk reload is coordinated after all ranks save.
+
+        Returns whether the engines actually received the new weights.  An Actor
+        skips the update when no updatable engine is running, and the caller
+        must not commit a Draft publication that never happened.
+        """
         if not self._full_disk_weight_update_enabled():
-            ray.get(
+            results = ray.get(
                 [actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers]
             )
-            return
+            return all(result is True for result in results)
 
         weight_version = self._disk_weight_version + 1
         disk_weight_dir = Path(self.args.update_weight_disk_dir) / f"weight_v{weight_version:06d}"
-        ray.get([actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers])
+        results = ray.get(
+            [actor.update_weights.remote(resume_generation=resume_generation) for actor in self._actor_handlers]
+        )
+        if not all(result is True for result in results):
+            return False
         self._disk_weight_version = weight_version
         if self._release_train_enabled():
             self.release()
         self._reload_rollout_weights_from_disk(
             disk_weight_dir, str(weight_version), resume_generation=resume_generation
         )
+        return True
+
+    def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
+        """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""
+        if not self._actor_handlers:
+            raise RuntimeError("Cannot stage external Draft weights before Actor creation")
+        ray.get(
+            [
+                actor.set_external_draft_weights.remote(
+                    weights_ref if rank == 0 else None,
+                    draft_version,
+                )
+                for rank, actor in enumerate(self._actor_handlers)
+            ]
+        )
+
+    def get_weight_version(self) -> int:
+        if not self._actor_handlers:
+            return int(self._disk_weight_version)
+        versions = ray.get([actor.get_weight_version.remote() for actor in self._actor_handlers])
+        if len(set(int(value) for value in versions)) != 1:
+            raise RuntimeError(f"Actor weight versions diverged across ranks: {versions}")
+        return int(versions[0])
 
     def onload(self):
         return ray.get([actor.wake_up.remote() for actor in self._actor_handlers])
