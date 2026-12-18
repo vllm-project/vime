@@ -27,19 +27,30 @@ def _extract_letter_from_response(response: str, valid_letters: Iterable[str]) -
         return None
 
     text = _strip_chain_of_thought(response)
+    valid_letters = {letter.upper() for letter in valid_letters}
+
+    # Keywords are case-insensitive, the option letter is not: with a
+    # case-insensitive letter group "the answer is clearly B" reads as C.
+    # Patterns are tried from the most to the least explicit statement, and the
+    # last valid match of a pattern wins because replies usually discuss the
+    # options before they state the answer.
+    # Common adverbs are allowed after "is" so "the answer is clearly B" is
+    # still read by the answer pattern and does not fall through to a ruled
+    # out "Option A" later in the reply.
+    adverb = r"(?i:clearly|obviously|definitely|certainly|surely|indeed|actually|probably|likely|therefore|thus|hence)"
+    letter = r"[\(\[*]*([A-Z])\b"
+    separator = r"(?:\s*(?i:is)\b)?(?:\s*" + adverb + r"\b,?)*\s*:?\s*"
     patterns = [
-        r"(?:answer|option|choice)\s*(?:is|:)?\s*([A-Z])",
-        r"([A-Z])\s*(?:is\s*(?:the)?\s*correct)",
-        r"final\s*(?:answer|option)\s*(?:is|:)?\s*([A-Z])",
+        r"(?i:\bfinal\s+(?:answer|option|choice))" + separator + letter,
+        r"(?i:\banswer)" + separator + letter,
+        r"\b([A-Z])\b[)\]*]*\s*(?i:is\s+(?:" + adverb + r"\s+)?(?:the\s+)?correct)",
+        r"(?i:\b(?:option|choice))" + separator + letter,
     ]
 
-    valid_letters = {letter.upper() for letter in valid_letters}
     for pattern in patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
-        if match:
-            letter = match.group(1).upper()
-            if letter in valid_letters:
-                return letter
+        matches = [m.group(1) for m in re.finditer(pattern, text) if m.group(1) in valid_letters]
+        if matches:
+            return matches[-1]
 
     # Fallback: last standalone capital letter that is valid.
     candidates = re.findall(r"\b([A-Z])\b", text)
