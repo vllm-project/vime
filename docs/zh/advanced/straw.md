@@ -2,7 +2,7 @@
 
 [straw](https://github.com/zhuzilin/straw) 为 vime 提供基于文件系统的队列和打包张量存储，持久化 prompt 任务、partial rollout、已完成 sample 和训练 batch。多机上的生成与训练进程可以并行读写载荷，Ray 负责传递控制消息和引用。
 
-当前支持的共享文件系统是 JuiceFS，所有节点必须以相同绝对路径挂载存储池。包括 NFS 在内的其他网络文件系统，需要单独验证锁、可见性和持久性。
+当前支持的共享文件系统是 [JuiceFS](https://juicefs.com/docs/zh/community/introduction/)，所有节点必须以相同绝对路径挂载存储池。包括 NFS 在内的其他网络文件系统，需要单独验证锁、可见性和持久性。
 
 ## 启用方式
 

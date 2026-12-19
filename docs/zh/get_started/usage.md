@@ -396,7 +396,7 @@ vime 支持不同程度的自定义数据生成（rollout）。
 
 ### 持久化 rollout 队列和分布式 fully async
 
-默认 rollout 传输为 Ray `object-store`，不需要共享目录。`--rollout-data-transport nixl` 选择 Ray 的 NIXL 张量传输。需要跨机持久化队列和打包张量存储时，使用 [straw](../advanced/straw.md) 和共享 JuiceFS 目录。
+默认 rollout 传输为 Ray `object-store`，不需要共享目录。`--rollout-data-transport nixl` 选择 Ray 的 NIXL 张量传输。需要跨机持久化队列和打包张量存储时，使用 [straw](../advanced/straw.md) 和共享 [JuiceFS](https://juicefs.com/docs/zh/community/introduction/) 目录。
 
 启用使用 straw 的分布式 fully async rollout：
 
