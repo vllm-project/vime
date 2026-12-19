@@ -50,12 +50,10 @@ def load_cp_aux_batch(
     if len(starts) != n:
         raise ValueError(f"start_positions length ({len(starts)}) != {n}")
 
-    from vllm.distributed.aux_output_connector.object_store import (
-        cp_token_ranges,
-        read_aux_hidden_states_batch,
-        read_aux_spans_batch,
-        verify_aux_rows,
-    )
+    from vllm.distributed.aux_output_connector import object_store as aux_os
+
+    cp_token_ranges = aux_os.cp_token_ranges
+    verify_aux_rows = aux_os.verify_aux_rows
 
     spans_list = [extract_token_aux_objects(ao) for ao in aux_objects_list]
     if token_ranges_list is not None:
@@ -72,12 +70,17 @@ def load_cp_aux_batch(
             for sl, s0 in zip(seq_lens, starts, strict=True)
         ]
     resolved = store if store is not None else get_process_aux_object_store(object_store, object_store_extra_config)
-    if field == "hidden_states":
-        results = read_aux_hidden_states_batch(
+    read_tensors_batch = getattr(aux_os, "read_aux_tensors_batch", None)
+    if read_tensors_batch is not None:
+        results = read_tensors_batch(
+            resolved, spans_list, field, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list
+        )
+    elif field == "hidden_states":
+        results = aux_os.read_aux_hidden_states_batch(
             resolved, spans_list, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list
         )
     else:
-        raw = read_aux_spans_batch(
+        raw = aux_os.read_aux_spans_batch(
             resolved, spans_list, field=field, timeout_s=timeout_s, out=out, token_ranges_list=ranges_list
         )
         results = [(torch.from_numpy(np.ascontiguousarray(rows)), tids, pos) for rows, tids, pos, _ in raw]
