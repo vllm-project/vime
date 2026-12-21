@@ -101,6 +101,7 @@ def execute():
         f"--vllm-cudagraph-capture-sizes {capture_sizes} "
         "--vllm-enable-expert-parallel "
         "--vllm-max-model-len 10240 "
+        "--vllm-enable-sleep-mode "
     )
 
     model_args = (
