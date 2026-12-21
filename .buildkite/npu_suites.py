@@ -90,6 +90,7 @@ class Case:
     env: dict = field(default_factory=dict)
     timeout_in_minutes: int = 180
     precheck_script: str = ""
+    name: str = ""
 
 
 SUITES = {
@@ -117,7 +118,41 @@ SUITES = {
         Case("test_qwen3_4B_npu.py", A5_8),
     ],
     "nightly": [
-        Case("performance/test_qwen3_5_35B_A3B.py", A3_16, timeout_in_minutes=2880),
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": "run1"},
+            timeout_in_minutes=2880,
+            name="run1",
+        ),
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": "run2"},
+            timeout_in_minutes=2880,
+            name="run2",
+        ),
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": "run3"},
+            timeout_in_minutes=2880,
+            name="run3",
+        ),
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": "run4"},
+            timeout_in_minutes=2880,
+            name="run4",
+        ),
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": "run5"},
+            timeout_in_minutes=2880,
+            name="run5",
+        ),
     ],
 }
 
@@ -217,6 +252,8 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
     command = "bash -c '" + "\n".join(commands) + "'"
 
     label = f":fire: {suite} [{case.preset.variant.upper()} {case.preset.resource_class}]: {case.script} {case.extra_args}".rstrip()
+    if case.name:
+        label = f"{label} [{case.name}]"
     step = {
         "label": label,
         "command": command,
