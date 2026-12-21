@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import abc
 import os
+from collections.abc import Mapping
 from functools import cached_property
 from typing import Any
 from uuid import uuid4
@@ -231,6 +232,24 @@ class Accelerator(abc.ABC):
         if transport not in names:
             raise ValueError(f"Unknown weight transport: {transport!r}")
         return names[transport]
+
+    @classmethod
+    def vllm_pd_config(
+        cls,
+        worker_type: str,
+        bootstrap_port: int | None,
+        parallel_config: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], int | None]:
+        """Return the vLLM KV-transfer config and bootstrap port for a PD worker."""
+        if worker_type == "prefill":
+            assert bootstrap_port is not None, "Prefill requires disaggregation_bootstrap_port"
+        role = {"prefill": "kv_producer", "decode": "kv_consumer"}[worker_type]
+        return {"kv_connector": "MooncakeConnector", "kv_role": role}, bootstrap_port
+
+    @classmethod
+    def vllm_pd_router_kv_connector(cls, default: str) -> str:
+        """Return the PD router KV connector for this backend."""
+        return default
 
     ray_device_key = "GPU"
     """The Ray resource name this accelerator is advertised and scheduled under.

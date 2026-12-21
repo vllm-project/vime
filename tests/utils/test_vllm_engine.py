@@ -402,6 +402,42 @@ def test_compute_server_args_applies_worker_type_and_bootstrap_port(vllm_args):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("worker_type, role", [("prefill", "kv_producer"), ("decode", "kv_consumer")])
+def test_compute_server_args_selects_pd_connector_per_accelerator(vllm_args, monkeypatch, worker_type, role):
+    vllm_args.rollout_external = False
+    vllm_args.rollout_num_gpus_per_engine = 8
+    overrides = {
+        "pipeline_parallel_size": 2,
+        "prefill_context_parallel_size": 2,
+        "data_parallel_size": 2,
+    }
+    results = {}
+    for device in ("cuda", "npu"):
+        monkeypatch.setenv("VIME_ACCELERATOR", device)
+        monkeypatch.setattr(mod.accelerator, "_ACCELERATOR", None)
+        server_args, _ = mod._compute_server_args(
+            vllm_args,
+            rank=0,
+            dist_init_addr=None,
+            host="127.0.0.1",
+            port=8000,
+            worker_type=worker_type,
+            disaggregation_bootstrap_port=12345,
+            vllm_overrides=overrides,
+        )
+        results[device] = (
+            server_args["kv_transfer_config"],
+            server_args["_disaggregation_bootstrap_port"],
+        )
+
+    assert results["cuda"] == ({"kv_connector": "MooncakeConnector", "kv_role": role}, 12345)
+    assert results["npu"] == (
+        {"kv_connector": "MooncakePullConnector", "kv_role": role, "kv_port": 12345},
+        12345 + 8,
+    )
+
+
+@pytest.mark.unit
 def test_compute_server_args_allows_mooncake_group_override(vllm_args):
     config = {
         "kv_connector": "MooncakeConnector",
