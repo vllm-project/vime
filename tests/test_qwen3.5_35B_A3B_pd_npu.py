@@ -156,6 +156,9 @@ def execute(ref_load: str):
             "VLLM_USE_AOT_COMPILE": "0",
             "HCCL_BUFFSIZE": "512",
             "HCCL_BUFFSIZE_EP": "512",
+            "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
+            "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
+            "ASCEND_RT_VISIBLE_DEVICES": os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7"),
         },
     )
 
