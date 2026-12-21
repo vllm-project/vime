@@ -53,3 +53,15 @@ class CUDAAccelerator(TorchAccelerator):
         if capability == "requires_cpu_initialization":
             return torch.version.hip is not None
         return super().supports(capability)
+
+    @classmethod
+    def weight_transfer_backend(cls, transport: str) -> str:
+        if transport == "sparse":
+            return "sparse_nccl"
+        return super().weight_transfer_backend(transport)
+
+    @classmethod
+    def weight_transfer_init_info_qualname(cls, transport: str) -> str:
+        if transport == "sparse":
+            return "vllm.distributed.weight_transfer.sparse_nccl_engine.SparseNCCLTrainerInitInfo"
+        return super().weight_transfer_init_info_qualname(transport)

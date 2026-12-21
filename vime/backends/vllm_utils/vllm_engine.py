@@ -34,6 +34,7 @@ from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
 from vime.utils.model_config import vllm_model_config_overrides
+from vime.utils.weight_sync import normalize_weight_transport
 
 logger = logging.getLogger(__name__)
 
@@ -889,9 +890,11 @@ def _compute_server_args(
     ):
         kwargs["max_model_len"] = args.rollout_max_context_len
 
-    kwargs["weight_transfer_config"] = {
-        "backend": accelerator.weight_transfer_backend("ipc" if args.colocate else "distributed")
-    }
+    transport = "ipc" if args.colocate else "distributed"
+    if normalize_weight_transport(getattr(args, "update_weight_transport", "nccl")) == "sparse":
+        transport = "sparse"
+    weight_backend = accelerator.weight_transfer_backend(transport)
+    kwargs["weight_transfer_config"] = {"backend": weight_backend}
 
     if worker_type == "encoder":
         # vLLM EPD producers have no language-model KV cache groups. Prefix
@@ -933,6 +936,14 @@ def _compute_server_args(
             kwargs[key] = value
         if "model_path" in vllm_overrides:
             kwargs["model"] = str(vllm_overrides["model_path"])
+
+    if transport == "sparse":
+        config = kwargs["weight_transfer_config"]
+        if not isinstance(config, dict) or config.get("backend") != weight_backend:
+            raise ValueError(
+                f"Sparse updates require weight_transfer_config.backend={weight_backend!r} on rollout rank {rank}. "
+                "Remove the conflicting weight_transfer_config override from --vllm-config."
+            )
 
     if (
         getattr(args, "check_weight_update_equal", False)

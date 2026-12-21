@@ -1,3 +1,4 @@
+import argparse
 import os
 import shlex
 
@@ -20,7 +21,7 @@ def prepare():
     U.exec_command("hf download --repo-type dataset zhuzilin/dapo-math-17k " f"--local-dir {dataset_dir}")
 
 
-def execute():
+def execute(*, sparse_ppo=False):
     model_dir = shlex.quote(MODEL_DIR)
     prompt_data = shlex.quote(f"{DATASET_DIR}/dapo-math-17k.jsonl")
 
@@ -36,7 +37,7 @@ def execute():
         "--num-rollout 3 "
         "--rollout-batch-size 4 "
         "--n-samples-per-prompt 4 "
-        "--rollout-max-response-len 2048 "
+        "--rollout-max-response-len 1024 "
         "--rollout-temperature 1 "
         "--global-batch-size 16 "
         "--balance-data "
@@ -55,8 +56,8 @@ def execute():
         "--max-tokens-per-gpu 8192 "
     )
 
-    grpo_args = (
-        "--advantage-estimator grpo "
+    policy_args = (
+        f"--advantage-estimator {'ppo' if sparse_ppo else 'grpo'} "
         "--kl-loss-coef 0.0 "
         "--kl-loss-type low_var_kl "
         "--kl-coef 0.00 "
@@ -64,6 +65,10 @@ def execute():
         "--eps-clip 0.2 "
         "--eps-clip-high 0.28 "
     )
+    if sparse_ppo:
+        # The first sync after seeding has no actor changes. The next two
+        # exercise sparse updates after the actor and critic take turns.
+        policy_args += "--num-critic-only-steps 1 --update-weight-mode delta --update-weight-transport sparse "
 
     optimizer_args = (
         "--optimizer adam "
@@ -109,7 +114,7 @@ def execute():
         checkpoint_args
         + rollout_args
         + parallel_args
-        + grpo_args
+        + policy_args
         + optimizer_args
         + vllm_args
         + model_args
@@ -123,12 +128,14 @@ def execute():
     )
 
 
-def main():
+def main(*, sparse_ppo=False):
     prepare()
     for proxy_var in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
         os.environ.pop(proxy_var, None)
-    execute()
+    execute(sparse_ppo=sparse_ppo)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sparse-ppo", action="store_true", help="Run PPO with sparse HCCL weight updates")
+    main(sparse_ppo=parser.parse_args().sparse_ppo)

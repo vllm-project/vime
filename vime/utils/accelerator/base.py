@@ -187,7 +187,9 @@ class Accelerator(abc.ABC):
 
         ``ipc`` is a colocated handoff between processes sharing one device;
         ``distributed`` is a collective between separate trainer and engine
-        groups. A backend that registers different names overrides this.
+        groups. ``sparse`` is an opt-in checkpoint-coordinate delta transport;
+        CUDA and NPU advertise it explicitly, so other backends fail early.
+        A backend that registers different names overrides this.
         """
         names = {"ipc": "ipc", "distributed": "nccl"}
         if transport not in names:

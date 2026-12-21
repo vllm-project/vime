@@ -14,8 +14,16 @@ from vime.backends.vllm_utils.arguments import vllm_parse_args
 from vime.backends.vllm_utils.external import apply_external_engine_info_to_args
 from vime.observability.logging_utils import configure_logger
 from vime.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
+from vime.utils.weight_sync import normalize_weight_transport, validate_weight_transport
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_weight_transport(value: str) -> str:
+    try:
+        return normalize_weight_transport(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def reset_arg(parser, name, **kwargs):
@@ -155,18 +163,18 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Weight sync strategy. 'full' (default) broadcasts every parameter "
                     "every sync. 'delta' diffs each sync against a pinned-CPU snapshot of the "
-                    "previous one and ships only the changed bytes (disk transport only)."
+                    "previous one and ships only changed bytes (disk) or elements (sparse)."
                 ),
             )
             parser.add_argument(
                 "--update-weight-transport",
-                choices=["nccl", "disk"],
+                type=_parse_weight_transport,
+                choices=["nccl", "disk", "sparse"],
                 default="nccl",
                 help=(
                     "Carrier for weight sync. In full mode, 'nccl' broadcasts chunks and "
                     "'disk' writes a complete HF checkpoint under --update-weight-disk-dir "
-                    "before engines reload it. Delta mode is 'disk' only: each host applies the "
-                    "published deltas into its local checkpoint and reloads via update_weights_from_disk."
+                    "before engines reload it. Delta mode supports disk or sparse (NCCL on GPU, HCCL on NPU)."
                 ),
             )
             parser.add_argument(
@@ -598,6 +606,22 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "buffer size for update weight, in bytes. "
                     "This is used for updating weights by chunk and should be useful for MoE models."
+                ),
+            )
+            parser.add_argument(
+                "--update-weight-delta-batch-diff",
+                type=int,
+                default=32,
+                help="Number of local shards processed per sparse diff batch.",
+            )
+            parser.add_argument(
+                "--update-weight-delta-batch-gather",
+                type=int,
+                default=32,
+                help=(
+                    "Number of globally ordered Megatron directory rows combined into one "
+                    "sparse gather count matrix. The trigger is row-count-only so all ranks "
+                    "issue collectives in identical order."
                 ),
             )
             parser.add_argument(
@@ -2387,6 +2411,7 @@ def vime_validate_args(args):
     if args.only_train_params_name_list and args.freeze_params_name_list:
         raise ValueError("You can only specify ONE of: --only-train-params-name-list, or --freeze-params-name-list.")
 
+    args.update_weight_transport = validate_weight_transport(args)
     # disk-backed sync (full or delta) writes on the trainer and reads on the engines: needs a shared dir
     if args.update_weight_transport == "disk" and not args.update_weight_disk_dir:
         raise ValueError(
@@ -2403,22 +2428,15 @@ def vime_validate_args(args):
         if args.update_weight_mode != "full" or args.update_weight_transport != "disk":
             raise ValueError("--release-train requires --update-weight-mode=full and --update-weight-transport=disk.")
     if args.update_weight_mode == "delta":
-        if args.update_weight_transport != "disk":
-            raise ValueError(
-                "--update-weight-mode=delta requires --update-weight-transport=disk, "
-                f"got {args.update_weight_transport!r}."
-            )
-        if args.colocate:
-            raise ValueError(
-                "--update-weight-mode=delta is not supported with --colocate. Colocate transfers "
-                "weights via CUDA IPC (only a handle crosses processes), so the delta bookkeeping "
-                "(snapshot + diff + encode) is pure overhead."
-            )
-        if not args.update_weight_local_checkpoint_dir:
+        if args.update_weight_transport == "disk" and not args.update_weight_local_checkpoint_dir:
             raise ValueError(
                 "--update-weight-mode=delta requires --update-weight-local-checkpoint-dir "
                 "(a rollout-host-local NVMe directory)."
             )
+        if args.update_weight_delta_batch_diff < 1:
+            raise ValueError("--update-weight-delta-batch-diff must be at least 1.")
+        if args.update_weight_delta_batch_gather < 1:
+            raise ValueError("--update-weight-delta-batch-gather must be at least 1.")
 
     if args.flush_cache_interval != 1:
         if args.colocate or args.offload_rollout or args.release_train:
