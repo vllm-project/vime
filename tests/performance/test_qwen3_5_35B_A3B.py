@@ -121,6 +121,7 @@ def execute():
         "--actor-num-nodes 1 "
         "--actor-num-gpus-per-node 8 "
         "--rollout-num-gpus 8 "
+        "--clear-memory-per-step "
         "--ci-test "
     )
 
@@ -146,8 +147,8 @@ def execute():
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             "DISABLE_L2_CACHE": "1",
             "VLLM_USE_AOT_COMPILE": "0",
-            "HCCL_BUFFSIZE": "1024",
-            "HCCL_BUFFSIZE_EP": "2048",
+            "HCCL_BUFFSIZE": "512",
+            "HCCL_BUFFSIZE_EP": "512",
             "TASK_QUEUE_ENABLE": "1",
         },
         num_rollout=NUM_ROLLOUT,
