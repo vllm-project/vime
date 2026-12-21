@@ -20,6 +20,10 @@ TRAINING_MODE_NORMAL = "normal"
 TRAINING_MODE_INTEGRATED_DSPARK = "integrated_dspark"
 TRAINING_MODE_EXTERNAL_DSPARK = "external_dspark"
 TRAINING_MODE_EXTERNAL_EAGLE3 = "external_eagle3"
+_EXTERNAL_MODES = {
+    "dspark": TRAINING_MODE_EXTERNAL_DSPARK,
+    "eagle3": TRAINING_MODE_EXTERNAL_EAGLE3,
+}
 
 
 def external_draft_enabled(args: Namespace) -> bool:
@@ -27,31 +31,19 @@ def external_draft_enabled(args: Namespace) -> bool:
 
 
 def resolve_training_mode(args: Namespace) -> str:
-    """Resolve and record the one training mode for the final arguments.
+    external = external_draft_enabled(args)
 
-    This is the single place that decides between normal training, integrated
-    DSpark (``dspark_enabled``), and the two external-Draft modes.  It must run
-    after every CLI and YAML override and after external-draft activation so
-    that a YAML that enables external training cannot leave the integrated
-    DSpark path on at the same time.
-    """
-    if external_draft_enabled(args):
+    if external:
         algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
-        if algorithm == "dspark":
-            mode = TRAINING_MODE_EXTERNAL_DSPARK
-        elif algorithm == "eagle3":
-            mode = TRAINING_MODE_EXTERNAL_EAGLE3
-        else:
-            raise ValueError(f"External Draft training supports --draft-algorithm=eagle3 or dspark, got {algorithm!r}")
+        mode = _EXTERNAL_MODES.get(algorithm)
+        if mode is None:
+            raise ValueError(f"Unsupported draft algorithm: {algorithm!r}")
     else:
         method = str(_speculative_config(args).get("method", "")).strip().lower()
         mode = TRAINING_MODE_INTEGRATED_DSPARK if method == "dspark" else TRAINING_MODE_NORMAL
 
     args.training_mode = mode
-    args.enable_external_draft_training = mode in {
-        TRAINING_MODE_EXTERNAL_DSPARK,
-        TRAINING_MODE_EXTERNAL_EAGLE3,
-    }
+    args.enable_external_draft_training = external
     args.dspark_enabled = mode == TRAINING_MODE_INTEGRATED_DSPARK
     return mode
 
@@ -299,105 +291,140 @@ def reject_orphan_draft_training_flags(args: Namespace) -> None:
     )
 
 
-def validate_external_draft_args(args: Namespace) -> None:
-    _activate_dspark_training_for_export(args)
-    reject_orphan_draft_training_flags(args)
-    if not external_draft_enabled(args):
-        return
-
-    algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
+def _validate_external_draft_requirements(args: Namespace, algorithm: str) -> None:
+    """Validate the basic requirements for external Draft training."""
     if algorithm not in {"eagle3", "dspark"}:
         raise ValueError("External Draft training supports --draft-algorithm=eagle3 or dspark")
+
     if not getattr(args, "draft_model_path", None):
         raise ValueError("--enable-external-draft-training requires --draft-model-path")
+
     if not (getattr(args, "draft_target_embedding_path", None) or getattr(args, "hf_checkpoint", None)):
         raise ValueError("External Draft training requires --hf-checkpoint or --draft-target-embedding-path")
+
     if not str(getattr(args, "draft_target_embedding_key", "") or "").strip():
         raise ValueError("--draft-target-embedding-key must be non-empty")
+
+
+def _validate_external_draft_limitations(args: Namespace) -> None:
+    """Reject configurations not supported by the current implementation."""
     if str(getattr(args, "train_backend", "megatron")) != "megatron":
         raise ValueError("External Draft feature collection currently requires --train-backend=megatron")
+
     if bool(getattr(args, "debug_rollout_only", False)):
         raise ValueError("External Draft training is unavailable with --debug-rollout-only")
+
     if bool(getattr(args, "colocate", False)):
-        # Both flags are valid on their own; the pair is outside what this
-        # implementation supports, so the job is rejected before Ray workers and
-        # devices are allocated.
         raise ValueError(
             "External draft training requires separate Actor and rollout devices. "
             "Remove --colocate to use external draft training; colocated weight "
             "publication is only available for integrated DSpark."
         )
+
     if bool(getattr(args, "release_train", False)):
         raise ValueError("The external Draft MVP does not support --release-train")
+
     if bool(getattr(args, "keep_old_actor", False)):
         raise ValueError(
             "The external Draft MVP does not support --keep-old-actor because hidden states and the "
             "supervising LM Head must come from the same model copy"
         )
+
     if bool(getattr(args, "enable_mtp_training", False)):
         raise ValueError("External Draft training and inline MTP training cannot be enabled together")
+
     if bool(getattr(args, "use_routing_replay", False)) or bool(getattr(args, "use_rollout_routing_replay", False)):
         raise ValueError("The external Draft MVP does not yet support MoE routing replay during feature capture")
+
     if str(getattr(args, "update_weight_mode", "full")) != "full":
         raise ValueError("External Draft publication requires --update-weight-mode=full")
-    # External publication reuses the existing full/NCCL transport path.  On
-    # Ascend the accelerator maps that transport to HCCL; the CLI and the weight
-    # update factory only accept "nccl", so keep this check consistent with them.
-    _have = str(getattr(args, "update_weight_transport", "nccl"))
-    if _have != "nccl":
+
+    # Both platforms use "nccl" on the CLI.
+    # The accelerator selects NCCL on CUDA and HCCL on Ascend.
+    transport = str(getattr(args, "update_weight_transport", "nccl"))
+    if transport != "nccl":
         raise ValueError(
-            "External Draft publication requires --update-weight-transport to be " f"'nccl', got {_have!r}"
+            f"External Draft publication requires --update-weight-transport to be 'nccl', got {transport!r}"
         )
+
     if int(getattr(args, "pipeline_model_parallel_size", 1) or 1) != 1:
         raise ValueError("The external Draft MVP currently requires pipeline model parallel size 1")
+
     if int(getattr(args, "context_parallel_size", 1) or 1) != 1:
         raise ValueError("The external Draft MVP currently requires context parallel size 1")
+
     if int(getattr(args, "virtual_pipeline_model_parallel_size", 1) or 1) != 1:
         raise ValueError("The external Draft MVP currently requires virtual pipeline parallel size 1")
 
+
+def _validate_draft_rollout_config(args: Namespace, algorithm: str) -> None:
+    """Ensure training and rollout use compatible Draft configurations."""
     spec_config = _speculative_config(args)
     if not spec_config:
         raise ValueError("External Draft training requires --vllm-speculative-config")
+
     method = str(spec_config.get("method", "")).strip().lower()
     expected_methods = {"eagle", "eagle3"} if algorithm == "eagle3" else {"dspark"}
+
     if method not in expected_methods:
         expected = "'eagle' or 'eagle3'" if algorithm == "eagle3" else "'dspark'"
         raise ValueError(f"External {algorithm} training requires vLLM speculative method {expected}")
+
     configured_model = spec_config.get("model")
     if configured_model and str(configured_model) != str(args.draft_model_path):
         raise ValueError(
             "vLLM speculative model and --draft-model-path must identify the same checkpoint: "
             f"{configured_model!r} != {args.draft_model_path!r}"
         )
+
     acceptance_method = str(spec_config.get("acceptance_method", "")).strip().lower()
     if acceptance_method in {"typical_acceptance_sampler", "typical", "topk"}:
         raise ValueError("External Draft RL rollout requires a lossless speculative acceptance method")
 
-    layer_ids = resolve_feature_layer_ids(args)
-    args.draft_feature_layer_ids = layer_ids
-    if algorithm == "eagle3":
-        # The engine serves the draft with the layers vLLM resolves from the
-        # same config.json; a checkpoint that does not declare them would let
-        # vLLM fall back silently while VIME collects its own layers.
-        declared = require_eagle3_declared_layer_ids(args)
-        if layer_ids != declared:
-            raise ValueError(
-                f"--draft-feature-layer-ids {layer_ids} conflicts with the checkpoint's "
-                f"eagle_aux_hidden_state_layer_ids {declared} at {args.draft_model_path!r}; "
-                "pass the ids the draft was trained on"
-            )
-    if algorithm == "dspark":
-        args.draft_dspark_block_size = resolve_dspark_block_size(args)
+
+def _resolve_and_validate_dspark_args(args: Namespace) -> None:
+    """Resolve and validate DSpark-specific training parameters."""
+    args.draft_dspark_block_size = resolve_dspark_block_size(args)
+
+    if int(getattr(args, "draft_dspark_max_anchors", 0) or 0) <= 0:
+        raise ValueError("--draft-dspark-max-anchors must be positive")
+
+
+def _validate_eagle3_args(args: Namespace) -> None:
+    """Ensure EAGLE3 training collects the same features used by the serving engine."""
+    layer_ids = args.draft_feature_layer_ids
+
+    # vLLM resolves feature layers from the Draft checkpoint.
+    # Training must use the same layers to avoid a silent feature mismatch.
+    declared = require_eagle3_declared_layer_ids(args)
+    if layer_ids != declared:
+        raise ValueError(
+            f"--draft-feature-layer-ids {layer_ids} conflicts with the checkpoint's "
+            f"eagle_aux_hidden_state_layer_ids {declared} at {args.draft_model_path!r}; "
+            "pass the ids the draft was trained on"
+        )
+
+
+def _resolve_draft_export_path(args: Namespace) -> None:
+    """Validate the optional HuggingFace export template and normalize its path."""
     draft_save_hf = getattr(args, "draft_save_hf", None)
-    if draft_save_hf:
-        try:
-            str(draft_save_hf).format(rollout_id=0)
-        except (IndexError, KeyError, ValueError) as exc:
-            raise ValueError("--draft-save-hf must be a valid path template using only {rollout_id}") from exc
-        export_path = Path(str(draft_save_hf)).expanduser()
-        if not export_path.is_absolute():
-            export_path = Path.cwd() / export_path
-        args.draft_save_hf = str(export_path)
+    if not draft_save_hf:
+        return
+
+    try:
+        str(draft_save_hf).format(rollout_id=0)
+    except (IndexError, KeyError, ValueError) as exc:
+        raise ValueError("--draft-save-hf must be a valid path template using only {rollout_id}") from exc
+
+    export_path = Path(str(draft_save_hf)).expanduser()
+    if not export_path.is_absolute():
+        export_path = Path.cwd() / export_path
+
+    args.draft_save_hf = str(export_path)
+
+
+def _validate_draft_schedule(args: Namespace) -> None:
+    """Validate collection, training, publication and learning-rate schedules."""
     positive_names = (
         "draft_collect_interval",
         "draft_train_interval",
@@ -406,25 +433,52 @@ def validate_external_draft_args(args: Namespace) -> None:
         "draft_batch_size_per_gpu",
         "draft_hidden_window_tokens",
     )
-    if algorithm == "dspark":
-        positive_names += ("draft_dspark_max_anchors",)
+
     for name in positive_names:
         if int(getattr(args, name, 0) or 0) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+
     rate = float(getattr(args, "draft_collection_sample_rate", 1.0))
     if rate <= 0 or rate > 1:
         raise ValueError("--draft-collection-sample-rate must be in (0, 1]")
-    # A training round only runs when the current rollout also collected fresh
-    # features, so the effective training cadence is lcm(collect, train). Reject
-    # settings whose cadence would silently differ from the learning-rate
-    # schedule instead of quietly training a fraction as often.
+
+    # Each training round requires freshly collected features.
+    # Otherwise, the effective training interval would become
+    # lcm(collect_interval, train_interval), diverging from the LR schedule.
     collect_interval = int(getattr(args, "draft_collect_interval", 1) or 1)
     train_interval = int(getattr(args, "draft_train_interval", 1) or 1)
+
     if collect_interval > 0 and train_interval % collect_interval != 0:
         raise ValueError(
             "--draft-train-interval must be a multiple of --draft-collect-interval "
             f"(got collect={collect_interval}, train={train_interval}): every training "
             "round needs a fresh feature collection"
         )
+
     if int(getattr(args, "draft_lr_warmup_steps", 0)) < 0 or int(getattr(args, "draft_lr_total_steps", 0)) < 0:
         raise ValueError("Draft LR warmup and total steps must be non-negative")
+
+
+def validate_external_draft_args(args: Namespace) -> None:
+    """Activate, validate and normalize external Draft settings after CLI and YAML overrides."""
+    _activate_dspark_training_for_export(args)
+    reject_orphan_draft_training_flags(args)
+
+    if not external_draft_enabled(args):
+        return
+
+    algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
+
+    _validate_external_draft_requirements(args, algorithm)
+    _validate_external_draft_limitations(args)
+    _validate_draft_rollout_config(args, algorithm)
+
+    args.draft_feature_layer_ids = resolve_feature_layer_ids(args)
+
+    if algorithm == "dspark":
+        _resolve_and_validate_dspark_args(args)
+    elif algorithm == "eagle3":
+        _validate_eagle3_args(args)
+
+    _resolve_draft_export_path(args)
+    _validate_draft_schedule(args)

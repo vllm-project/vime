@@ -535,3 +535,67 @@ diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
      # Recompute cudagraph sizes before extending splitting_ops (honors the
      # current max / size inputs after the mode adjustments above).
      compilation_config.cudagraph_num_of_warmups = 1
+diff --git a/vllm_ascend/patch/worker/patch_qwen3_dflash.py b/vllm_ascend/patch/worker/patch_qwen3_dflash.py
+index 70321d2..5e4ac09 100644
+--- a/vllm_ascend/patch/worker/patch_qwen3_dflash.py
++++ b/vllm_ascend/patch/worker/patch_qwen3_dflash.py
+@@ -127,3 +127,59 @@ def _read_mask_embedding(self) -> torch.Tensor | None:
+ 
+ 
+ DFlashQwen3ForCausalLM._read_mask_embedding = _read_mask_embedding
++
++# ---------------------------------------------------------------------------
++# Keep the DFlash/DSpark derived buffers in their existing storage across
++# in-place layerwise weight updates.
++#
++# The captured decode graph bakes the storage addresses of the plain
++# attributes built by `_build_context_kv_buffers`/`_build_fused_kv_buffers`.
++# Re-allocating them (torch.cat/stack) on every chunk-final rebuild frees the
++# graph-baked storages, so graph replay reads freed memory and proposals turn
++# to garbage (acceptance collapses to ~1.0 with no crash). Copy new values
++# into the existing storage instead, and never clobber a valid alias with a
++# meta tensor.
++# ---------------------------------------------------------------------------
++_orig_build_context_kv_buffers = DFlashQwen3Model._build_context_kv_buffers
++_orig_build_fused_kv_buffers = DFlashQwen3Model._build_fused_kv_buffers
++_DERIVED_KV_BUFFER_NAMES = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
++
++
++def _rebind_derived_buffer(model, name, previous):
++    current = getattr(model, name, None)
++    if (
++        previous is not None
++        and current is not None
++        and not previous.is_meta
++        and not current.is_meta
++        and previous.shape == current.shape
++        and previous.dtype == current.dtype
++    ):
++        previous.copy_(current)
++        setattr(model, name, previous)
++
++
++def _keep_module_alias(model, name, previous):
++    current = getattr(model, name, None)
++    if previous is not None and not previous.is_meta and current is not None and current.is_meta:
++        setattr(model, name, previous)
++
++
++def _build_context_kv_buffers(self, layers_attn, has_bias):
++    previous = {
++        name: getattr(self, name, None) for name in (*_DERIVED_KV_BUFFER_NAMES, "_hidden_norm_weight")
++    }
++    _orig_build_context_kv_buffers(self, layers_attn, has_bias)
++    for name in _DERIVED_KV_BUFFER_NAMES:
++        _rebind_derived_buffer(self, name, previous[name])
++    _keep_module_alias(self, "_hidden_norm_weight", previous["_hidden_norm_weight"])
++
++
++def _build_fused_kv_buffers(self):
++    previous_rope = getattr(self, "_rope_cos_sin_cache", None)
++    _orig_build_fused_kv_buffers(self)
++    _keep_module_alias(self, "_rope_cos_sin_cache", previous_rope)
++
++
++DFlashQwen3Model._build_context_kv_buffers = _build_context_kv_buffers
++DFlashQwen3Model._build_fused_kv_buffers = _build_fused_kv_buffers

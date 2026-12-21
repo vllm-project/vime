@@ -4,6 +4,8 @@ from argparse import Namespace
 
 import pytest
 
+from _helpers import _manifest
+
 import vime.speculative_training.draft_group as draft_group
 from vime.speculative_training.draft_group import DraftTrainingLoop
 
@@ -102,14 +104,6 @@ def _args(**overrides):
     )
     args.__dict__.update(overrides)
     return args
-
-
-def _manifest():
-    return {
-        "target_weight_version": "7",
-        "draft_features_ref": "features",
-        "draft_target_lm_head_ref": "head",
-    }
 
 
 def _make_loop(args, *, resume_prepare_duration=100.0):

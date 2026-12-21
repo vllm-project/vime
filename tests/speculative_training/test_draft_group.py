@@ -3,6 +3,7 @@ from argparse import Namespace
 
 import pytest
 
+from _helpers import _manifest
 from vime.speculative_training.draft_group import DraftTrainingLoop, ExternalDraftTrainGroup
 
 
@@ -23,7 +24,6 @@ class _Actor:
         self.last_rollout = last_rollout
         self.get_external_draft_state = _RemoteMethod(self._state)
         self.set_external_draft_published_version = _RemoteMethod(self._set_published)
-        self.get_external_draft_start_rollout = _RemoteMethod(lambda: self.last_rollout + 1)
         self.collect_external_draft_features = _RemoteMethod(self._collect)
         self.train_external_draft = _RemoteMethod(self._train)
         self.prepare_external_draft_publish_snapshot = _RemoteMethod(self._snapshot)
@@ -65,7 +65,7 @@ def test_draft_group_delegates_to_actor_rank_zero(monkeypatch):
     actor_group = Namespace(_actor_handlers=[rank_zero, unused_rank])
     group = ExternalDraftTrainGroup(Namespace(), actor_group)
 
-    assert group.create() == [0]
+    assert group.create() == 0
     result = group.collect_actor_results(
         [
             {
@@ -87,14 +87,6 @@ def test_draft_group_delegates_to_actor_rank_zero(monkeypatch):
     assert version == "1"
     assert group.save_draft(3) == ["draft-3.pt"]
     assert group.save_draft(4, export_hf=True) == ["draft-4.pt", "draft-hf-4"]
-
-
-def _manifest():
-    return {
-        "target_weight_version": "7",
-        "draft_features_ref": "features",
-        "draft_target_lm_head_ref": "head",
-    }
 
 
 def _make_loop(monkeypatch, accepted=2, **arg_values):
@@ -194,7 +186,7 @@ def test_draft_loop_save_uses_export_flag(monkeypatch, caplog):
 
 @pytest.mark.unit
 def test_draft_loop_log_contract(monkeypatch, caplog):
-    # The NPU smoke post-run evidence check (tests/draft_update_checks.py)
+    # The NPU smoke post-run evidence check (tests/test_qwen3_4B_external_draft.py)
     # greps these exact log wordings; keep them stable.
     draft_loop, _ = _make_loop(monkeypatch)
     with caplog.at_level(logging.INFO):
@@ -211,12 +203,54 @@ if __name__ == "__main__":
 
 
 @pytest.mark.unit
-def test_create_restores_trained_but_unpublished_draft(monkeypatch):
-    """A resumed run must still publish a draft that trained but never shipped.
+@pytest.mark.parametrize("results, published", [([True, True], True), ([True, None], False), ([False], False)])
+def test_draft_publication_requires_all_actor_ranks(monkeypatch, results, published):
+    from vime.ray import actor_group
 
-    Regression for the resume path that initialised ``trained_draft_version``
-    from the published counter, which silently dropped version 10.
-    """
+    monkeypatch.setattr(actor_group.ray, "get", lambda refs: refs)
+    group = object.__new__(actor_group.RayTrainGroup)
+    group.role = "actor"
+    group.args = Namespace(
+        enable_external_draft_training=True, update_weight_mode="full", update_weight_transport="nccl"
+    )
+    group._actor_handlers = [
+        Namespace(update_weights=_RemoteMethod(lambda result=result, **kwargs: result)) for result in results
+    ]
+    assert group.update_weights() is published
+
+
+@pytest.mark.unit
+def test_resume_snapshot_republishes_restored_draft_but_skips_fresh(monkeypatch):
+    import vime.speculative_training.draft_group as module
+
+    monkeypatch.setattr(module.ray, "get", lambda value: value)
+    monkeypatch.setattr(module.ray, "put", lambda value: ("object-ref", value))
+
+    restored_actor = _Actor(trained_version=10, published_version=10, last_rollout=49)
+    restored_group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[restored_actor, _Actor()]))
+    restored_loop = DraftTrainingLoop(Namespace(draft_save_hf=None), restored_group)
+    restored_group.create()
+
+    assert restored_group.prepare_publish_snapshot() is None, "nothing new to publish in a steady state"
+
+    restored_loop.resume_snapshot()
+    snapshot = restored_loop.pending_snapshot
+    assert snapshot is not None, "the restored draft must be re-published"
+    _, version = snapshot
+    assert version == "10"
+
+    fresh_actor = _Actor(trained_version=0, published_version=-1, last_rollout=-1)
+    fresh_group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[fresh_actor, _Actor()]))
+    fresh_loop = DraftTrainingLoop(Namespace(draft_save_hf=None), fresh_group)
+    fresh_group.create()
+
+    fresh_loop.resume_snapshot()
+    assert fresh_loop.pending_snapshot is None
+
+
+@pytest.mark.unit
+def test_create_restores_and_mark_published_persists(monkeypatch):
+    """Resume preserves unpublished training, and publication is persisted."""
 
     import vime.speculative_training.draft_group as module
 
@@ -226,7 +260,7 @@ def test_create_restores_trained_but_unpublished_draft(monkeypatch):
     actor = _Actor(trained_version=10, published_version=9, last_rollout=4)
     group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[actor, _Actor()]))
 
-    assert group.create() == [5]
+    assert group.create() == 5
     assert group.trained_draft_version == 10
     assert group.last_published_draft_version == 9
 
@@ -234,16 +268,6 @@ def test_create_restores_trained_but_unpublished_draft(monkeypatch):
     assert record is not None, "the unpublished trained version must still be publishable"
     _, version = record
     assert version == "10"
-
-
-@pytest.mark.unit
-def test_mark_published_persists_to_the_trainer(monkeypatch):
-    """Publishing must wait for the trainer to record the version."""
-
-    import vime.speculative_training.draft_group as module
-
-    monkeypatch.setattr(module.ray, "get", lambda value: value)
-    monkeypatch.setattr(module.ray, "put", lambda value: ("object-ref", value))
 
     actor = _Actor()
     group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[actor, _Actor()]))
@@ -253,58 +277,3 @@ def test_mark_published_persists_to_the_trainer(monkeypatch):
 
     assert actor.published_version == 3
     assert group.last_published_draft_version == 3
-
-
-@pytest.mark.unit
-def test_no_publish_when_nothing_new_was_trained(monkeypatch):
-    import vime.speculative_training.draft_group as module
-
-    monkeypatch.setattr(module.ray, "get", lambda value: value)
-    monkeypatch.setattr(module.ray, "put", lambda value: ("object-ref", value))
-
-    actor = _Actor(trained_version=4, published_version=4, last_rollout=2)
-    group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[actor, _Actor()]))
-    group.create()
-
-    assert group.prepare_publish_snapshot() is None
-
-
-@pytest.mark.unit
-def test_resume_snapshot_forces_publish_before_first_rollout(monkeypatch):
-    """A restart brings up a fresh engine, so the restored draft must be pushed
-    again even though the version counters say it was already published."""
-
-    import vime.speculative_training.draft_group as module
-
-    monkeypatch.setattr(module.ray, "get", lambda value: value)
-    monkeypatch.setattr(module.ray, "put", lambda value: ("object-ref", value))
-
-    actor = _Actor(trained_version=10, published_version=10, last_rollout=49)
-    group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[actor, _Actor()]))
-    loop = DraftTrainingLoop(Namespace(draft_save_hf=None), group)
-    group.create()
-
-    assert group.prepare_publish_snapshot() is None, "nothing new to publish in a steady state"
-
-    loop.resume_snapshot()
-
-    snapshot = loop.pending_snapshot
-    assert snapshot is not None, "the restored draft must be re-published"
-    _, version = snapshot
-    assert version == "10"
-
-
-@pytest.mark.unit
-def test_resume_snapshot_is_noop_without_a_trained_draft(monkeypatch):
-    import vime.speculative_training.draft_group as module
-
-    monkeypatch.setattr(module.ray, "get", lambda value: value)
-    monkeypatch.setattr(module.ray, "put", lambda value: ("object-ref", value))
-
-    actor = _Actor(trained_version=0, published_version=-1, last_rollout=-1)
-    group = ExternalDraftTrainGroup(Namespace(), Namespace(_actor_handlers=[actor, _Actor()]))
-    loop = DraftTrainingLoop(Namespace(draft_save_hf=None), group)
-    group.create()
-
-    loop.resume_snapshot()
-    assert loop.pending_snapshot is None

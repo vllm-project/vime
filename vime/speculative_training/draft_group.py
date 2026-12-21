@@ -39,6 +39,20 @@ _DRAFT_STAGE_METRICS = {
 }
 
 
+def create_draft_model(args, actor_model):
+    if not bool(getattr(args, "enable_external_draft_training", False)):
+        return None
+    draft_model = ExternalDraftTrainGroup(args, actor_model)
+    draft_start = draft_model.create()
+    actor_start = int(getattr(args, "start_rollout_id", 0) or 0)
+    if draft_start not in {0, actor_start}:
+        raise RuntimeError(
+            "Draft checkpoint does not align with the Actor checkpoint: "
+            f"draft next rollout={draft_start}, actor next rollout={actor_start}"
+        )
+    return draft_model
+
+
 class ExternalDraftTrainGroup:
     """Draft control plane backed by Actor rank zero.
 
@@ -59,7 +73,7 @@ class ExternalDraftTrainGroup:
         self.trained_draft_version = -1
         self.last_published_draft_version = -1
 
-    def create(self):
+    def create(self) -> int:
         """Return checkpoint state from the Draft trainer embedded in Actor rank zero."""
         # Resume from the trainer's own counters: taking only the published
         # version would forget a trained-but-unpublished draft and the next
@@ -67,7 +81,7 @@ class ExternalDraftTrainGroup:
         state = ray.get(self._draft_actor.get_external_draft_state.remote())
         self.trained_draft_version = int(state["trained_version"])
         self.last_published_draft_version = int(state["published_version"])
-        return [int(state["last_trained_rollout"]) + 1]
+        return int(state["last_trained_rollout"]) + 1
 
     def release(self) -> None:
         """The Draft trainer has the same lifetime as its owning Actor worker."""

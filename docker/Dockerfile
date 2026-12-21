@@ -184,10 +184,6 @@ COPY --from=sunabako-wheel /wheels/ /tmp/sunabako-wheels/
 RUN if ls /tmp/sunabako-wheels/*.whl >/dev/null 2>&1; then pip install --no-deps /tmp/sunabako-wheels/*.whl; fi
 RUN pip install --ignore-installed PyJWT && \
     pip install -r /tmp/requirements.txt "straw-queue==0.1.6" "wandb==0.31.0" "opentelemetry-exporter-otlp==1.45.1"
-
-# External draft training imports speculators/hs-connectors (Python >= 3.11), so
-# they are installed in the image rather than requirements.txt.
-RUN pip install --no-deps "speculators==0.9.0" "hs-connectors==0.9.0"
 RUN pip install --no-deps --force-reinstall "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"
 COPY --from=vllm-router-wheel /wheels/ /tmp/router-wheels/
 RUN pip install --no-deps --force-reinstall /tmp/router-wheels/*.whl && rm -rf /tmp/router-wheels
@@ -280,6 +276,12 @@ RUN git clone ${VIME_REPO} /root/vime && \
 
 RUN cd /root/vime/vime/backends/megatron_utils/kernels/int4_qat && \
     pip install . --no-build-isolation --no-deps
+
+# Install external draft training dependencies without overriding
+# the core packages pinned by the CUDA image.
+RUN pip install --no-deps \
+    speculators==0.9.0 \
+    hs-connectors==0.9.0
 
 COPY docker/cuda-compat.sh docker/entrypoint.sh /opt/vime/
 ARG CUDA_COMPAT_VERSION=580.178.04-1ubuntu1

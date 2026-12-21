@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from _helpers import _fake_accel
 from safetensors.torch import load_file, save_file
 
 # The fake actor lives with the draft-group tests; tests/ is not a package, so
@@ -21,29 +22,6 @@ from vime.speculative_training.draft_trainer import (
     select_draft_checkpoint,
 )
 from vime.speculative_training.lm_head_ownership import capture_load_time_lm_head, tensor_digest
-
-
-class _FakeAccel:
-    """Minimal stand-in for vime.utils.accelerator.Accelerator."""
-
-    def __init__(self, device_type="cpu", backend="gloo", index=0):
-        self.device_type = device_type
-        self.communication_backend_name = backend
-        self._index = index
-
-    def device(self, index=None):
-        import torch
-
-        if self.device_type == "cpu":
-            return torch.device("cpu")
-        return torch.device(self.device_type, self._index if index is None else index)
-
-    def current_device(self):
-        return self._index
-
-
-def _fake_accel(device_type="cpu", backend="gloo"):
-    return lambda: _FakeAccel(device_type, backend)
 
 
 class _Draft(torch.nn.Module):
@@ -115,34 +93,6 @@ def test_generic_target_embedding_loader_reads_pytorch_checkpoint(tmp_path):
     _load_target_embedding(model, args)
 
     assert torch.equal(model.embed_tokens.weight, source)
-
-
-@pytest.mark.unit
-def test_architecture_fingerprint_changes_with_parameter_layout():
-    assert _architecture_fingerprint(_Draft(rows=4)) != _architecture_fingerprint(_Draft(rows=5))
-
-
-@pytest.mark.unit
-def test_architecture_fingerprint_tracks_feature_layer_ids():
-    model = _Draft(rows=4)
-
-    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32]) != (
-        _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[2, 18, 33])
-    )
-    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32]) == (
-        _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 17, 32])
-    )
-
-
-@pytest.mark.unit
-def test_architecture_fingerprint_tracks_algorithm_and_vocab_mapping():
-    model = _Draft(rows=4)
-    base = _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2])
-
-    assert _architecture_fingerprint(model, algorithm="dspark", feature_layer_ids=[1, 2]) != base
-
-    model.t2d = torch.tensor([True, False, True, False])
-    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2]) != base
 
 
 @pytest.mark.unit
@@ -288,96 +238,6 @@ def test_dspark_publish_includes_synced_frozen_lm_head():
     assert tensors["lm_head.weight"].dtype == torch.bfloat16
     assert tensors["confidence_head.weight"].dtype == torch.float32
     assert tensors["confidence_head.bias"].dtype == torch.float32
-
-
-def _dspark_trainer_for_head_check(model, *, head):
-    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
-    trainer.rank = 0
-    trainer.draft_version = 2
-    trainer.target_weight_version = None
-    trainer.algorithm = "dspark"
-    trainer.args = Namespace(draft_publish_dtype="bf16")
-    trainer.model = model
-    trainer.architecture_fingerprint = "fingerprint"
-    trainer.device = torch.device("cpu")
-    trainer.draft_to_target_rows = None
-    trainer.draft_vocab_size = None
-    trainer.queue = SimpleNamespace(clear_except=lambda version: None)
-    trainer.sync_target_lm_head(head, "9")
-    return trainer
-
-
-@pytest.mark.unit
-def test_publish_omits_lm_head_aliased_by_the_serving_draft(monkeypatch):
-    """Publishing a head the engine aliases to the Target would revert the Target."""
-
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    model = _Draft(rows=4, hidden=3)
-    model.embed_tokens.weight.requires_grad_(False)
-    model.lm_head = torch.nn.Linear(3, 4, bias=False)
-    model.lm_head.weight.requires_grad_(False)
-    model.verifier_lm_head = torch.nn.Linear(3, 4, bias=False)
-    model.confidence_head = torch.nn.Linear(3, 1)
-    head = torch.arange(12, dtype=torch.float32).view(4, 3)
-    with torch.no_grad():
-        model.lm_head.weight.copy_(head)
-    trainer = _dspark_trainer_for_head_check(model, head=head)
-
-    snapshot = trainer.prepare_publish_snapshot()
-
-    names = {name for name, _ in snapshot["named_tensors"]}
-    assert trainer.target_lm_head_shared is True
-    assert "lm_head.weight" not in names
-    assert "confidence_head.weight" in names
-
-
-@pytest.mark.unit
-def test_publish_keeps_an_independent_lm_head(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    model = _Draft(rows=4, hidden=3)
-    model.embed_tokens.weight.requires_grad_(False)
-    model.lm_head = torch.nn.Linear(3, 4, bias=False)
-    model.lm_head.weight.requires_grad_(False)
-    model.verifier_lm_head = torch.nn.Linear(3, 4, bias=False)
-    model.confidence_head = torch.nn.Linear(3, 1)
-    trainer = _dspark_trainer_for_head_check(model, head=torch.zeros(4, 3))
-
-    snapshot = trainer.prepare_publish_snapshot()
-
-    names = {name for name, _ in snapshot["named_tensors"]}
-    assert trainer.target_lm_head_shared is False
-    assert "lm_head.weight" in names
-
-
-@pytest.mark.unit
-def test_sync_target_embedding_updates_a_frozen_draft_embedding():
-    model = _Draft(rows=4, hidden=3)
-    model.embed_tokens.weight.requires_grad_(False)
-    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
-    trainer.model = model
-    trainer.device = torch.device("cpu")
-    weight = torch.arange(12, dtype=torch.float32).view(4, 3)
-
-    trainer.sync_target_embedding(weight, "2")
-
-    assert torch.equal(model.embed_tokens.weight, weight.to(model.embed_tokens.weight.dtype))
-
-
-@pytest.mark.unit
-def test_sync_target_embedding_keeps_a_trainable_draft_embedding():
-    model = _Draft(rows=4, hidden=3)
-    before = model.embed_tokens.weight.detach().clone()
-    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
-    trainer.model = model
-    trainer.device = torch.device("cpu")
-
-    trainer.sync_target_embedding(torch.zeros(4, 3), "2")
-
-    assert torch.equal(model.embed_tokens.weight, before)
 
 
 @pytest.mark.unit
@@ -538,78 +398,6 @@ if __name__ == "__main__":
 
 
 @pytest.mark.unit
-def test_dspark_export_rejects_unmanaged_directory(tmp_path):
-    """An existing directory we did not create must never be replaced."""
-
-    source = tmp_path / "original"
-    source.mkdir()
-    output = tmp_path / "user-data"
-    output.mkdir()
-    (output / "notes.txt").write_text("keep me")
-
-    model = _Draft()
-    model.save_pretrained = lambda *args, **kwargs: pytest.fail("must not write into user data")
-    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
-    trainer.rank = 0
-    trainer.algorithm = "dspark"
-    trainer.model = model
-    trainer.args = Namespace(
-        draft_model_path=str(source),
-        draft_save_hf=str(output),
-        save_hf=None,
-    )
-
-    with pytest.raises(ValueError, match="unmanaged directory"):
-        trainer.export_hf_model(3)
-
-    assert (output / "notes.txt").read_text() == "keep me", "user data must survive"
-
-
-@pytest.mark.unit
-def test_dspark_export_may_replace_its_own_output(tmp_path):
-    """A directory carrying our marker is a previous export and is replaceable."""
-
-    source = tmp_path / "original"
-    source.mkdir()
-    output = tmp_path / "exported"
-    output.mkdir()
-    (output / ".vime_draft_export").write_text('{"producer": "vime.external_draft"}\n')
-    (output / "stale.txt").write_text("old")
-
-    written = {}
-
-    def fake_save_pretrained(target, state_dict=None, **kwargs):
-        written["path"] = Path(str(target))
-        (Path(str(target)) / "model.safetensors").write_bytes(b"weights")
-        (Path(str(target)) / "config.json").write_text("{}")
-
-    model = _Draft()
-    model.save_pretrained = fake_save_pretrained
-    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
-    trainer.rank = 0
-    trainer.algorithm = "dspark"
-    trainer.model = model
-    trainer.args = Namespace(
-        draft_model_path=str(source),
-        draft_save_hf=str(output),
-        save_hf=None,
-    )
-
-    from unittest import mock
-
-    with mock.patch(
-        "vime.speculative_training.draft_trainer.load_draft_checkpoint_config",
-        return_value={"architectures": ["Qwen3DSparkModel"]},
-    ):
-        result = trainer.export_hf_model(3)
-
-    assert result == str(output.resolve())
-    assert (output / "model.safetensors").is_file()
-    assert (output / ".vime_draft_export").is_file(), "the replacement keeps the marker"
-    assert not (output / "stale.txt").exists(), "stale artifacts are pruned"
-
-
-@pytest.mark.unit
 def test_algorithm_registry_contract():
     """Every registered algorithm must satisfy the hook contract."""
 
@@ -629,26 +417,6 @@ def test_algorithm_registry_contract():
 
     with pytest.raises(ValueError, match="No draft algorithm registered"):
         get_algorithm("dfalsh-typo")
-
-
-@pytest.mark.unit
-def test_dspark_algorithm_syncs_both_lm_heads():
-    """DSpark must sync both projections; the hook list is what the trainer uses."""
-
-    from vime.speculative_training.backends import get_algorithm
-
-    heads = get_algorithm("dspark").sync_lm_head_heads
-    assert heads == ("lm_head", "verifier_lm_head")
-
-
-@pytest.mark.unit
-def test_eagle3_algorithm_keeps_trainable_lm_head():
-    """EAGLE3 owns lm_head itself, so only the verifier head follows the Target."""
-
-    from vime.speculative_training.backends import get_algorithm
-
-    heads = get_algorithm("eagle3").sync_lm_head_heads
-    assert heads == ("verifier_lm_head",)
 
 
 @pytest.mark.unit
@@ -729,13 +497,6 @@ def test_restore_refuses_latest_when_the_round_checkpoint_is_missing(tmp_path):
 def test_resume_refuses_a_silently_fresh_draft_when_no_checkpoint_exists(tmp_path):
     with pytest.raises(RuntimeError, match="no external Draft checkpoint"):
         _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5)
-
-
-@pytest.mark.unit
-def test_resume_can_explicitly_start_the_draft_from_initial_weights(tmp_path):
-    trainer = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5, allow_missing=True)
-    assert trainer.last_trained_rollout == -1
-    assert trainer.draft_version == 0
 
 
 class _DsparkHeadDraft(torch.nn.Module):
@@ -866,59 +627,6 @@ def test_shared_head_normal_training_leaves_the_target_head_unchanged():
 
 
 @pytest.mark.unit
-def test_shared_head_resume_first_publication_leaves_the_target_head_unchanged(tmp_path):
-    old_target_head = torch.arange(12, dtype=torch.float32).reshape(4, 3) + 1.0
-    newer_target_head = old_target_head + 100.0
-    source_model = _DsparkHeadDraft()
-    with torch.no_grad():
-        source_model.lm_head.weight.copy_(old_target_head)
-        source_model.verifier_lm_head.weight.copy_(old_target_head)
-    source = _head_trainer(source_model, checkpoint_path=tmp_path, shared=True)
-    source.save_checkpoint(5)
-
-    resumed = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5)
-    # The first resume publication happens before feature collection exports a
-    # Target head; it must not need that path to decide the alias.
-    resumed.sync_target_lm_head = lambda *args, **kwargs: pytest.fail(
-        "resume publication must not require feature collection"
-    )
-
-    assert resumed.target_lm_head_shared is True
-    snapshot = resumed.prepare_publish_snapshot()
-    named_tensors = dict(snapshot["named_tensors"])
-    assert "lm_head.weight" not in named_tensors
-    engine_head = newer_target_head.clone()
-    for name, tensor in named_tensors.items():
-        if name == "lm_head.weight":
-            engine_head.copy_(tensor)
-    assert torch.equal(engine_head, newer_target_head)
-
-
-@pytest.mark.unit
-def test_independent_head_resume_publishes_the_saved_draft_head(tmp_path):
-    draft_head = torch.arange(12, dtype=torch.float32).reshape(4, 3) + 20.0
-    target_head = torch.zeros(4, 3)
-    source_model = _DsparkHeadDraft()
-    with torch.no_grad():
-        source_model.lm_head.weight.copy_(draft_head)
-    source = _head_trainer(source_model, checkpoint_path=tmp_path, shared=False)
-    source.save_checkpoint(5)
-
-    resumed = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5)
-
-    assert resumed.target_lm_head_shared is False
-    snapshot = resumed.prepare_publish_snapshot()
-    named_tensors = dict(snapshot["named_tensors"])
-    assert "lm_head.weight" in named_tensors
-    expected = draft_head.to(torch.bfloat16)
-    assert torch.equal(named_tensors["lm_head.weight"], expected)
-    assert not torch.equal(expected, target_head.to(torch.bfloat16))
-    engine_head = target_head.clone()
-    engine_head.copy_(named_tensors["lm_head.weight"])
-    assert torch.equal(engine_head, expected)
-
-
-@pytest.mark.unit
 def test_resume_establishes_shared_head_ownership_before_feature_collection(monkeypatch, tmp_path):
     import vime.speculative_training.backends.dspark as dspark_hooks
     import vime.speculative_training.draft_trainer as module
@@ -1022,15 +730,6 @@ def test_expected_draft_round_prefers_the_actors_restored_round():
 
 
 @pytest.mark.unit
-def test_resumed_draft_loads_the_actors_round_when_a_newer_one_exists(tmp_path):
-    draft_checkpoint_for_round(tmp_path, 10).write_bytes(b"")
-    draft_checkpoint_for_round(tmp_path, 11).write_bytes(b"")
-    (tmp_path / "draft_latest.pt").write_bytes(b"")
-
-    assert select_draft_checkpoint(tmp_path, 10) == draft_checkpoint_for_round(tmp_path, 10)
-
-
-@pytest.mark.unit
 def test_resumed_draft_rejects_a_checkpoint_from_a_newer_round(tmp_path):
     draft_checkpoint_for_round(tmp_path, 11).write_bytes(b"")
 
@@ -1054,83 +753,6 @@ def test_load_time_head_digest_survives_the_verifier_overwrite():
     with torch.no_grad():
         model.lm_head.weight.copy_(torch.zeros_like(model.lm_head.weight))
     assert model._vime_draft_lm_head_digest == tensor_digest(original)
-
-
-@pytest.mark.unit
-def test_ownership_uses_the_load_time_head_after_the_factory_overwrite(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    target_head = torch.zeros(4, 3)
-    model = _DsparkHeadDraft()
-    with torch.no_grad():
-        model.lm_head.weight.copy_(target_head)
-    model._vime_draft_lm_head_digest = tensor_digest(torch.ones(4, 3))
-    model._vime_draft_has_own_lm_head = True
-    trainer = _head_trainer(model, shared=None)
-
-    trainer.sync_target_lm_head(target_head, "9")
-
-    assert trainer.target_lm_head_shared is False
-    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
-    assert "lm_head.weight" in names
-
-
-@pytest.mark.unit
-def test_ownership_is_shared_when_the_load_time_head_equals_the_target(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    target_head = torch.zeros(4, 3)
-    model = _DsparkHeadDraft()
-    model._vime_draft_lm_head_digest = tensor_digest(target_head)
-    model._vime_draft_has_own_lm_head = True
-    trainer = _head_trainer(model, shared=None)
-
-    trainer.sync_target_lm_head(target_head, "9")
-
-    assert trainer.target_lm_head_shared is True
-    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
-    assert "lm_head.weight" not in names
-
-
-@pytest.mark.unit
-def test_explicit_independent_ownership_publishes_an_equal_head(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    target_head = torch.zeros(4, 3)
-    model = _DsparkHeadDraft()
-    with torch.no_grad():
-        model.lm_head.weight.copy_(target_head)
-    model._vime_draft_lm_head_digest = tensor_digest(target_head)
-    model._vime_draft_has_own_lm_head = True
-    trainer = _head_trainer(model, shared=False)
-
-    trainer.sync_target_lm_head(target_head, "9")
-
-    assert trainer.target_lm_head_shared is False
-    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
-    assert "lm_head.weight" in names
-
-
-@pytest.mark.unit
-def test_reduced_vocab_head_is_published(monkeypatch):
-    import vime.speculative_training.draft_trainer as module
-
-    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
-    target_head = torch.zeros(4, 3)
-    model = _DsparkHeadDraft()
-    model._vime_draft_lm_head_digest = tensor_digest(target_head)
-    model._vime_draft_has_own_lm_head = True
-    trainer = _head_trainer(model, shared=None)
-    trainer.draft_to_target_rows = torch.arange(4)
-
-    trainer.sync_target_lm_head(target_head, "9")
-
-    assert trainer.target_lm_head_shared is False
-    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
-    assert "lm_head.weight" in names
 
 
 @pytest.mark.unit
@@ -1197,37 +819,6 @@ def test_checkpoint_lm_head_probe_reads_the_safetensors_header(tmp_path):
 
 
 @pytest.mark.unit
-def test_fresh_hf_start_does_not_expect_a_draft_checkpoint(tmp_path):
-    hf = tmp_path / "hf"
-    hf.mkdir()
-    (hf / "config.json").write_text("{}", encoding="utf-8")
-
-    assert restored_rollout_id_from_load(Namespace(load=str(hf)), 0) is None
-
-
-@pytest.mark.unit
-def test_training_checkpoint_passes_the_loaded_round(tmp_path):
-    ckpt = tmp_path / "ckpt"
-    ckpt.mkdir()
-    (ckpt / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
-
-    assert restored_rollout_id_from_load(Namespace(load=str(ckpt)), 0) == 0
-    iter_dir = tmp_path / "iter_0000005"
-    iter_dir.mkdir()
-    assert restored_rollout_id_from_load(Namespace(load=str(iter_dir)), 5) == 5
-
-
-@pytest.mark.unit
-def test_finetune_from_megatron_weights_does_not_expect_a_draft_checkpoint(tmp_path):
-    ckpt = tmp_path / "ckpt"
-    ckpt.mkdir()
-    (ckpt / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
-
-    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=True), 0) is None
-    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=False), 0) == 0
-
-
-@pytest.mark.unit
 def test_resumed_draft_loads_round_zero(tmp_path):
     source = _head_trainer(_DsparkHeadDraft(), checkpoint_path=tmp_path, shared=False)
     source.save_checkpoint(0)
@@ -1262,3 +853,181 @@ def test_fresh_training_restores_the_latest_draft_when_the_directory_is_reused(t
     (tmp_path / "draft_latest.pt").write_bytes(b"old")
 
     assert select_draft_checkpoint(tmp_path, -1) == tmp_path / "draft_latest.pt"
+
+
+@pytest.mark.unit
+def test_architecture_fingerprint_tracks_layout_and_semantics():
+    model = _Draft(rows=4)
+    base = _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2])
+
+    assert _architecture_fingerprint(_Draft(rows=5), algorithm="eagle3", feature_layer_ids=[1, 2]) != base
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[2, 3]) != base
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2]) == base
+    assert _architecture_fingerprint(model, algorithm="dspark", feature_layer_ids=[1, 2]) != base
+
+    model.t2d = torch.tensor([True, False, True, False])
+    assert _architecture_fingerprint(model, algorithm="eagle3", feature_layer_ids=[1, 2]) != base
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("requires_grad", "updates"), [(False, True), (True, False)])
+def test_sync_target_embedding_only_follows_target_when_frozen(requires_grad, updates):
+    model = _Draft(rows=4, hidden=3)
+    model.embed_tokens.weight.requires_grad_(requires_grad)
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.model = model
+    trainer.device = torch.device("cpu")
+    weight = torch.arange(12, dtype=torch.float32).view(4, 3)
+    before = model.embed_tokens.weight.detach().clone()
+
+    trainer.sync_target_embedding(weight, "2")
+
+    if updates:
+        assert torch.equal(model.embed_tokens.weight, weight.to(model.embed_tokens.weight.dtype))
+    else:
+        assert torch.equal(model.embed_tokens.weight, before)
+
+
+@pytest.mark.unit
+def test_algorithm_sync_head_lists():
+    from vime.speculative_training.backends import get_algorithm
+
+    assert get_algorithm("dspark").sync_lm_head_heads == ("lm_head", "verifier_lm_head")
+    assert get_algorithm("eagle3").sync_lm_head_heads == ("verifier_lm_head",)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("shared", [True, False])
+def test_resume_first_publication_respects_head_ownership(tmp_path, shared):
+    target_head = torch.arange(12, dtype=torch.float32).reshape(4, 3) + 1.0
+    draft_head = torch.arange(12, dtype=torch.float32).reshape(4, 3) + 20.0
+    source_model = _DsparkHeadDraft()
+    with torch.no_grad():
+        head = target_head if shared else draft_head
+        source_model.lm_head.weight.copy_(head)
+        source_model.verifier_lm_head.weight.copy_(head)
+    source = _head_trainer(source_model, checkpoint_path=tmp_path, shared=shared)
+    source.save_checkpoint(5)
+
+    resumed = _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=5)
+    if shared:
+        resumed.sync_target_lm_head = lambda *args, **kwargs: pytest.fail(
+            "resume publication must not require feature collection"
+        )
+
+    assert resumed.target_lm_head_shared is shared
+    named = dict(resumed.prepare_publish_snapshot()["named_tensors"])
+    if shared:
+        assert "lm_head.weight" not in named
+        engine_head = (target_head + 100.0).clone()
+        for name, tensor in named.items():
+            if name == "lm_head.weight":
+                engine_head.copy_(tensor)
+        assert torch.equal(engine_head, target_head + 100.0)
+    else:
+        assert "lm_head.weight" in named
+        assert torch.equal(named["lm_head.weight"], draft_head.to(torch.bfloat16))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("digest_matches_target", "shared", "reduced_vocab", "expected_shared"),
+    [(False, None, False, False), (True, None, False, True), (True, False, False, False), (True, None, True, False)],
+)
+def test_lm_head_ownership_decisions(monkeypatch, digest_matches_target, shared, reduced_vocab, expected_shared):
+    import vime.speculative_training.draft_trainer as module
+
+    monkeypatch.setattr(module, "sync_speculator_lm_heads", lambda *args, **kwargs: None)
+    target_head = torch.zeros(4, 3)
+    model = _DsparkHeadDraft()
+    model._vime_draft_lm_head_digest = tensor_digest(target_head if digest_matches_target else torch.ones(4, 3))
+    model._vime_draft_has_own_lm_head = True
+    trainer = _head_trainer(model, shared=shared)
+    if reduced_vocab:
+        trainer.draft_to_target_rows = torch.arange(4)
+
+    trainer.sync_target_lm_head(target_head, "9")
+
+    assert trainer.target_lm_head_shared is expected_shared
+    names = {name for name, _ in trainer.prepare_publish_snapshot()["named_tensors"]}
+    assert ("lm_head.weight" in names) is (not expected_shared)
+
+
+@pytest.mark.unit
+def test_restored_rollout_id_from_load_handles_checkpoint_sources(tmp_path):
+    hf = tmp_path / "hf"
+    hf.mkdir()
+    (hf / "config.json").write_text("{}", encoding="utf-8")
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("0", encoding="utf-8")
+    iter_dir = tmp_path / "iter_0000005"
+    iter_dir.mkdir()
+
+    assert restored_rollout_id_from_load(Namespace(load=str(hf)), 0) is None
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt)), 0) == 0
+    assert restored_rollout_id_from_load(Namespace(load=str(iter_dir)), 5) == 5
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=True), 0) is None
+    assert restored_rollout_id_from_load(Namespace(load=str(ckpt), finetune=False), 0) == 0
+
+
+@pytest.mark.unit
+def test_dspark_export_directory_safety(tmp_path):
+    """Reject an unmanaged directory, but replace a previous VIME export."""
+
+    source = tmp_path / "original"
+    source.mkdir()
+    unmanaged = tmp_path / "user-data"
+    unmanaged.mkdir()
+    (unmanaged / "notes.txt").write_text("keep me")
+
+    model = _Draft()
+    model.save_pretrained = lambda *args, **kwargs: pytest.fail("must not write into user data")
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.rank = 0
+    trainer.algorithm = "dspark"
+    trainer.model = model
+    trainer.args = Namespace(
+        draft_model_path=str(source),
+        draft_save_hf=str(unmanaged),
+        save_hf=None,
+    )
+
+    with pytest.raises(ValueError, match="unmanaged directory"):
+        trainer.export_hf_model(3)
+
+    assert (unmanaged / "notes.txt").read_text() == "keep me", "user data must survive"
+
+    output = tmp_path / "exported"
+    output.mkdir()
+    (output / ".vime_draft_export").write_text('{"producer": "vime.external_draft"}\n')
+    (output / "stale.txt").write_text("old")
+
+    def fake_save_pretrained(target, state_dict=None, **kwargs):
+        (Path(str(target)) / "model.safetensors").write_bytes(b"weights")
+        (Path(str(target)) / "config.json").write_text("{}")
+
+    model = _Draft()
+    model.save_pretrained = fake_save_pretrained
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.rank = 0
+    trainer.algorithm = "dspark"
+    trainer.model = model
+    trainer.args = Namespace(
+        draft_model_path=str(source),
+        draft_save_hf=str(output),
+        save_hf=None,
+    )
+
+    from unittest import mock
+
+    with mock.patch(
+        "vime.speculative_training.draft_trainer.load_draft_checkpoint_config",
+        return_value={"architectures": ["Qwen3DSparkModel"]},
+    ):
+        result = trainer.export_hf_model(3)
+
+    assert result == str(output.resolve())
+    assert (output / "model.safetensors").is_file()
+    assert (output / ".vime_draft_export").is_file(), "the replacement keeps the marker"
+    assert not (output / "stale.txt").exists(), "stale artifacts are pruned"

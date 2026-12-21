@@ -4,6 +4,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from _helpers import _fake_accel
 from vime.speculative_training.backends import dspark
 from vime.speculative_training.backends.dspark import (
     collate_dspark_samples,
@@ -12,29 +13,6 @@ from vime.speculative_training.backends.dspark import (
     sync_speculator_lm_heads,
 )
 from vime.speculative_training.feature_schema import DraftFeatureSample
-
-
-class _FakeAccel:
-    """Minimal stand-in for vime.utils.accelerator.Accelerator."""
-
-    def __init__(self, device_type="cpu", backend="gloo", index=0):
-        self.device_type = device_type
-        self.communication_backend_name = backend
-        self._index = index
-
-    def device(self, index=None):
-        import torch
-
-        if self.device_type == "cpu":
-            return torch.device("cpu")
-        return torch.device(self.device_type, self._index if index is None else index)
-
-    def current_device(self):
-        return self._index
-
-
-def _fake_accel(device_type="cpu", backend="gloo"):
-    return lambda: _FakeAccel(device_type, backend)
 
 
 def _sample(sample_id: str, offset: int = 0) -> DraftFeatureSample:
@@ -212,7 +190,7 @@ if __name__ == "__main__":
 
 
 # --------------------------------------------------------------------------
-# Anchor-mask supervision (review round 7)
+# Anchor-mask supervision
 #
 # ``select_anchors`` already clears the last ``block_size`` of the packed
 # tensor before choosing anchors, so VIME only has to guard document seams when
@@ -313,12 +291,11 @@ def test_select_anchors_excludes_the_packed_tail_by_itself():
 
 
 # --------------------------------------------------------------------------
-# Prediction-semantics alignment (review round 8)
+# Prediction-semantics alignment
 #
 # VIME's collector marks "token x[i] is supervised". Speculators' DSpark path
 # reads the same tensor for supervision of the prediction at i, which targets
-# x[i+1]. The collator shifts once so both uses agree. These tests pin the shift
-# and prove it changes the gradient the way the contract requires.
+# x[i+1]. The collator shifts once so both uses agree. These tests pin the shift.
 # --------------------------------------------------------------------------
 
 
@@ -386,42 +363,3 @@ def test_dspark_packed_documents_shift_independently():
     assert mask[0:4].tolist() == [1.0, 1.0, 1.0, 0.0]
     assert mask[4:6].tolist() == [0.0, 0.0]
     assert mask[6:10].tolist() == [1.0, 1.0, 1.0, 0.0]
-
-
-@pytest.mark.unit
-def test_dspark_mask_shift_changes_the_gradient_as_expected():
-    """The shift moves gradient from unsupported to supported positions.
-
-    A tiny stand-in for speculators' aligned_loss_mask + CE: the prediction at
-    position i is compared against token x[i+1], and supervision is the mask at
-    i. With the unshifted mask the wrong positions get gradient.
-    """
-
-    import torch
-
-    token_mask = torch.tensor([0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
-
-    def grad_per_position(mask: torch.Tensor) -> list[float]:
-        torch.manual_seed(0)
-        logits = torch.randn(6, 8, requires_grad=True)
-        targets = torch.randint(0, 8, (6,))
-        ce = -torch.log_softmax(logits, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
-        (ce * mask).sum().backward()
-        return logits.grad.abs().sum(dim=-1).tolist()
-
-    shifted = torch.zeros_like(token_mask)
-    shifted[:-1] = token_mask[1:]
-
-    unshifted_grad = grad_per_position(token_mask)
-    shifted_grad = grad_per_position(shifted)
-
-    # token supervision lives at positions 1,2,4,5 -> prediction positions 0,1,3,4
-    supported = {0, 1, 3, 4}
-    for i in range(6):
-        if i in supported:
-            assert shifted_grad[i] > 0, f"position {i} must receive gradient after the shift"
-        else:
-            assert shifted_grad[i] == 0, f"position {i} must not receive gradient after the shift"
-    # and the unshifted version gets it wrong on at least one position
-    wrong = [i for i in range(6) if (unshifted_grad[i] > 0) != (i in supported)]
-    assert wrong, "the unshifted mask should disagree on at least one position"

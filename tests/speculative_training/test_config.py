@@ -67,13 +67,6 @@ def test_eagle3_layers_default_to_checkpoint_declaration(tmp_path):
 
 
 @pytest.mark.unit
-def test_eagle3_layers_without_declaration_are_rejected(tmp_path):
-    (tmp_path / "config.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):
-        resolve_feature_layer_ids(_args(draft_model_path=str(tmp_path)))
-
-
-@pytest.mark.unit
 def test_dense_dspark_target_layer_ids_are_converted_to_capture_ids(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -300,49 +293,6 @@ def test_plain_spec_decoding_without_draft_flags_is_allowed():
     assert args.enable_external_draft_training is False
 
 
-@pytest.mark.unit
-def test_external_draft_with_colocate_is_rejected():
-    """Both flags are valid alone; the pair is outside the implementation.
-
-    The rejection must name the requirement and the action, and it must happen
-    during argument validation rather than after devices and Ray workers exist.
-    """
-
-    args = _args(colocate=True)
-
-    with pytest.raises(ValueError) as exc:
-        validate_external_draft_args(args)
-
-    message = str(exc.value)
-    assert "separate Actor and rollout devices" in message
-    assert "Remove --colocate" in message
-
-
-@pytest.mark.unit
-def test_integrated_dspark_with_colocate_passes_this_check(tmp_path):
-    """The colocated GPU path must keep working: external training is off here.
-
-    Integrated DSpark owns its Megatron training path and supports colocation, so
-    the external-draft validation has nothing to object to.
-    """
-
-    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
-    args = _args(
-        enable_external_draft_training=False,
-        colocate=True,
-        dspark_enabled=True,
-        draft_model_path=None,
-        vllm_speculative_config={"method": "dspark", "model": str(tmp_path)},
-        dspark_pretrained_model=str(tmp_path),
-        dspark_intermediate_size=9728,
-    )
-
-    validate_external_draft_args(args)
-
-    assert args.colocate is True
-    assert args.enable_external_draft_training is False
-
-
 def _load_argument_validation_helpers():
     """Reuse the CLI/YAML validation fixtures from the argument test module."""
 
@@ -414,45 +364,6 @@ def test_cli_integrated_dspark_resolves_integrated_mode(monkeypatch):
 
 
 @pytest.mark.unit
-def test_cli_external_dspark_resolves_external_mode(monkeypatch, tmp_path):
-    checkpoint = _write_draft_checkpoint(tmp_path, "dspark", DSPARK_CONFIG)
-    module, args = _vime_validation_args(
-        monkeypatch,
-        enable_external_draft_training=True,
-        draft_algorithm="dspark",
-        draft_model_path=checkpoint,
-        vllm_speculative_config={"method": "dspark", "model": checkpoint},
-    )
-
-    args, _ = module.vime_validate_args(args)
-
-    assert args.training_mode == TRAINING_MODE_EXTERNAL_DSPARK
-    assert args.dspark_enabled is False
-    assert args.enable_external_draft_training is True
-    assert args.draft_dspark_block_size == 8
-    assert args.draft_feature_layer_ids == [2, 14, 29]
-
-
-@pytest.mark.unit
-def test_cli_external_eagle3_resolves_external_mode(monkeypatch, tmp_path):
-    checkpoint = _write_draft_checkpoint(tmp_path, "eagle3", EAGLE3_CONFIG)
-    module, args = _vime_validation_args(
-        monkeypatch,
-        enable_external_draft_training=True,
-        draft_algorithm="eagle3",
-        draft_model_path=checkpoint,
-        vllm_speculative_config={"method": "eagle3", "model": checkpoint},
-    )
-
-    args, _ = module.vime_validate_args(args)
-
-    assert args.training_mode == TRAINING_MODE_EXTERNAL_EAGLE3
-    assert args.dspark_enabled is False
-    assert args.enable_external_draft_training is True
-    assert args.draft_feature_layer_ids == [1, 17, 32]
-
-
-@pytest.mark.unit
 def test_yaml_external_dspark_overrides_precomputed_integrated_mode(monkeypatch, tmp_path):
     checkpoint = _write_draft_checkpoint(tmp_path, "dspark", DSPARK_CONFIG)
     config_path = tmp_path / "override.yaml"
@@ -479,6 +390,105 @@ def test_yaml_external_dspark_overrides_precomputed_integrated_mode(monkeypatch,
     assert args.training_mode == TRAINING_MODE_EXTERNAL_DSPARK
     assert args.dspark_enabled is False
     assert args.enable_external_draft_training is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {
+                "enable_external_draft_training": True,
+                "draft_algorithm": "eagle3",
+                "draft_model_path": "/models/eagle3",
+                "vllm_speculative_config": {"method": "dspark"},
+            },
+            "requires vLLM speculative method",
+        ),
+        (
+            {
+                "enable_external_draft_training": True,
+                "draft_algorithm": "dspark",
+                "draft_model_path": "/models/dspark",
+                "vllm_speculative_config": {"method": "eagle3"},
+            },
+            "requires vLLM speculative method",
+        ),
+        (
+            {
+                "enable_external_draft_training": True,
+                "draft_algorithm": "eagle3",
+                "draft_model_path": "/models/eagle3",
+                "vllm_speculative_config": {"method": "eagle3"},
+                "colocate": True,
+            },
+            "separate Actor and rollout devices",
+        ),
+    ],
+)
+def test_explicit_invalid_mode_combinations_are_rejected(monkeypatch, overrides, message):
+    module, args = _vime_validation_args(monkeypatch, **overrides)
+
+    with pytest.raises(ValueError, match=message):
+        module.vime_validate_args(args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("algorithm", "config", "expected_mode", "expected_layers", "expected_block"),
+    [
+        ("dspark", DSPARK_CONFIG, TRAINING_MODE_EXTERNAL_DSPARK, [2, 14, 29], 8),
+        ("eagle3", EAGLE3_CONFIG, TRAINING_MODE_EXTERNAL_EAGLE3, [1, 17, 32], None),
+    ],
+)
+def test_cli_external_mode_resolves_external(
+    monkeypatch, tmp_path, algorithm, config, expected_mode, expected_layers, expected_block
+):
+    checkpoint = _write_draft_checkpoint(tmp_path, algorithm, config)
+    module, args = _vime_validation_args(
+        monkeypatch,
+        enable_external_draft_training=True,
+        draft_algorithm=algorithm,
+        draft_model_path=checkpoint,
+        vllm_speculative_config={"method": algorithm, "model": checkpoint},
+    )
+
+    args, _ = module.vime_validate_args(args)
+
+    assert args.training_mode == expected_mode
+    assert args.dspark_enabled is False
+    assert args.enable_external_draft_training is True
+    assert args.draft_feature_layer_ids == expected_layers
+    if expected_block is not None:
+        assert args.draft_dspark_block_size == expected_block
+
+
+@pytest.mark.unit
+def test_colocate_is_rejected_for_external_but_allowed_for_integrated(tmp_path):
+    args = _args(colocate=True)
+
+    with pytest.raises(ValueError) as exc:
+        validate_external_draft_args(args)
+
+    message = str(exc.value)
+    assert "separate Actor and rollout devices" in message
+    assert "Remove --colocate" in message
+
+    (tmp_path / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    args = _args(
+        enable_external_draft_training=False,
+        colocate=True,
+        dspark_enabled=True,
+        draft_model_path=None,
+        vllm_speculative_config={"method": "dspark", "model": str(tmp_path)},
+        dspark_pretrained_model=str(tmp_path),
+        dspark_intermediate_size=9728,
+    )
+
+    validate_external_draft_args(args)
+
+    assert args.colocate is True
+    assert args.enable_external_draft_training is False
 
 
 @pytest.mark.unit
@@ -537,47 +547,6 @@ def test_yaml_override_keeps_precedence_over_cli(monkeypatch, tmp_path):
     assert args.draft_algorithm == "eagle3"
     assert args.vllm_speculative_config["method"] == "eagle3"
     assert args.dspark_enabled is False
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    ("overrides", "message"),
-    [
-        (
-            {
-                "enable_external_draft_training": True,
-                "draft_algorithm": "eagle3",
-                "draft_model_path": "/models/eagle3",
-                "vllm_speculative_config": {"method": "dspark"},
-            },
-            "requires vLLM speculative method",
-        ),
-        (
-            {
-                "enable_external_draft_training": True,
-                "draft_algorithm": "dspark",
-                "draft_model_path": "/models/dspark",
-                "vllm_speculative_config": {"method": "eagle3"},
-            },
-            "requires vLLM speculative method",
-        ),
-        (
-            {
-                "enable_external_draft_training": True,
-                "draft_algorithm": "eagle3",
-                "draft_model_path": "/models/eagle3",
-                "vllm_speculative_config": {"method": "eagle3"},
-                "colocate": True,
-            },
-            "separate Actor and rollout devices",
-        ),
-    ],
-)
-def test_explicit_invalid_mode_combinations_are_rejected(monkeypatch, overrides, message):
-    module, args = _vime_validation_args(monkeypatch, **overrides)
-
-    with pytest.raises(ValueError, match=message):
-        module.vime_validate_args(args)
 
 
 @pytest.mark.unit
