@@ -47,6 +47,8 @@ def _args(**overrides):
         "draft_train_steps_per_trigger": 2,
         "draft_batch_size_per_gpu": 2,
         "draft_hidden_window_tokens": 64,
+        "draft_max_samples_per_rollout_per_dp": 16,
+        "draft_max_tokens_per_rollout_per_dp": 16384,
         "draft_collection_sample_rate": 1.0,
         "draft_lr_warmup_steps": 0,
         "draft_lr_total_steps": 0,
@@ -98,6 +100,55 @@ def test_external_draft_validation_resolves_layers(tmp_path):
     )
     validate_external_draft_args(args)
     assert args.draft_feature_layer_ids == [2, 10, 29]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"draft_max_samples_per_rollout_per_dp": 0},
+            "--draft-max-samples-per-rollout-per-dp must be positive",
+        ),
+        (
+            {"draft_max_tokens_per_rollout_per_dp": 0},
+            "--draft-max-tokens-per-rollout-per-dp must be positive",
+        ),
+        ({"draft_hidden_window_tokens": 2}, "at least 3 for eagle3"),
+        ({"draft_max_tokens_per_rollout_per_dp": 2}, "at least 3 for eagle3"),
+    ],
+)
+def test_external_draft_validation_rejects_non_productive_collection_budget(tmp_path, overrides, message):
+    (tmp_path / "config.json").write_text('{"eagle_aux_hidden_state_layer_ids": [1, 2, 3]}', encoding="utf-8")
+    args = _args(
+        draft_model_path=str(tmp_path),
+        draft_feature_layer_ids=[1, 2, 3],
+        vllm_speculative_config={"method": "eagle3", "model": str(tmp_path)},
+        **overrides,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        validate_external_draft_args(args)
+
+
+@pytest.mark.unit
+def test_dspark_validation_requires_a_full_minimum_window(tmp_path):
+    (tmp_path / "config.json").write_text(
+        '{"speculators_model_type":"dspark","block_size":8,'
+        '"aux_hidden_state_layer_ids":[2,14,29],'
+        '"transformer_layer_config":{"model_type":"qwen3"}}',
+        encoding="utf-8",
+    )
+    args = _args(
+        draft_algorithm="dspark",
+        draft_model_path=str(tmp_path),
+        draft_feature_layer_ids=None,
+        vllm_speculative_config={"method": "dspark", "model": str(tmp_path)},
+        draft_max_tokens_per_rollout_per_dp=9,
+    )
+
+    with pytest.raises(ValueError, match="at least 10 for dspark"):
+        validate_external_draft_args(args)
 
 
 @pytest.mark.unit

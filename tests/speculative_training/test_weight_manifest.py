@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import sys
 import types
 from pathlib import Path
@@ -17,61 +16,17 @@ import torch
 
 from vime.utils.types import ParamInfo
 
-MODULE_PATH = "vime.backends.megatron_utils.update_weight.update_weight_from_distributed"
-COMMON_MODULE = "vime.backends.megatron_utils.update_weight.common"
-DIRECT_MODULE = "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"
-CONVERTER_MODULE = "vime.backends.megatron_utils.megatron_to_hf"
-
 
 @pytest.fixture(scope="module")
 def update_module():
-    module_names = (
-        "megatron",
-        "megatron.core",
-        "megatron.core.parallel_state",
-        "megatron.core.transformer",
-        "megatron.core.transformer.transformer_layer",
-        "ray",
-        "ray.actor",
-        "vime.utils.distributed_utils",
-        COMMON_MODULE,
-        MODULE_PATH,
-    )
-    saved = _unit_stubs.save_sys_modules(module_names)
-    for name in module_names:
-        sys.modules.pop(name, None)
-    _unit_stubs.install_megatron_mpu_stub()
-    _unit_stubs.install_ray_stub()
-    _unit_stubs.install_vime_distributed_utils_stub()
-    try:
-        yield importlib.import_module(MODULE_PATH)
-    finally:
-        _unit_stubs.restore_sys_modules(saved)
+    with _unit_stubs.isolated_update_module() as module:
+        yield module
 
 
 @pytest.fixture
 def weight_modules():
-    module_names = (
-        "megatron",
-        "megatron.core",
-        "megatron.core.parallel_state",
-        "megatron.core.transformer",
-        "megatron.core.transformer.transformer_layer",
-        CONVERTER_MODULE,
-        COMMON_MODULE,
-        DIRECT_MODULE,
-    )
-    saved = _unit_stubs.save_sys_modules(module_names)
-    for name in module_names:
-        sys.modules.pop(name, None)
-    _unit_stubs.install_megatron_mpu_stub()
-    converter = types.ModuleType(CONVERTER_MODULE)
-    converter.convert_to_hf = lambda *args, **kwargs: []
-    sys.modules[CONVERTER_MODULE] = converter
-    try:
-        yield importlib.import_module(COMMON_MODULE), importlib.import_module(DIRECT_MODULE)
-    finally:
-        _unit_stubs.restore_sys_modules(saved)
+    with _unit_stubs.isolated_weight_modules() as modules:
+        yield modules
 
 
 @pytest.mark.unit

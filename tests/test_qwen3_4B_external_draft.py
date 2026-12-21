@@ -3,8 +3,8 @@
 One entry point serves the four CI jobs, selected by two positional arguments:
 ``platform`` (``cuda`` or ``npu``) and ``algorithm`` (``eagle3`` or ``dspark``).
 The platform settings differ only in the output directory, the Ascend NZ vLLM
-config, one Ascend environment variable and the draft feature window (512 on
-CUDA, 64 on Ascend); the algorithm settings differ only
+config, one Ascend environment variable and the draft feature window/token
+budget (512/1024 on CUDA, 64/256 on Ascend); the algorithm settings differ only
 in the draft checkpoint, the speculative budget, the acceptance floor, the vLLM
 memory utilization and the draft-specific training arguments.
 
@@ -50,6 +50,8 @@ PLATFORMS = {
         # FlexAttention GQA short-query bug (BLOCK_M=256 vs SPARSE_Q_BLOCK_SIZE=128).
         # Keep the production default on GPU; the NPU leg stays at 64.
         "draft_hidden_window_tokens": 512,
+        # Leave room for two complete 512-token samples per rollout.
+        "draft_max_tokens_per_rollout_per_dp": 1024,
     },
     "npu": {
         "output_suffix": "",
@@ -60,6 +62,7 @@ PLATFORMS = {
             "VLLM_ASCEND_ENABLE_NZ": "0",
         },
         "draft_hidden_window_tokens": 64,
+        "draft_max_tokens_per_rollout_per_dp": 256,
     },
 }
 
@@ -440,7 +443,7 @@ def build_train_args(platform, algorithm):
         + algorithm_settings["draft_args"]
         + f"--draft-hidden-window-tokens {platform_settings['draft_hidden_window_tokens']} "
         "--draft-max-samples-per-rollout-per-dp 2 "
-        "--draft-max-tokens-per-rollout-per-dp 256 "
+        + f"--draft-max-tokens-per-rollout-per-dp {platform_settings['draft_max_tokens_per_rollout_per_dp']} "
         "--draft-collect-interval 1 "
         "--draft-train-interval 1 "
         "--draft-publish-interval 1 "

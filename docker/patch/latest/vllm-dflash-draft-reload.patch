@@ -8,13 +8,13 @@ diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/mo
 +    def _rebind_derived_buffer(
 +        self, name: str, new: torch.Tensor | None
 +    ) -> torch.Tensor | None:
-+        # Vime NPU patch: keep derived-buffer storage stable across in-place
-+        # layerwise weight updates. The captured DFlash/DSpark decode graph
-+        # bakes the storage addresses of these plain attributes; re-allocating
-+        # them (torch.cat/stack) in every chunk-final rebuild frees the
-+        # graph-baked storages, so graph replay reads freed memory and
-+        # proposals turn to garbage (acceptance collapses to ~1.0 with no
-+        # crash). Copy the new values into the existing storage instead.
++        # Preserve derived-buffer storage across layerwise weight updates
++        # so captured graphs continue to reference valid tensors. The captured
++        # DFlash/DSpark decode graph bakes the storage addresses of these plain
++        # attributes; re-allocating them (torch.cat/stack) in every chunk-final
++        # rebuild frees the graph-baked storages, so graph replay reads freed
++        # memory and proposals turn to garbage (acceptance collapses to ~1.0
++        # with no crash). Copy the new values into the existing storage instead.
 +        existing = getattr(self, name, None)
 +        if (
 +            existing is not None
@@ -30,9 +30,9 @@ diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/mo
 +        return new
 +
 +    def _rebind_module_alias(self, name: str, candidate: torch.Tensor) -> None:
-+        # Vime NPU patch: mid-update rebuilds see module tensors still on the
-+        # meta device (never-loaded modules are restored only at finalize).
-+        # Never clobber a valid graph-baked alias with a meta tensor.
++        # Mid-update rebuilds may see module tensors still on the meta device
++        # (never-loaded modules are restored only at finalize). Preserve a
++        # valid graph-baked alias instead of clobbering it with a meta tensor.
 +        existing = getattr(self, name, None)
 +        if existing is not None and not existing.is_meta and candidate.is_meta:
 +            return

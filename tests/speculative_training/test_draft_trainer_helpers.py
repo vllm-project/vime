@@ -552,6 +552,15 @@ def _head_trainer(model, *, checkpoint_path=None, shared=None, draft_version=2, 
     return trainer
 
 
+def _write_legacy_head_checkpoint(tmp_path):
+    source = _head_trainer(_DsparkHeadDraft(), checkpoint_path=tmp_path, shared=True)
+    source.save_checkpoint(5)
+    checkpoint_path = draft_checkpoint_for_round(tmp_path, 5)
+    state = torch.load(checkpoint_path, map_location="cpu")
+    state.pop("target_lm_head_shared", None)
+    torch.save(state, checkpoint_path)
+
+
 def _restore_head_trainer(
     tmp_path, model, *, expected_round=5, fingerprint="fp", target_path=None, allow_missing=False
 ):
@@ -719,6 +728,34 @@ def test_legacy_checkpoint_rebuilds_shared_head_ownership_from_load_time_heads(t
     assert resumed.target_lm_head_shared is True
     snapshot = resumed.prepare_publish_snapshot()
     assert "lm_head.weight" not in {name for name, _ in snapshot["named_tensors"]}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("target_case", ["missing", "unreadable"])
+def test_legacy_checkpoint_without_recorded_ownership_fails_without_verifiable_target(
+    monkeypatch, tmp_path, target_case
+):
+    import vime.speculative_training.draft_trainer as module
+
+    draft_dir = tmp_path / "draft"
+    _write_legacy_head_checkpoint(draft_dir)
+    target_path = None
+    if target_case == "unreadable":
+        target_path = tmp_path / "target"
+        target_path.mkdir()
+
+        def fail_to_load_target(*args, **kwargs):
+            raise FileNotFoundError("target head missing")
+
+        monkeypatch.setattr(module, "_load_target_lm_head", fail_to_load_target)
+
+    with pytest.raises(RuntimeError, match="Cannot rebuild the Draft/Target LM Head sharing decision"):
+        _restore_head_trainer(
+            draft_dir,
+            _DsparkHeadDraft(),
+            expected_round=5,
+            target_path=target_path,
+        )
 
 
 @pytest.mark.unit

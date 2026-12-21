@@ -554,22 +554,26 @@ class ExternalDraftTrainer:
         Target checkpoint the engine starts from; the actor's current LM Head is
         not exported until feature collection, which has not run at the first
         resume publication.  Older Draft checkpoints predate the recorded
-        ownership flag, so this keeps their first publication safe too.
+        ownership flag; without a verifiable Target reference the first
+        publication must fail rather than guess whether the engine aliases the
+        heads.
         """
 
         args = getattr(self, "args", None)
         target_path = getattr(args, "hf_checkpoint", None) or getattr(args, "draft_target_embedding_path", None)
         if not target_path:
-            return
+            raise RuntimeError(
+                "Cannot rebuild the Draft/Target LM Head sharing decision for a checkpoint without "
+                "recorded ownership: no Target checkpoint is configured. Set --hf-checkpoint or "
+                "--draft-target-embedding-path, or resume from a checkpoint that records target_lm_head_shared."
+            )
         try:
             target_weight = _load_target_lm_head(str(target_path), args)
-        except Exception as error:  # noqa: BLE001 - best-effort recovery for pre-flag checkpoints
-            logger.warning(
+        except Exception as error:  # noqa: BLE001 - convert loader failure into a fail-fast resume error
+            raise RuntimeError(
                 "Cannot rebuild the Draft/Target LM Head sharing decision for a checkpoint without "
-                "recorded ownership; its first publication may include the synced head: %s",
-                error,
-            )
-            return
+                f"recorded ownership; refusing to publish an unverified head: {error}"
+            ) from error
         self._record_target_lm_head_sharing(
             target_weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
         )

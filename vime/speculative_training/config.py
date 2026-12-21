@@ -432,11 +432,27 @@ def _validate_draft_schedule(args: Namespace) -> None:
         "draft_train_steps_per_trigger",
         "draft_batch_size_per_gpu",
         "draft_hidden_window_tokens",
+        "draft_max_samples_per_rollout_per_dp",
+        "draft_max_tokens_per_rollout_per_dp",
     )
 
     for name in positive_names:
         if int(getattr(args, name, 0) or 0) <= 0:
             raise ValueError(f"--{name.replace('_', '-')} must be positive")
+
+    # Collection stops once either budget is exhausted.  Both the window and
+    # the token budget must cover the minimum sample window, otherwise every
+    # candidate is dropped forever and no training features are ever collected.
+    algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
+    min_window_rows = 3
+    if algorithm == "dspark":
+        min_window_rows = int(getattr(args, "draft_dspark_block_size", 0) or 0) + 2
+    for name in ("draft_hidden_window_tokens", "draft_max_tokens_per_rollout_per_dp"):
+        if int(getattr(args, name, 0) or 0) < min_window_rows:
+            raise ValueError(
+                f"--{name.replace('_', '-')} must be at least {min_window_rows} for {algorithm}: "
+                "a smaller value cannot collect even one minimum sample window"
+            )
 
     rate = float(getattr(args, "draft_collection_sample_rate", 1.0))
     if rate <= 0 or rate > 1:
