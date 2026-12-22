@@ -847,20 +847,21 @@ def _compute_server_args(
         if node_rank != 0:
             kwargs["headless"] = True
 
-    if worker_type == "prefill":
-        assert (
-            disaggregation_bootstrap_port is not None
-        ), "disaggregation_bootstrap_port must be set for prefill worker"
+    if worker_type in ("prefill", "decode"):
+        if worker_type == "prefill":
+            assert (
+                disaggregation_bootstrap_port is not None
+            ), "disaggregation_bootstrap_port must be set for prefill worker"
         if not args.rollout_external:
-            kwargs["kv_transfer_config"] = {
-                "kv_connector": "MooncakeConnector",
-                "kv_role": "kv_producer",
+            parallel_config = {
+                "tensor_parallel_size": tp,
+                "data_parallel_size": dp,
+                "pipeline_parallel_size": pp,
+                "prefill_context_parallel_size": pcp,
             }
-    elif worker_type == "decode" and not args.rollout_external:
-        kwargs["kv_transfer_config"] = {
-            "kv_connector": "MooncakeConnector",
-            "kv_role": "kv_consumer",
-        }
+            kwargs["kv_transfer_config"], disaggregation_bootstrap_port = accelerator.vllm_pd_config(
+                worker_type, disaggregation_bootstrap_port, parallel_config
+            )
 
     if ec_transfer_override is not None and worker_type in ("encoder", "regular", "prefill"):
         kwargs["ec_transfer_config"] = {

@@ -291,6 +291,40 @@ def test_router_log_level_survives_launch(args_mod, monkeypatch, flags, expected
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("device", "has_pd", "expected"),
+    [("npu", True, "nixl"), ("npu", False, "mooncake"), ("cuda", True, "mooncake")],
+)
+def test_router_kv_connector_defaults_to_nixl_for_npu_pd(args_mod, monkeypatch, device, has_pd, expected):
+    from vllm_router.router_args import RouterArgs
+
+    from vime.backends.vllm_utils import deployment
+    from vime.utils import accelerator
+
+    monkeypatch.setenv("VIME_ACCELERATOR", device)
+    monkeypatch.setattr(accelerator, "_ACCELERATOR", None)
+    parser = argparse.ArgumentParser(add_help=False)
+    args_mod.add_vllm_router_arguments(parser)
+    args = parser.parse_args([])
+    assert args.router_kv_connector == "mooncake"
+    router_args = SimpleNamespace(log_level=args.router_log_level, kv_connector="mooncake")
+    monkeypatch.setattr(RouterArgs, "from_cli_args", lambda *a, **k: router_args)
+    monkeypatch.setattr(deployment, "find_available_port", lambda port: port)
+    monkeypatch.setattr(deployment.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        deployment.multiprocessing,
+        "Process",
+        lambda *, target, args: SimpleNamespace(start=lambda: None, is_alive=lambda: True),
+    )
+    monkeypatch.setattr(deployment, "get_host_info", lambda: (None, "127.0.0.1"))
+    args.vllm_router_ip = None
+    args.vllm_router_port = 30000
+    args.vllm_data_parallel_size = 1
+    deployment._start_router(args, has_pd_disaggregation=has_pd)
+    assert router_args.kv_connector == expected
+
+
+@pytest.mark.unit
 def test_add_vllm_arguments_overrides_router_balance_threshold_defaults(args_mod, monkeypatch):
     _patch_device_config(monkeypatch)
     parser = argparse.ArgumentParser(add_help=False)

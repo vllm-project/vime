@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -575,6 +575,18 @@ def weight_transfer_init_info(transport: str, **kwargs: Any) -> Any:
     from vime.utils.misc import load_function
 
     return load_function(_describing_backend().weight_transfer_init_info_qualname(transport))(**kwargs)
+
+
+def vllm_pd_config(
+    worker_type: str,
+    bootstrap_port: int | None,
+    parallel_config: Mapping[str, Any],
+) -> tuple[dict[str, Any], int | None]:
+    return _describing_backend().vllm_pd_config(worker_type, bootstrap_port, parallel_config)
+
+
+def vllm_pd_router_kv_connector(default: str) -> str:
+    return _describing_backend().vllm_pd_router_kv_connector(default)
 
 
 def memory_module() -> Any:
