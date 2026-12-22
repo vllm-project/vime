@@ -68,49 +68,28 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 注意 MTP 训练需要一个包含了 MTP 权重的 checkpoint，所以在将 huggingface checkpoint 转为 torch dist 时，也需要加上 `--mtp-num-layers 1`。
 
-## 外部 draft 在线训练（EAGLE3 / DSpark）
+## 外部草稿模型在线训练（EAGLE3 / DSpark）
 
-vime 现在支持在 RL 中在线训练独立于 Target Model 的 draft model，当前支持 EAGLE3 和 DSpark。二者都由 Actor 采集 Target 的隐藏状态，由独立 draft trainer 更新，并在发布后供 vLLM 的下一次 rollout 使用。这里训练的不是 Target 自带的 MTP 层，不能与在线 MTP 训练同时开启。
+如果已有与目标模型匹配的 EAGLE3 或 DSpark 草稿模型，且 Actor 与 rollout 使用独立设备，可以在 RL 训练中同步更新草稿模型。
 
-如果 Target 自带 MTP 层、只需要在线训练 MTP，应使用上一节；只有需要与 Target 分离的独立 draft trainer 时才选择本节。EAGLE3 与 DSpark 的模型适配条件不同：
+vime 使用 Actor 采集的目标模型隐藏状态训练草稿模型，并将更新后的权重发布到 vLLM。下一轮 rollout 时，vLLM 使用更新后的草稿模型提出候选 token，再由目标模型批量验证。在线训练有助于草稿模型适应策略变化，维持或改善候选 token 的接受率。
 
-### EAGLE3
+目前，vime 的外置草稿模型在线训练支持 EAGLE3 和 DSpark。EAGLE3 采用自回归方式，根据前一步的预测结果逐个生成候选 token。DSpark 则在一个块内并行预测多个候选 token。
 
-**适用场景：** 已有与 Target 匹配的 EAGLE3 draft checkpoint，并希望在 RL 中独立更新、发布它。当前要求 draft checkpoint 的 `model_type` 为 `llama`，并且 Target 与 draft 的 hidden size 一致；Qwen3-4B 的示例 checkpoint 是 AngelSlim EAGLE3。
+| 算法 | 参数 | 说明 |
+| --- | --- | --- |
+| EAGLE3 | `--draft-ttt-length` | 训练时自回归展开的步数，默认 1。 |
+| EAGLE3 | `--draft-temporal-decay` | 多步展开时后续各步的损失衰减系数，默认 0.8。 |
+| EAGLE3 | `--draft-eagle3-loss-fn` | 拟合目标模型输出分布的损失函数，默认 `kl_div`。 |
+| DSpark | `--draft-dspark-block-size` | 训练块大小，默认从草稿 checkpoint 读取。 |
+| DSpark | `--draft-dspark-max-anchors` | 训练时的锚点数上限，框架默认 64。 |
+| DSpark | `--draft-dspark-loss-fn` | 交叉熵与总变差距离的权重，默认 `{"ce":0.1,"tv":0.9}`。 |
+| DSpark | `--draft-dspark-per-position-loss-weight` | 块内各位置的损失加权方式，默认 `fixed-exp-decay`，也可选 `dpace`。 |
+| DSpark | `--draft-dspark-decay-gamma` | `fixed-exp-decay` 的衰减参数，默认 4.0。 |
+| DSpark | `--draft-dspark-dpace-alpha` | `dpace` 的加权参数，默认 0.5。 |
+| DSpark | `--draft-dspark-confidence-head-alpha` | 置信度头的辅助损失权重，默认 1.0。 |
 
-**原理：** EAGLE3 使用自回归 draft head：把 Target 若干层的隐藏状态作为特征，逐 token 预测候选，并用 Target 的输出分布进行蒸馏。
-
-主要参数：
-
-- `--draft-algorithm eagle3`：选择 EAGLE3。
-- `--draft-model-path <path>`：EAGLE3 draft checkpoint；必须与 `--vllm-speculative-config` 的 `model` 一致。
-- `--draft-feature-layer-ids <ids>`：可选，显式指定采集层；默认读取 checkpoint 的 `eagle_aux_hidden_state_layer_ids`。checkpoint 必须声明该字段，且覆盖值必须一致。AngelSlim Qwen3-4B 为 `[1,17,32]`。
-- `--draft-ttt-length <n>`：训练时连续自回归展开的步数，默认 1。
-- `--draft-temporal-decay <float>`：TTT 后续步的损失衰减，默认 0.8。
-- `--draft-eagle3-loss-fn kl_div`：draft 分布拟合 Target 分布的损失，默认 `kl_div`。
-- `--vllm-speculative-config '{"method":"eagle3","model":"<path>","num_speculative_tokens":3}'`：推理侧使用 EAGLE3；`method` 也可写 `eagle`。
-
-### DSpark
-
-**适用场景：** Target 是 dense Qwen3，并且已有对应的 DSpark checkpoint（例如 Qwen3-4B 的 block7），希望使用 block 并行预测的半自回归 draft 时。当前实现只支持 dense Qwen3，且要求 `markov_head_type=vanilla`；Target 与 draft 的 hidden size 也必须一致。
-
-**原理：** DSpark 使用半自回归 draft：从 Target 多层的隐藏状态取特征，以 anchor（块预测起点）为起点，一次并行预测一个 block 的多个 token。checkpoint 决定 block size 和特征层。
-
-主要参数：
-
-- `--draft-algorithm dspark`：选择 DSpark。
-- `--draft-model-path <path>`：DSpark draft checkpoint；必须与 serving `model` 一致。
-- `--draft-feature-layer-ids <ids>`：可选，显式指定采集层；必须与 checkpoint 配置一致，省略时从 checkpoint 推断。
-- `--draft-dspark-block-size <n>`：每个 block 并行的 token 数；省略时从 checkpoint 读取，且必须与其一致（例如 Qwen3-4B block7 为 7）。
-- `--draft-dspark-max-anchors <n>`：训练时使用的 anchor 数量上限，影响覆盖范围和显存；默认 64，Qwen3-4B CUDA 示例为 512、NPU 示例为 64。
-- `--draft-dspark-loss-fn '{"ce":0.1,"tv":0.9}'`：CE 与 TV 的加权损失。
-- `--draft-dspark-per-position-loss-weight fixed-exp-decay`：块内位置损失加权方式（`fixed-exp-decay` 或 `dpace`）；`--draft-dspark-decay-gamma` 控制衰减，`--draft-dspark-dpace-alpha` 控制 DPACE 强度。
-- `--draft-dspark-confidence-head-alpha <float>`：confidence head 辅助损失权重，默认 1.0。
-- `--vllm-speculative-config '{"method":"dspark","model":"<path>","num_speculative_tokens":7}'`：推理侧使用 DSpark。
-
-### 参数输入方式
-
-训练侧参数直接作为命令行参数；启用外部 draft 至少需要：
+以 EAGLE3 为例，在已有训练命令中添加以下参数（DSpark 同理，将 `--draft-algorithm` 和 `method` 均设为 `dspark`）：
 
 ```bash
 --enable-external-draft-training \
@@ -118,5 +97,3 @@ vime 现在支持在 RL 中在线训练独立于 Target Model 的 draft model，
 --draft-model-path /path/to/draft \
 --vllm-speculative-config '{"method":"eagle3","model":"/path/to/draft","num_speculative_tokens":3}'
 ```
-
-上面是 EAGLE3 的写法；DSpark 把 `eagle3` 改为 `dspark`，并把 JSON 的 `method` 和 `num_speculative_tokens` 改为对应值。算法专属参数按同名命令行参数传入，例如 `--draft-dspark-block-size 7`、`--draft-dspark-max-anchors 64`。推理侧参数放在 `--vllm-speculative-config` JSON 中：`method` 与算法对应，`model` 必须与 `--draft-model-path` 指向同一 checkpoint。当前外部 draft 要求 Actor 与 rollout 使用独立设备，并使用 `--update-weight-mode full --update-weight-transport nccl` 发布权重。
