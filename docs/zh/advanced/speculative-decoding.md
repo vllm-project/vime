@@ -70,31 +70,53 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 ## 外部 draft 在线训练（EAGLE3 / DSpark）
 
-vime 现在支持在 RL 中在线训练独立于 Target Model 的外部 draft model，当前支持 EAGLE3 和 DSpark。Draft 由独立训练器更新，并在每次发布后供 vLLM 的下一次 rollout 使用；CUDA 和 Ascend NPU 都提供 Qwen3-4B 8 卡示例。外部 draft 不是 Target Model 自带的 MTP 层，不能与在线 MTP 训练同时开启。
+vime 现在支持在 RL 中在线训练独立于 Target Model 的 draft model，当前支持 EAGLE3 和 DSpark。二者都由 Actor 采集 Target 的隐藏状态，由独立 draft trainer 更新，并在发布后供 vLLM 的下一次 rollout 使用。这里训练的不是 Target 自带的 MTP 层，不能与在线 MTP 训练同时开启。
 
-### 快速开始
+如果 Target 自带 MTP 层、只需要在线训练 MTP，应使用上一节；只有需要与 Target 分离的独立 draft trainer 时才选择本节。EAGLE3 与 DSpark 的模型适配条件不同：
 
-默认 8 卡布局为 Actor 0–3、rollout 4–7，两侧均为 TP=4；每个 rollout 生成 32×8 个响应。准备 Target checkpoint、匹配的预训练 draft checkpoint 和数据集，并使用新的 `OUTPUT_DIR`：
+### EAGLE3
+
+**适用场景：** 已有与 Target 匹配的 EAGLE3 draft checkpoint，并希望在 RL 中独立更新、发布它。当前要求 draft checkpoint 的 `model_type` 为 `llama`，并且 Target 与 draft 的 hidden size 一致；Qwen3-4B 的示例 checkpoint 是 AngelSlim EAGLE3。
+
+**原理：** EAGLE3 使用自回归 draft head：把 Target 若干层的隐藏状态作为特征，逐 token 预测候选，并用 Target 的输出分布进行蒸馏。
+
+主要参数：
+
+- `--draft-algorithm eagle3`：选择 EAGLE3。
+- `--draft-model-path <path>`：EAGLE3 draft checkpoint；必须与 `--vllm-speculative-config` 的 `model` 一致。
+- `--draft-feature-layer-ids <ids>`：可选，显式指定采集层；默认读取 checkpoint 的 `eagle_aux_hidden_state_layer_ids`。checkpoint 必须声明该字段，且覆盖值必须一致。AngelSlim Qwen3-4B 为 `[1,17,32]`。
+- `--draft-ttt-length <n>`：训练时连续自回归展开的步数，默认 1。
+- `--draft-temporal-decay <float>`：TTT 后续步的损失衰减，默认 0.8。
+- `--draft-eagle3-loss-fn kl_div`：draft 分布拟合 Target 分布的损失，默认 `kl_div`。
+- `--vllm-speculative-config '{"method":"eagle3","model":"<path>","num_speculative_tokens":3}'`：推理侧使用 EAGLE3；`method` 也可写 `eagle`。
+
+### DSpark
+
+**适用场景：** Target 是 dense Qwen3，并且已有对应的 DSpark checkpoint（例如 Qwen3-4B 的 block7），希望使用 block 并行预测的半自回归 draft 时。当前实现只支持 dense Qwen3，且要求 `markov_head_type=vanilla`；Target 与 draft 的 hidden size 也必须一致。
+
+**原理：** DSpark 使用半自回归 draft：从 Target 多层的隐藏状态取特征，以 anchor（块预测起点）为起点，一次并行预测一个 block 的多个 token。checkpoint 决定 block size 和特征层。
+
+主要参数：
+
+- `--draft-algorithm dspark`：选择 DSpark。
+- `--draft-model-path <path>`：DSpark draft checkpoint；必须与 serving `model` 一致。
+- `--draft-feature-layer-ids <ids>`：可选，显式指定采集层；必须与 checkpoint 配置一致，省略时从 checkpoint 推断。
+- `--draft-dspark-block-size <n>`：每个 block 并行的 token 数；省略时从 checkpoint 读取，且必须与其一致（例如 Qwen3-4B block7 为 7）。
+- `--draft-dspark-max-anchors <n>`：训练时使用的 anchor 数量上限，影响覆盖范围和显存；默认 64，Qwen3-4B CUDA 示例为 512、NPU 示例为 64。
+- `--draft-dspark-loss-fn '{"ce":0.1,"tv":0.9}'`：CE 与 TV 的加权损失。
+- `--draft-dspark-per-position-loss-weight fixed-exp-decay`：块内位置损失加权方式（`fixed-exp-decay` 或 `dpace`）；`--draft-dspark-decay-gamma` 控制衰减，`--draft-dspark-dpace-alpha` 控制 DPACE 强度。
+- `--draft-dspark-confidence-head-alpha <float>`：confidence head 辅助损失权重，默认 1.0。
+- `--vllm-speculative-config '{"method":"dspark","model":"<path>","num_speculative_tokens":7}'`：推理侧使用 DSpark。
+
+### 参数输入方式
+
+训练侧参数直接作为命令行参数；启用外部 draft 至少需要：
 
 ```bash
-# CUDA
-bash scripts/run-qwen3-4B-external-draft.sh eagle3
-
-# Ascend NPU
-bash scripts/run-qwen3-4B-external-draft-npu.sh dspark
+--enable-external-draft-training \
+--draft-algorithm eagle3 \
+--draft-model-path /path/to/draft \
+--vllm-speculative-config '{"method":"eagle3","model":"/path/to/draft","num_speculative_tokens":3}'
 ```
 
-用 `TARGET_MODEL`、`DRAFT_MODEL`、`PROMPT_DATA` 覆盖默认本地路径。新实验使用新的 `OUTPUT_DIR`，不要复用已有不同 checkpoint 的目录。冒烟验证可用：
-
-```bash
-NUM_ROLLOUT=3 SAVE_INTERVAL=1 bash scripts/run-qwen3-4B-external-draft.sh eagle3
-```
-
-EAGLE3 使用 `method=eagle` 或 `eagle3`、3 个 speculative token；DSpark 使用 `method=dspark`、7 个 speculative token。`--vllm-speculative-config` 的 `model` 必须与 `--draft-model-path` 指向同一 checkpoint。EAGLE3 draft 的 config 需声明 `eagle_aux_hidden_state_layer_ids`（AngelSlim Qwen3-4B 为 `[1,17,32]`）。
-
-### 关键约束
-
-- Actor 与 rollout 必须使用独立设备，不支持 `--colocate`；权重发布必须是 `--update-weight-mode full --update-weight-transport nccl`（Ascend 上由 Accelerator 映射到 HCCL）。
-- 当前要求 Pipeline Parallel=1、Context Parallel=1；外部 draft 训练与在线 MTP 训练互斥。
-- 示例脚本已配置 `--enable-external-draft-training`、`--draft-algorithm` 和 `--draft-model-path`。
-- `NUM_ROLLOUT=3` 只用于确认启动和更新流程；评估加速效果需要更长的 rollout 序列，并观察 `SpecDecoding metrics`（如 `Mean acceptance length`）。训练侧应看到 `External Draft training`，且 `draft_version` 随每轮递增。
+上面是 EAGLE3 的写法；DSpark 把 `eagle3` 改为 `dspark`，并把 JSON 的 `method` 和 `num_speculative_tokens` 改为对应值。算法专属参数按同名命令行参数传入，例如 `--draft-dspark-block-size 7`、`--draft-dspark-max-anchors 64`。推理侧参数放在 `--vllm-speculative-config` JSON 中：`method` 与算法对应，`model` 必须与 `--draft-model-path` 指向同一 checkpoint。当前外部 draft 要求 Actor 与 rollout 使用独立设备，并使用 `--update-weight-mode full --update-weight-transport nccl` 发布权重。

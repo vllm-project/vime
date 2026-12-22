@@ -71,49 +71,95 @@ And note that this requires a torch dist checkpoint with the MTP weight, you nee
 ## Online external draft training (EAGLE3 / DSpark)
 
 vime now supports online training of an external draft model alongside RL, for
-EAGLE3 and DSpark. The draft is updated by its own trainer and published for the
-next vLLM rollout; Qwen3-4B examples for both CUDA and Ascend NPU are available.
-This is not the target model's built-in MTP head and cannot be combined with
-online MTP training.
+EAGLE3 and DSpark. Both collect target hidden states from the Actor, are updated
+by a separate draft trainer, and are published for the next vLLM rollout. This
+trains a model other than the target model's built-in MTP layers and cannot be
+combined with online MTP training.
 
-### Quick start
+Use the previous section if the target already has MTP layers and you only need
+online MTP training. Choose this section only for a separate draft trainer.
+EAGLE3 and DSpark have different model requirements:
 
-The default 8-device layout uses Actor 0–3 and rollout 4–7, with TP=4 on both
-sides; each rollout produces 32×8 responses. Prepare a target checkpoint, a
-matching pre-trained draft checkpoint, and a dataset, then use a fresh `OUTPUT_DIR`:
+### EAGLE3
+
+**When to use:** You already have an EAGLE3 draft checkpoint that matches the
+target and want to update and publish it independently during RL. The current
+implementation requires a `llama` draft checkpoint and matching target/draft
+hidden sizes; the Qwen3-4B example is the AngelSlim EAGLE3 checkpoint.
+
+**How it works:** EAGLE3 uses an autoregressive draft head: it takes target
+hidden states from selected layers as features, predicts candidate tokens one at
+a time, and is distilled from the target model's output distribution.
+
+Key parameters:
+
+- `--draft-algorithm eagle3`: select EAGLE3.
+- `--draft-model-path <path>`: EAGLE3 draft checkpoint; must match `model` in
+  `--vllm-speculative-config`.
+- `--draft-feature-layer-ids <ids>`: optional feature-layer override; defaults
+  to the checkpoint's `eagle_aux_hidden_state_layer_ids`. The checkpoint must
+  declare that field, and the override must agree with it. For AngelSlim
+  Qwen3-4B they are `[1,17,32]`.
+- `--draft-ttt-length <n>`: number of autoregressive steps during training;
+  default 1.
+- `--draft-temporal-decay <float>`: loss decay for later TTT steps; default 0.8.
+- `--draft-eagle3-loss-fn kl_div`: loss against the target distribution; default
+  `kl_div`.
+- `--vllm-speculative-config '{"method":"eagle3","model":"<path>","num_speculative_tokens":3}'`:
+  serve with EAGLE3; `method` may also be `eagle`.
+
+### DSpark
+
+**When to use:** The target is dense Qwen3 and you have a matching DSpark
+checkpoint (for example the Qwen3-4B block7 checkpoint), and you want a
+semi-autoregressive draft that predicts blocks in parallel. The current
+implementation supports only dense Qwen3 with `markov_head_type=vanilla`; the
+target and draft hidden sizes must also match.
+
+**How it works:** DSpark takes features from several target layers and predicts
+a block of multiple tokens in parallel, starting from anchor positions. The
+checkpoint config determines the block size and feature layers.
+
+Key parameters:
+
+- `--draft-algorithm dspark`: select DSpark.
+- `--draft-model-path <path>`: DSpark draft checkpoint; must match the serving
+  `model`.
+- `--draft-feature-layer-ids <ids>`: optional feature-layer override; must match
+  the checkpoint configuration, or be inferred from it when omitted.
+- `--draft-dspark-block-size <n>`: number of tokens predicted in parallel per
+  block; inferred from the checkpoint when omitted and must match it (for
+  example, Qwen3-4B block7 uses 7).
+- `--draft-dspark-max-anchors <n>`: upper bound on anchors used during training,
+  trading coverage against memory; default 64; Qwen3-4B examples use 512 on CUDA
+  and 64 on NPU.
+- `--draft-dspark-loss-fn '{"ce":0.1,"tv":0.9}'`: weighted CE and TV losses.
+- `--draft-dspark-per-position-loss-weight fixed-exp-decay`: per-position loss
+  weighting (`fixed-exp-decay` or `dpace`); `--draft-dspark-decay-gamma`
+  controls decay and `--draft-dspark-dpace-alpha` controls DPACE strength.
+- `--draft-dspark-confidence-head-alpha <float>`: auxiliary confidence-head loss
+  weight; default 1.0.
+- `--vllm-speculative-config '{"method":"dspark","model":"<path>","num_speculative_tokens":7}'`:
+  serve with DSpark.
+
+### Passing the parameters
+
+Training parameters are ordinary command-line flags; external draft training
+needs at least:
 
 ```bash
-# CUDA
-bash scripts/run-qwen3-4B-external-draft.sh eagle3
-
-# Ascend NPU
-bash scripts/run-qwen3-4B-external-draft-npu.sh dspark
+--enable-external-draft-training \
+--draft-algorithm eagle3 \
+--draft-model-path /path/to/draft \
+--vllm-speculative-config '{"method":"eagle3","model":"/path/to/draft","num_speculative_tokens":3}'
 ```
 
-Override the local defaults with `TARGET_MODEL`, `DRAFT_MODEL`, and
-`PROMPT_DATA`. Start each new run in a fresh `OUTPUT_DIR`; do not reuse a
-directory from a different checkpoint. A smoke check is:
-
-```bash
-NUM_ROLLOUT=3 SAVE_INTERVAL=1 bash scripts/run-qwen3-4B-external-draft.sh eagle3
-```
-
-EAGLE3 uses `method=eagle` or `eagle3` with 3 speculative tokens; DSpark uses
-`method=dspark` with 7 speculative tokens. The `model` in
-`--vllm-speculative-config` must identify the same checkpoint as
-`--draft-model-path`. An EAGLE3 draft checkpoint must declare
-`eagle_aux_hidden_state_layer_ids` (for AngelSlim Qwen3-4B: `[1,17,32]`).
-
-### Key constraints
-
-- Actor and rollout must use separate devices; `--colocate` is not supported.
-  Publication must use `--update-weight-mode full --update-weight-transport nccl`
-  (the Accelerator maps `nccl` to HCCL on Ascend).
-- Pipeline parallelism and context parallelism must both be 1. External draft
-  training is mutually exclusive with online MTP training.
-- The example scripts set `--enable-external-draft-training`,
-  `--draft-algorithm`, and `--draft-model-path`.
-- `NUM_ROLLOUT=3` only checks startup and the update path. Measuring speedup
-  requires longer rollout sequences; watch `SpecDecoding metrics` (for example,
-  `Mean acceptance length`). The training log should show `External Draft training`
-  with `draft_version` increasing each round.
+This is the EAGLE3 form; for DSpark change `eagle3` to `dspark` and update
+`method` and `num_speculative_tokens` in the JSON accordingly.
+Algorithm-specific parameters use the same flag names directly, for example
+`--draft-dspark-block-size 7` and `--draft-dspark-max-anchors 64`. Serving
+parameters go into the `--vllm-speculative-config` JSON: `method` must match the
+algorithm and `model` must identify the same checkpoint as
+`--draft-model-path`. External draft training currently requires separate Actor
+and rollout devices and publishes with
+`--update-weight-mode full --update-weight-transport nccl`.
