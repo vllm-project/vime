@@ -68,4 +68,33 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 注意 MTP 训练需要一个包含了 MTP 权重的 checkpoint，所以在将 huggingface checkpoint 转为 torch dist 时，也需要加上 `--mtp-num-layers 1`。
 
-也可以训练 *外部* draft model —— 即使用独立训练器的 DSpark 或 EAGLE3 draft，而不是 target model 的 MTP 层 —— 该功能通过 `--enable-external-draft-training` 开启。它要求 Actor 与 rollout 各自使用独立的设备，并进行全量权重发布。模块结构、支持的配置以及如何新增算法，请参见[包内指南](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)。
+## 外部 draft 在线训练（EAGLE3 / DSpark）
+
+vime 现在支持在 RL 中在线训练独立于 Target Model 的外部 draft model，当前支持 EAGLE3 和 DSpark。Draft 由独立训练器更新，并在每次发布后供 vLLM 的下一次 rollout 使用；CUDA 和 Ascend NPU 都提供 Qwen3-4B 8 卡示例。外部 draft 不是 Target Model 自带的 MTP 层，不能与在线 MTP 训练同时开启。
+
+### 快速开始
+
+默认 8 卡布局为 Actor 0–3、rollout 4–7，两侧均为 TP=4；每个 rollout 生成 32×8 个响应。准备 Target checkpoint、匹配的预训练 draft checkpoint 和数据集，并使用新的 `OUTPUT_DIR`：
+
+```bash
+# CUDA
+bash scripts/run-qwen3-4B-external-draft.sh eagle3
+
+# Ascend NPU
+bash scripts/run-qwen3-4B-external-draft-npu.sh dspark
+```
+
+用 `TARGET_MODEL`、`DRAFT_MODEL`、`PROMPT_DATA` 覆盖默认本地路径。新实验使用新的 `OUTPUT_DIR`，不要复用已有不同 checkpoint 的目录。冒烟验证可用：
+
+```bash
+NUM_ROLLOUT=3 SAVE_INTERVAL=1 bash scripts/run-qwen3-4B-external-draft.sh eagle3
+```
+
+EAGLE3 使用 `method=eagle` 或 `eagle3`、3 个 speculative token；DSpark 使用 `method=dspark`、7 个 speculative token。`--vllm-speculative-config` 的 `model` 必须与 `--draft-model-path` 指向同一 checkpoint。EAGLE3 draft 的 config 需声明 `eagle_aux_hidden_state_layer_ids`（AngelSlim Qwen3-4B 为 `[1,17,32]`）。
+
+### 关键约束
+
+- Actor 与 rollout 必须使用独立设备，不支持 `--colocate`；权重发布必须是 `--update-weight-mode full --update-weight-transport nccl`（Ascend 上由 Accelerator 映射到 HCCL）。
+- 当前要求 Pipeline Parallel=1、Context Parallel=1；外部 draft 训练与在线 MTP 训练互斥。
+- 示例脚本已配置 `--enable-external-draft-training`、`--draft-algorithm` 和 `--draft-model-path`。
+- `NUM_ROLLOUT=3` 只用于确认启动和更新流程；评估加速效果需要更长的 rollout 序列，并观察 `SpecDecoding metrics`（如 `Mean acceptance length`）。训练侧应看到 `External Draft training`，且 `draft_version` 随每轮递增。

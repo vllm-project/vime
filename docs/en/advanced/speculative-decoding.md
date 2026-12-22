@@ -68,9 +68,52 @@ vime currently supports online training of the MTP layers during RL, updating th
 
 And note that this requires a torch dist checkpoint with the MTP weight, you need to add `--mtp-num-layers 1` during the checkpoint conversion from huggingface to torch dist.
 
-Training *external* draft models -- a separate DSpark or EAGLE3 draft with its own
-trainer, rather than the target model's MTP layers -- is available behind
-`--enable-external-draft-training`. It requires separate Actor and rollout devices
-and full weight publication. See the
-[package guide](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)
-for the module layout, the supported configurations, and how to add an algorithm.
+## Online external draft training (EAGLE3 / DSpark)
+
+vime now supports online training of an external draft model alongside RL, for
+EAGLE3 and DSpark. The draft is updated by its own trainer and published for the
+next vLLM rollout; Qwen3-4B examples for both CUDA and Ascend NPU are available.
+This is not the target model's built-in MTP head and cannot be combined with
+online MTP training.
+
+### Quick start
+
+The default 8-device layout uses Actor 0–3 and rollout 4–7, with TP=4 on both
+sides; each rollout produces 32×8 responses. Prepare a target checkpoint, a
+matching pre-trained draft checkpoint, and a dataset, then use a fresh `OUTPUT_DIR`:
+
+```bash
+# CUDA
+bash scripts/run-qwen3-4B-external-draft.sh eagle3
+
+# Ascend NPU
+bash scripts/run-qwen3-4B-external-draft-npu.sh dspark
+```
+
+Override the local defaults with `TARGET_MODEL`, `DRAFT_MODEL`, and
+`PROMPT_DATA`. Start each new run in a fresh `OUTPUT_DIR`; do not reuse a
+directory from a different checkpoint. A smoke check is:
+
+```bash
+NUM_ROLLOUT=3 SAVE_INTERVAL=1 bash scripts/run-qwen3-4B-external-draft.sh eagle3
+```
+
+EAGLE3 uses `method=eagle` or `eagle3` with 3 speculative tokens; DSpark uses
+`method=dspark` with 7 speculative tokens. The `model` in
+`--vllm-speculative-config` must identify the same checkpoint as
+`--draft-model-path`. An EAGLE3 draft checkpoint must declare
+`eagle_aux_hidden_state_layer_ids` (for AngelSlim Qwen3-4B: `[1,17,32]`).
+
+### Key constraints
+
+- Actor and rollout must use separate devices; `--colocate` is not supported.
+  Publication must use `--update-weight-mode full --update-weight-transport nccl`
+  (the Accelerator maps `nccl` to HCCL on Ascend).
+- Pipeline parallelism and context parallelism must both be 1. External draft
+  training is mutually exclusive with online MTP training.
+- The example scripts set `--enable-external-draft-training`,
+  `--draft-algorithm`, and `--draft-model-path`.
+- `NUM_ROLLOUT=3` only checks startup and the update path. Measuring speedup
+  requires longer rollout sequences; watch `SpecDecoding metrics` (for example,
+  `Mean acceptance length`). The training log should show `External Draft training`
+  with `draft_version` increasing each round.
