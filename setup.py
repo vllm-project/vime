@@ -1,8 +1,8 @@
-import sys
-import platform
+from pathlib import Path
 
-from setuptools import find_packages, setup
-from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+from setuptools import find_namespace_packages, setup
+
+INT4_PACKAGE = "vime.backends.megatron_utils.kernels.int4_qat"
 
 
 def _fetch_requirements(path):
@@ -10,30 +10,18 @@ def _fetch_requirements(path):
         return [r.strip() for r in fd.readlines() if r.strip() and not r.startswith("#")]
 
 
-# Custom wheel class to modify the wheel name
-class bdist_wheel(_bdist_wheel):
-    def finalize_options(self):
-        _bdist_wheel.finalize_options(self)
-        self.root_is_pure = False
-
-    def get_tag(self):
-        python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        abi_tag = f"{python_version}"
-
-        if platform.system() == "Linux":
-            platform_tag = "manylinux1_x86_64" if platform.machine() == "x86_64" else _bdist_wheel.get_tag(self)[2]
-        else:
-            platform_tag = platform.system().lower()
-
-        return python_version, abi_tag, platform_tag
-
-
-# Setup configuration
 setup(
-    author="slime Team",
+    author="Vime Team",
     name="vime",
     version="0.4.0",
-    packages=find_packages(include=["vime*", "vime_plugins*"]),
+    description="LLM reinforcement learning with Megatron and vLLM",
+    long_description=(Path(__file__).resolve().parent / "README.md").read_text(encoding="utf-8"),
+    long_description_content_type="text/markdown",
+    url="https://github.com/vllm-project/vime",
+    packages=find_namespace_packages(
+        include=["vime", "vime.*", "vime_plugins", "vime_plugins.*"],
+        exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],
+    ),
     include_package_data=True,
     install_requires=_fetch_requirements("requirements.txt"),
     extras_require={},
@@ -46,5 +34,4 @@ setup(
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: System :: Distributed Computing",
     ],
-    cmdclass={"bdist_wheel": bdist_wheel},
 )
