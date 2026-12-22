@@ -334,7 +334,7 @@ def test_native_checkpoint_to_shards_to_serving_roundtrip(tp_size, mode, impleme
 
         gather = load_functions(
             "vime/backends/megatron_utils/update_weight/common.py",
-            {"_merge_param_partitions", "all_gather_param", "all_gather_params_async"},
+            {"_merge_param_partitions", "_effective_partition_dim", "all_gather_param", "all_gather_params_async"},
             torch=torch,
             dist=SimpleNamespace(all_gather=all_gather),
             mpu=SimpleNamespace(
@@ -367,7 +367,9 @@ def test_native_checkpoint_to_shards_to_serving_roundtrip(tp_size, mode, impleme
 def test_existing_tp_layouts_still_roundtrip(tp_size, name, shape, dim, stride):
     _, _, shard = converter_modules()
     merge = load_functions(
-        "vime/backends/megatron_utils/update_weight/common.py", {"_merge_param_partitions"}, torch=torch
+        "vime/backends/megatron_utils/update_weight/common.py",
+        {"_merge_param_partitions", "_effective_partition_dim"},
+        torch=torch,
     )["_merge_param_partitions"]
     full = torch.arange(torch.tensor(shape).prod()).reshape(shape)
     parts = [

@@ -274,6 +274,12 @@ RUN git clone ${VIME_REPO} /root/vime && \
 RUN cd /root/vime/vime/backends/megatron_utils/kernels/int4_qat && \
     pip install . --no-build-isolation --no-deps
 
+# Install external draft training dependencies without overriding
+# the core packages pinned by the CUDA image.
+RUN pip install --no-deps \
+    speculators==0.9.0 \
+    hs-connectors==0.9.0
+
 COPY docker/cuda-compat.sh docker/entrypoint.sh /opt/vime/
 ARG CUDA_COMPAT_VERSION=580.178.04-1ubuntu1
 RUN apt-get update && apt-get install -y --no-install-recommends "cuda-compat-13-0=${CUDA_COMPAT_VERSION}" && rm -rf /var/lib/apt/lists/*

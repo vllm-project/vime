@@ -47,7 +47,7 @@ clear_bytecode() {
 
 # Compare against the copy baked into the image before installing this checkout.
 [[ ! "$image" -ef . ]] || need_image "checkout hides $image"
-for path in docker/Dockerfile docker/entrypoint.sh docker/cuda-compat.sh; do
+for path in docker/entrypoint.sh docker/cuda-compat.sh; do
     cmp -s "$image/$path" "$path" || need_image "$path changed"
 done
 
@@ -56,11 +56,18 @@ megatron_patch="$patch_dir/megatron.patch"
 [[ "$(git -C "$megatron" rev-parse HEAD)" == "$(docker_arg MEGATRON_COMMIT)" ]] || need_image "Megatron commit differs"
 megatron_files=$(runtime_files megatron "$megatron_patch")
 
-# The Dockerfiles match, so both vLLM patch sets have the same application order.
+# The two stacks must have the same replay order, even if other build steps differ.
+patch_order() {
+    sed -n 's|^[[:space:]]*git apply -v /tmp/\(vllm-[^ ]*\.patch\).*|\1|p' "$1/docker/Dockerfile"
+}
+
+order=$(patch_order .)
+image_order=$(patch_order "$image")
+[[ "$order" == "$image_order" ]] || need_image "vLLM patch order changed"
 vllm_patches=()
 while read -r name; do
-    vllm_patches+=("$patch_dir/$name")
-done < <(sed -n 's|^[[:space:]]*git apply -v /tmp/\(vllm-[^ ]*\.patch\).*|\1|p' docker/Dockerfile)
+    [[ -n "$name" ]] && vllm_patches+=("$patch_dir/$name")
+done <<< "$order"
 
 inputs=$(image_inputs .)
 [[ "$inputs" == "$(image_inputs "$image")" ]] || need_image "patch or kernel files added or removed"

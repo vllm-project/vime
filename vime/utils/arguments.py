@@ -13,6 +13,8 @@ from vime.backends.vllm_utils.arguments import validate_args as vllm_validate_ar
 from vime.backends.vllm_utils.arguments import vllm_parse_args
 from vime.backends.vllm_utils.external import apply_external_engine_info_to_args
 from vime.observability.logging_utils import configure_logger
+from vime.speculative_training.arguments import add_external_draft_training_arguments
+from vime.speculative_training.config import resolve_training_mode, validate_external_draft_args
 from vime.utils.eval_config import EvalDatasetConfig, build_eval_dataset_configs, ensure_dataset_list
 from vime.utils.weight_sync import normalize_weight_transport, validate_weight_transport
 
@@ -1850,6 +1852,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
         parser = add_rollout_buffer_arguments(parser)
         parser = add_mtp_training_arguments(parser)
         parser = add_dspark_training_arguments(parser)
+        parser = add_external_draft_training_arguments(parser)
         parser = add_ci_arguments(parser)
         parser = add_custom_megatron_plugins_arguments(parser)
         reset_arg(
@@ -2078,7 +2081,6 @@ def vime_validate_args(args):
     get_pg_loss_type(args)
     validate_score_centering_args(args)
     args.eval_datasets = _resolve_eval_datasets(args)
-    args.dspark_enabled = (getattr(args, "vllm_speculative_config", None) or {}).get("method") == "dspark"
 
     if args.rollout_temperature <= 0:
         raise ValueError(
@@ -2391,6 +2393,10 @@ def vime_validate_args(args):
             if hasattr(args, k):
                 logger.info(f"Warning: Argument {k} is already set to {getattr(args, k)}, will override with {v}.")
             setattr(args, k, v)
+
+    # Apply YAML overrides and activate external training before selecting the mode.
+    validate_external_draft_args(args)
+    resolve_training_mode(args)
 
     if args.eval_max_context_len is None:
         logger.info(

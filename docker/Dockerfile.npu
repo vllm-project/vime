@@ -229,6 +229,12 @@ RUN git clone --depth 1 --branch 2026.6.0 \
     cd /root && \
     rm -rf /root/sgl-kernel-npu
 
+# Install external draft training dependencies without overriding
+# the NumPy version required by triton-ascend.
+RUN python3 -m pip install --no-deps \
+    speculators==0.9.0 \
+    hs-connectors==0.9.0
+
 # Minimal import check.
 RUN source /usr/local/Ascend/ascend-toolkit/set_env.sh && \
     python3 -c 'import numpy, pyarrow, datasets, fastapi, starlette; from ray._private.serialization import SerializationContext; from ray._private.worker import global_worker; SerializationContext(global_worker); print(f"Data/Ray check passed: numpy={numpy.__version__}, pyarrow={pyarrow.__version__}, datasets={datasets.__version__}, fastapi={fastapi.__version__}, starlette={starlette.__version__}")' && \

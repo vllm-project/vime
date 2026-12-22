@@ -355,3 +355,57 @@ def install_vime_distributed_utils_stub() -> None:
     vime_utils = types.ModuleType("vime.utils.distributed_utils")
     vime_utils.get_gloo_group = MagicMock(return_value="gloo")
     sys.modules.setdefault("vime.utils.distributed_utils", vime_utils)
+
+
+@contextmanager
+def isolated_update_module():
+    module_names = (
+        "megatron",
+        "megatron.core",
+        "megatron.core.parallel_state",
+        "megatron.core.transformer",
+        "megatron.core.transformer.transformer_layer",
+        "ray",
+        "ray.actor",
+        "vime.utils.distributed_utils",
+        "vime.backends.megatron_utils.update_weight.common",
+        "vime.backends.megatron_utils.update_weight.update_weight_from_distributed",
+    )
+    saved = save_sys_modules(module_names)
+    for name in module_names:
+        sys.modules.pop(name, None)
+    install_megatron_mpu_stub()
+    install_ray_stub()
+    install_vime_distributed_utils_stub()
+    try:
+        yield importlib.import_module("vime.backends.megatron_utils.update_weight.update_weight_from_distributed")
+    finally:
+        restore_sys_modules(saved)
+
+
+@contextmanager
+def isolated_weight_modules():
+    module_names = (
+        "megatron",
+        "megatron.core",
+        "megatron.core.parallel_state",
+        "megatron.core.transformer",
+        "megatron.core.transformer.transformer_layer",
+        "vime.backends.megatron_utils.megatron_to_hf",
+        "vime.backends.megatron_utils.update_weight.common",
+        "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct",
+    )
+    saved = save_sys_modules(module_names)
+    for name in module_names:
+        sys.modules.pop(name, None)
+    install_megatron_mpu_stub()
+    converter = types.ModuleType("vime.backends.megatron_utils.megatron_to_hf")
+    converter.convert_to_hf = lambda *args, **kwargs: []
+    sys.modules["vime.backends.megatron_utils.megatron_to_hf"] = converter
+    try:
+        yield (
+            importlib.import_module("vime.backends.megatron_utils.update_weight.common"),
+            importlib.import_module("vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"),
+        )
+    finally:
+        restore_sys_modules(saved)

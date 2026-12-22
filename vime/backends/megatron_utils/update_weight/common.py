@@ -12,6 +12,20 @@ from megatron.core.transformer.transformer_layer import get_transformer_layer_of
 from vime.utils.types import ParamInfo
 
 
+def _effective_partition_dim(name: str, partition_dim: int, partition_sections=None) -> int:
+    """Partition dimension that the merge actually concatenates along.
+
+    Megatron grouped MoE exposes its FC2 partition dimension as zero even
+    though the shard is split along dim 1. Both the real all-gather and the
+    metadata-only manifest must apply the same correction.
+    """
+    if partition_sections is not None:
+        return partition_dim
+    if "linear_fc2.weight" in name and partition_dim == 0:
+        return 1
+    return partition_dim
+
+
 def _merge_param_partitions(name, partitions, partition_dim, partition_sections=None):
     if partition_sections is not None:
         tp_size = len(partitions)
@@ -19,15 +33,16 @@ def _merge_param_partitions(name, partitions, partition_dim, partition_sections=
             raise ValueError("Projection sections must be divisible by TP")
         local_sections = tuple(size // tp_size for size in partition_sections)
         split = [part.split(local_sections, dim=partition_dim) for part in partitions]
-        result = torch.cat([part for section in zip(*split, strict=True) for part in section], dim=partition_dim)
+        result = torch.cat(
+            [part for section in zip(*split, strict=True) for part in section],
+            dim=partition_dim,
+        )
         result.partition_sections = partition_sections
         return result
     if "linear_fc1.weight" in name or "linear_fc1.bias" in name:
         split = [part.chunk(2, dim=0) for part in partitions]
         partitions = [part[0] for part in split] + [part[1] for part in split]
-    # Megatron grouped MoE exposes its FC2 partition dimension as zero.
-    if "linear_fc2.weight" in name and partition_dim == 0:
-        partition_dim = 1
+    partition_dim = _effective_partition_dim(name, partition_dim)
     return torch.cat(partitions, dim=partition_dim)
 
 
@@ -66,7 +81,12 @@ def all_gather_param(name: str, param: torch.nn.Parameter) -> torch.Tensor:
     assert param.partition_stride == 1 or (
         param.partition_stride == 2 and "linear_fc1" in name
     ), "partition_stride != 1 is not supported"
-    return _merge_param_partitions(name, param_partitions, partition_dim, getattr(param, "partition_sections", None))
+    return _merge_param_partitions(
+        name,
+        param_partitions,
+        partition_dim,
+        getattr(param, "partition_sections", None),
+    )
 
 
 def all_gather_params_async(
@@ -123,7 +143,10 @@ def all_gather_params_async(
         else:
             assert partition_dim is not None, "partition_stride != 1 is not supported"
             param = _merge_param_partitions(
-                info.name, param_partitions, partition_dim, info.attrs.get("partition_sections")
+                info.name,
+                param_partitions,
+                partition_dim,
+                info.attrs.get("partition_sections"),
             )
 
         if (sections := info.attrs.get("partition_sections")) is not None:
@@ -218,25 +241,74 @@ def named_params_and_buffers(args: Namespace, model: Sequence[torch.nn.Module]) 
                 yield f"{prefix}decoder.layers.{layer_idx}.{rest}", buffer
 
 
+class _CallableList(list):
+    """A list that can also be called, returning itself.
+
+    vLLM's weight-transfer engines read a weight source's metadata as an
+    attribute; callers written against the older method interface call it.
+    Iterating works either way.
+    """
+
+    def __call__(self):
+        return self
+
+
 class HfWeightSource:
     def __init__(
         self,
         iterator,
         weights_getter: Callable[[], Mapping[str, torch.Tensor]],
         draft_weights_getter: Callable[[], Sequence[tuple[str, torch.Tensor]]] | None = None,
+        *,
+        meta_manifest: bool = False,
     ) -> None:
         self.iterator = iterator
         self.weights_getter = weights_getter
         self.draft_weights_getter = draft_weights_getter
+        self.meta_manifest = meta_manifest
         self.draft = False
         self._metadata = {}
 
+    @property
     def metadata(self):
+        # vLLM's weight-transfer engines read this as an attribute
+        # (`meta = source.metadata`, e.g. nccl_engine.py). Older callers wrote
+        # `source.metadata()`, and a plain @property breaks them with
+        # "'list' object is not callable", while a plain method breaks the
+        # attribute readers with "'method' object is not iterable". Returning a
+        # list subclass that is also callable satisfies both.
         if self.draft not in self._metadata:
             from vllm.distributed.weight_transfer.base import ParamMeta
 
-            self._metadata[self.draft] = [ParamMeta(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in self]
+            if self._meta_manifest_available():
+                # Describe the export stream without materialising it. The HF
+                # name/shape mapping depends only on ParamInfo (name, shape,
+                # dtype), so a meta tensor is enough; exporting real weights here
+                # would allocate the whole model during IPC trainer_init.
+                self._metadata[self.draft] = _CallableList(
+                    ParamMeta(name, dtype, shape) for name, dtype, shape in self.iterator.iter_hf_manifest()
+                )
+            else:
+                self._metadata[self.draft] = _CallableList(
+                    ParamMeta(name, tensor.dtype, tuple(tensor.shape)) for name, tensor in self
+                )
         return self._metadata[self.draft]
+
+    def _meta_manifest_available(self) -> bool:
+        """Whether the manifest can be described without exporting weights.
+
+        The meta path is scoped to external Draft publication and only for
+        weights that need no quantization: ``convert_to_hf`` may run real
+        quantization kernels for block-FP8/compressed-tensors, and those cannot
+        describe a meta tensor. Everything else keeps the materialising path.
+        """
+
+        return (
+            not self.draft
+            and self.meta_manifest
+            and getattr(self.iterator, "quantization_config", None) is None
+            and hasattr(self.iterator, "iter_hf_manifest")
+        )
 
     def __iter__(self):
         if self.draft:
@@ -246,6 +318,20 @@ class HfWeightSource:
             return
         for chunk in self.iterator.get_hf_weight_chunks(self.weights_getter()):
             yield from chunk
+
+    def owned_names(self, rank: int) -> list[str]:
+        # vLLM's transfer engines ask the source which names a rank owns.
+        return [m.name for m in self.metadata if getattr(m, "owners", None) is None or rank in m.owners]
+
+    def implements_iter_full(self) -> bool:
+        # vLLM's weight-transfer engines probe this before driving the source
+        # through iter_full(); this source does implement it.
+        return True
+
+    def iter_full(self):
+        # Some transfer paths drive the source through `iter_full()` instead of
+        # plain iteration; the full stream is what __iter__ already yields here.
+        return iter(self)
 
 
 class VimeRayWeightSyncClient:

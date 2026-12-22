@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
 import inspect
 import sys
 import types
@@ -19,36 +18,11 @@ import torch
 
 from vime.utils.types import ParamInfo
 
-MODULE_PATH = "vime.backends.megatron_utils.update_weight.update_weight_from_distributed"
-COMMON_MODULE = "vime.backends.megatron_utils.update_weight.common"
-DIRECT_MODULE = "vime.backends.megatron_utils.update_weight.hf_weight_iterator_direct"
-CONVERTER_MODULE = "vime.backends.megatron_utils.megatron_to_hf"
-
 
 @pytest.fixture(scope="module")
 def update_module():
-    module_names = (
-        "megatron",
-        "megatron.core",
-        "megatron.core.parallel_state",
-        "megatron.core.transformer",
-        "megatron.core.transformer.transformer_layer",
-        "ray",
-        "ray.actor",
-        "vime.utils.distributed_utils",
-        COMMON_MODULE,
-        MODULE_PATH,
-    )
-    saved = _unit_stubs.save_sys_modules(module_names)
-    for name in module_names:
-        sys.modules.pop(name, None)
-    _unit_stubs.install_megatron_mpu_stub()
-    _unit_stubs.install_ray_stub()
-    _unit_stubs.install_vime_distributed_utils_stub()
-    try:
-        yield importlib.import_module(MODULE_PATH)
-    finally:
-        _unit_stubs.restore_sys_modules(saved)
+    with _unit_stubs.isolated_update_module() as module:
+        yield module
 
 
 @dataclass
@@ -320,9 +294,13 @@ def _updater_for_transfer(update_module, *, mtp=False, dspark=False, fail=False)
     )
     updater.quantization_config = None
     updater.weight_version = 0
+    updater._publishing_version = None
     updater.update_weight_metrics = {}
     updater.rollout_engines = [RecordingEngine()]
-    client = update_module.VimeRayWeightSyncClient(updater.rollout_engines, lambda: updater.weight_version)
+    client = update_module.VimeRayWeightSyncClient(updater.rollout_engines, updater._weight_version_for_client)
+    # State the real object always carries: nothing is staged for publication.
+    updater._external_draft_named_tensors = None
+    updater._external_draft_version = None
     updater._source = types.SimpleNamespace(draft=False)
     updater._trainer = RecordingTrainer(client, source=updater._source, fail=fail)
     return updater
@@ -386,29 +364,39 @@ def test_failed_transfer_does_not_resume_generation(update_module, monkeypatch):
     assert updater.rollout_engines[0].continue_generation.calls == []
 
 
+@pytest.mark.unit
+def test_engines_record_the_version_being_published(update_module, monkeypatch):
+    updater = _updater_for_transfer(update_module, mtp=True)
+    monkeypatch.setattr(update_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(update_module.dist, "barrier", lambda *args, **kwargs: None)
+
+    updater.update_weights()
+
+    engine = updater.rollout_engines[0]
+    versions = [call.kwargs["weight_version"] for call in engine.finish_weight_update.calls]
+    assert versions == ["1", "1"]
+    assert updater.weight_version == 1
+    assert updater._publishing_version is None
+
+
+@pytest.mark.unit
+def test_failed_publication_keeps_the_committed_version(update_module, monkeypatch):
+    updater = _updater_for_transfer(update_module, mtp=True, fail=True)
+    monkeypatch.setattr(update_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(update_module.dist, "barrier", lambda *args, **kwargs: None)
+    updater.weight_version = 4
+
+    with pytest.raises(RuntimeError, match="transfer failed"):
+        updater.update_weights()
+
+    assert updater.weight_version == 4
+    assert updater._publishing_version is None
+
+
 @pytest.fixture
 def weight_modules():
-    module_names = (
-        "megatron",
-        "megatron.core",
-        "megatron.core.parallel_state",
-        "megatron.core.transformer",
-        "megatron.core.transformer.transformer_layer",
-        CONVERTER_MODULE,
-        COMMON_MODULE,
-        DIRECT_MODULE,
-    )
-    saved = _unit_stubs.save_sys_modules(module_names)
-    for name in module_names:
-        sys.modules.pop(name, None)
-    _unit_stubs.install_megatron_mpu_stub()
-    converter = types.ModuleType(CONVERTER_MODULE)
-    converter.convert_to_hf = lambda *args, **kwargs: []
-    sys.modules[CONVERTER_MODULE] = converter
-    try:
-        yield importlib.import_module(COMMON_MODULE), importlib.import_module(DIRECT_MODULE)
-    finally:
-        _unit_stubs.restore_sys_modules(saved)
+    with _unit_stubs.isolated_weight_modules() as modules:
+        yield modules
 
 
 class Handle:
