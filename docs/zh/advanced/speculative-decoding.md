@@ -68,4 +68,32 @@ $$\text{speedup}\approx\frac{(\mathbb E[A]+1)t_t}{\gamma t_d+t_v+t_o}.$$
 
 注意 MTP 训练需要一个包含了 MTP 权重的 checkpoint，所以在将 huggingface checkpoint 转为 torch dist 时，也需要加上 `--mtp-num-layers 1`。
 
-也可以训练 *外部* draft model —— 即使用独立训练器的 DSpark 或 EAGLE3 draft，而不是 target model 的 MTP 层 —— 该功能通过 `--enable-external-draft-training` 开启。它要求 Actor 与 rollout 各自使用独立的设备，并进行全量权重发布。模块结构、支持的配置以及如何新增算法，请参见[包内指南](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)。
+## 外部草稿模型在线训练（EAGLE3 / DSpark）
+
+如果已有与目标模型匹配的 EAGLE3 或 DSpark 草稿模型，且 Actor 与 rollout 使用独立设备，可以在 RL 训练中同步更新草稿模型。
+
+vime 使用 Actor 采集的目标模型隐藏状态训练草稿模型，并将更新后的权重发布到 vLLM。下一轮 rollout 时，vLLM 使用更新后的草稿模型提出候选 token，再由目标模型批量验证。在线训练有助于草稿模型适应策略变化，维持或改善候选 token 的接受率。
+
+目前，vime 的外置草稿模型在线训练支持 EAGLE3 和 DSpark。EAGLE3 采用自回归方式，根据前一步的预测结果逐个生成候选 token。DSpark 则在一个块内并行预测多个候选 token。
+
+| 算法 | 参数 | 说明 |
+| --- | --- | --- |
+| EAGLE3 | `--draft-ttt-length` | 训练时自回归展开的步数，默认 1。 |
+| EAGLE3 | `--draft-temporal-decay` | 多步展开时后续各步的损失衰减系数，默认 0.8。 |
+| EAGLE3 | `--draft-eagle3-loss-fn` | 拟合目标模型输出分布的损失函数，默认 `kl_div`。 |
+| DSpark | `--draft-dspark-block-size` | 训练块大小，默认从草稿 checkpoint 读取。 |
+| DSpark | `--draft-dspark-max-anchors` | 训练时的锚点数上限，框架默认 64。 |
+| DSpark | `--draft-dspark-loss-fn` | 交叉熵与总变差距离的权重，默认 `{"ce":0.1,"tv":0.9}`。 |
+| DSpark | `--draft-dspark-per-position-loss-weight` | 块内各位置的损失加权方式，默认 `fixed-exp-decay`，也可选 `dpace`。 |
+| DSpark | `--draft-dspark-decay-gamma` | `fixed-exp-decay` 的衰减参数，默认 4.0。 |
+| DSpark | `--draft-dspark-dpace-alpha` | `dpace` 的加权参数，默认 0.5。 |
+| DSpark | `--draft-dspark-confidence-head-alpha` | 置信度头的辅助损失权重，默认 1.0。 |
+
+以 EAGLE3 为例，在已有训练命令中添加以下参数（DSpark 同理，将 `--draft-algorithm` 和 `method` 均设为 `dspark`）：
+
+```bash
+--enable-external-draft-training \
+--draft-algorithm eagle3 \
+--draft-model-path /path/to/draft \
+--vllm-speculative-config '{"method":"eagle3","model":"/path/to/draft","num_speculative_tokens":3}'
+```

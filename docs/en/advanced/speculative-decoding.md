@@ -68,9 +68,32 @@ vime currently supports online training of the MTP layers during RL, updating th
 
 And note that this requires a torch dist checkpoint with the MTP weight, you need to add `--mtp-num-layers 1` during the checkpoint conversion from huggingface to torch dist.
 
-Training *external* draft models -- a separate DSpark or EAGLE3 draft with its own
-trainer, rather than the target model's MTP layers -- is available behind
-`--enable-external-draft-training`. It requires separate Actor and rollout devices
-and full weight publication. See the
-[package guide](https://github.com/vllm-project/vime/tree/main/vime/speculative_training)
-for the module layout, the supported configurations, and how to add an algorithm.
+## Online training for external draft models (EAGLE3 / DSpark)
+
+If you have an EAGLE3 or DSpark draft that matches the target model and run the Actor and rollout on separate devices, you can update the draft during RL training.
+
+vime trains the draft on target model hidden states collected by the Actor and publishes the updated weights to vLLM. During the next rollout, vLLM uses the updated draft to propose candidate tokens, which the target model verifies in a batch. Online training helps the draft adapt to policy changes and maintain or improve its acceptance rate.
+
+vime currently supports EAGLE3 and DSpark for online training of external draft models. EAGLE3 generates each candidate autoregressively based on the previous prediction, while DSpark predicts multiple candidates in a block in parallel.
+
+| Algorithm | Parameter | Description |
+| --- | --- | --- |
+| EAGLE3 | `--draft-ttt-length` | Autoregressive steps per training unroll. Defaults to 1. |
+| EAGLE3 | `--draft-temporal-decay` | Loss decay factor for later steps in an unroll. Defaults to 0.8. |
+| EAGLE3 | `--draft-eagle3-loss-fn` | Loss for matching the target distribution. Defaults to `kl_div`. |
+| DSpark | `--draft-dspark-block-size` | Training block size. Inferred from the draft checkpoint by default. |
+| DSpark | `--draft-dspark-max-anchors` | Maximum number of training anchors. The framework default is 64. |
+| DSpark | `--draft-dspark-loss-fn` | Weights for cross-entropy and total variation distance. Defaults to `{"ce":0.1,"tv":0.9}`. |
+| DSpark | `--draft-dspark-per-position-loss-weight` | Loss weighting within a block. Defaults to `fixed-exp-decay`. Also accepts `dpace`. |
+| DSpark | `--draft-dspark-decay-gamma` | Decay parameter for `fixed-exp-decay`. Defaults to 4.0. |
+| DSpark | `--draft-dspark-dpace-alpha` | Weighting parameter for `dpace`. Defaults to 0.5. |
+| DSpark | `--draft-dspark-confidence-head-alpha` | Auxiliary loss weight for the confidence head. Defaults to 1.0. |
+
+For EAGLE3, add the following flags to your training command (for DSpark, set both `--draft-algorithm` and `method` to `dspark`):
+
+```bash
+--enable-external-draft-training \
+--draft-algorithm eagle3 \
+--draft-model-path /path/to/draft \
+--vllm-speculative-config '{"method":"eagle3","model":"/path/to/draft","num_speculative_tokens":3}'
+```
