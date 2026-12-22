@@ -235,7 +235,6 @@ COPY docker/patch/${PATCH_VERSION}/vllm-tito-columnar-logprobs-render.patch /tmp
 COPY docker/patch/${PATCH_VERSION}/vllm-watchdog-fatal-action.patch /tmp/vllm-watchdog-fatal-action.patch
 COPY docker/patch/${PATCH_VERSION}/vllm-nemotron-reload.patch /tmp/vllm-nemotron-reload.patch
 COPY docker/patch/${PATCH_VERSION}/vllm-tito-placeholder-mask.patch /tmp/vllm-tito-placeholder-mask.patch
-COPY docker/patch/${PATCH_VERSION}/vllm-dflash-draft-reload.patch /tmp/vllm-dflash-draft-reload.patch
 RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirname(vllm.__file__)))')" && \
     cd "$VLLM_SITE" && \
     git apply -v /tmp/vllm-pull_weights.patch && \
@@ -250,7 +249,6 @@ RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirn
     git apply -v /tmp/vllm-watchdog-fatal-action.patch && \
     git apply -v /tmp/vllm-nemotron-reload.patch && \
     git apply -v /tmp/vllm-tito-placeholder-mask.patch && \
-    git apply -v /tmp/vllm-dflash-draft-reload.patch && \
     rm /tmp/vllm-pull_weights.patch \
        /tmp/vllm-score-centering.patch \
        /tmp/vllm-fine-grained-tracing.patch \
@@ -262,8 +260,7 @@ RUN VLLM_SITE="$(python3 -c 'import os, vllm; print(os.path.dirname(os.path.dirn
        /tmp/vllm-tito-columnar-logprobs-render.patch \
        /tmp/vllm-watchdog-fatal-action.patch \
        /tmp/vllm-nemotron-reload.patch \
-       /tmp/vllm-tito-placeholder-mask.patch \
-       /tmp/vllm-dflash-draft-reload.patch
+       /tmp/vllm-tito-placeholder-mask.patch
 
 # ====================================== Install main package ============================================
 

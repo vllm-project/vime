@@ -143,13 +143,6 @@ RUN git -C /vllm-workspace/vllm apply --check --whitespace=nowarn \
     git -C /vllm-workspace/vllm apply --whitespace=nowarn \
       /opt/npu_patch/vllm.patch
 
-# Share the DFlash/DSpark graph-replay fix with the pinned CUDA build.
-COPY docker/patch/latest/vllm-dflash-draft-reload.patch /opt/npu_patch/vllm-dflash-draft-reload.patch
-RUN git -C /vllm-workspace/vllm apply --check --whitespace=nowarn \
-      /opt/npu_patch/vllm-dflash-draft-reload.patch && \
-    git -C /vllm-workspace/vllm apply --whitespace=nowarn \
-      /opt/npu_patch/vllm-dflash-draft-reload.patch
-
 RUN git -C /vllm-workspace/vllm-ascend apply --check --whitespace=nowarn \
       /opt/npu_patch/vllm-ascend.patch && \
     git -C /vllm-workspace/vllm-ascend apply --whitespace=nowarn \
