@@ -1,7 +1,7 @@
 # Vime Community
 
 See [Governance](governance.md) for the responsibilities of each role and
-how to nominate someone. The proposed roster is subject to community confirmation.
+how to nominate someone.
 
 ## Maintainers
 
@@ -33,6 +33,7 @@ Updated on 2026/12/23:
 | [@Treemann](https://github.com/Treemann) | 2026/10/10 | [6ebe1c6](https://github.com/vllm-project/vime/commit/6ebe1c605a9cc9b04bdaa1383b66b49b220a6dd5) |
 | [@wangx700](https://github.com/wangx700) | 2026/10/10 | [5397545](https://github.com/vllm-project/vime/commit/5397545d05dd3ae5649cef82a8ebaf8d260403f5) |
 | [@LOGO127](https://github.com/LOGO127) | 2026/09/15 | [fd3a3c2](https://github.com/vllm-project/vime/commit/fd3a3c20243eba88e25b33551eec6f5ae064b4cf) |
+| [@inaniloquentee](https://github.com/inaniloquentee) | 2026/09/12 | [b07c70f](https://github.com/vllm-project/vime/commit/b07c70fc4ccccf3757bc7ebb778e9ed63976e737) |
 | [@is-not](https://github.com/is-not) | 2026/09/10 | [083aea6](https://github.com/vllm-project/vime/commit/083aea636596ad221fb995a70e314af659d47032) |
 | [@momo609](https://github.com/momo609) | 2026/09/01 | [35eac6b](https://github.com/vllm-project/vime/commit/35eac6bcebf7763ecad7c02e354824706ec71ac1) |
 | [@natedemoss](https://github.com/natedemoss) | 2026/08/29 | [0ed9b58](https://github.com/vllm-project/vime/commit/0ed9b5888f5fa2726800ff35c35a4ee8e796e293) |
