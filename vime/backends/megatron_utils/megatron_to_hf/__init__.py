@@ -10,6 +10,7 @@ from .nemotron_h_vl import convert_nemotron_h_vl_to_hf
 from .processors import quantize_params, remove_padding
 from .qwen2 import convert_qwen2_to_hf
 from .qwen3_5 import convert_qwen3_5_to_hf, group_qwen3_5_checkpoint_keys, merge_gdn_checkpoint_parts
+from .qwen3_8_next import convert_qwen3_8_next_to_hf
 from .qwen3_next import convert_qwen3_next_to_hf
 from .qwen3_omni import convert_qwen3_omni_to_hf
 from .qwen3_vl import convert_qwen3vl_to_hf
@@ -79,6 +80,8 @@ def _convert_to_hf_core(args, model_name, name, param):
         converted_named_tensors = convert_qwen3_omni_to_hf(args, name, param)
     elif "qwen3next" in model_name:
         converted_named_tensors = convert_qwen3_next_to_hf(args, name, param)
+    elif "qwen38next" in model_name or "qwen4exp" in model_name:
+        converted_named_tensors = convert_qwen3_8_next_to_hf(args, name, param)
     elif "qwen35" in model_name:
         converted_named_tensors = convert_qwen3_5_to_hf(args, name, param)
     elif "qwen3vl" in model_name:

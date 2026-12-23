@@ -16,5 +16,6 @@ These examples provide concrete examples to leverage vime in your own RL workflo
 - **[dspark](./dspark)**: DSpark speculative decoding draft model training — colocate and non-colocate modes for accelerating RL rollouts.
 - **[delta_weight_sync](./delta_weight_sync)**: Non-colocated weight sync that ships only the changed bytes over a shared filesystem (training/inference disaggregation), reloading via the vanilla `update_weights_from_disk` path.
 - **[reproducibility](../docs/en/advanced/reproducibility.md)**: Guide to bitwise experiment reproduction using deterministic modes.
+- **[small_for_large](./small_for_large)**: Small-for-large validation of Qwen3.8-Flash-Next — trim the full model to a 12-layer slice (PLE/MTP kept), two SFT rounds (OpenHermes cold start, then MetaMathQA data distilled from the full model), then GSM8K GRPO.
 - **[tau-bench](./tau-bench)**: Multi-turn tool-use agent training in tau-bench environments.
 - **[train_infer_mismatch_helper](./train_infer_mismatch_helper)**: Algorithmic methods for rollout correction (e.g., TIS, MIS).

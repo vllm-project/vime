@@ -14,3 +14,4 @@ Training & systems workflows
    ../../_examples_synced/eval_multi_task/README.md
    ../../_examples_synced/on_policy_distillation/README.md
    ../../_examples_synced/train_infer_mismatch_helper/README.md
+   ../../_examples_synced/small_for_large/README.md
