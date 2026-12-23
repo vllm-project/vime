@@ -8,7 +8,8 @@ ROOT = Path(__file__).resolve().parent
 
 def _fetch_requirements(path):
     with open(ROOT / path, encoding="utf-8") as fd:
-        return [r.strip() for r in fd.readlines() if r.strip() and not r.startswith("#")]
+        lines = (raw.split("#", 1)[0].strip() for raw in fd)
+        return [line for line in lines if line]
 
 
 DEPS_REQUIRES = _fetch_requirements("requirements.txt")

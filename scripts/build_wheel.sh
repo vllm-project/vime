@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# Prerequisites: python -m pip install build twine
+# Prerequisites: pip install build twine
 # Run in a clean checkout. Only the validated wheel goes into dist/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [[ -z "${PYTHON:-}" ]]; then
+    if command -v python3 >/dev/null 2>&1 && python3 -c "" >/dev/null 2>&1; then
+        PYTHON=python3
+    else
+        PYTHON=python
+    fi
+fi
 
 rm -rf dist build .eggs ./*.egg-info .venv-wheel-smoke
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-python -m build --wheel --outdir "$stage"
+"$PYTHON" -m build --wheel --outdir "$stage"
 shopt -s nullglob
 wheels=("$stage"/*.whl)
 if (( ${#wheels[@]} != 1 )) || [[ ${wheels[0]} != "$stage"/vime-*-py3-none-any.whl ]]; then
@@ -16,21 +24,38 @@ if (( ${#wheels[@]} != 1 )) || [[ ${wheels[0]} != "$stage"/vime-*-py3-none-any.w
     exit 1
 fi
 wheel=${wheels[0]}
-python -m twine check --strict "$wheel"
+"$PYTHON" -m twine check --strict "$wheel"
 
 # Check the installed layout without importing the training dependencies.
-python - "$wheel" <<'PY'
+"$PYTHON" - "$wheel" <<'PY'
+import subprocess
 import sys
 from pathlib import Path
 from zipfile import ZipFile
 
 wheel = Path(sys.argv[1])
 int4_dir = Path("vime/backends/megatron_utils/kernels/int4_qat")
+
+
+def tracked_python_files():
+    try:
+        output = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "vime", "vime_plugins"],
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return [
+            path
+            for root in ("vime", "vime_plugins")
+            for path in Path(root).rglob("*.py")
+        ]
+    return [Path(name) for name in output.split("\0") if name.endswith(".py")]
+
+
 with ZipFile(wheel) as archive:
     expected = {
         path.as_posix()
-        for root in ("vime", "vime_plugins")
-        for path in Path(root).rglob("*.py")
+        for path in tracked_python_files()
         if not path.is_relative_to(int4_dir)
     }
     missing = expected.difference(archive.namelist())
@@ -38,7 +63,7 @@ with ZipFile(wheel) as archive:
         sys.exit(f"Missing Python modules in {wheel.name}: {sorted(missing)}")
 PY
 
-python - "$wheel" <<'PY'
+"$PYTHON" - "$wheel" <<'PY'
 import sys
 from pathlib import Path
 from zipfile import ZipFile
@@ -70,7 +95,7 @@ if norm(body) != norm(readme):
 print("METADATA long_description matches README.md")
 PY
 
-python -m venv "$stage/venv"
+"$PYTHON" -m venv "$stage/venv"
 venv_py="$stage/venv/bin/python"
 [[ -x "$venv_py" ]] || venv_py="$stage/venv/Scripts/python.exe"
 "$venv_py" -m pip install --no-deps --quiet "$wheel"
