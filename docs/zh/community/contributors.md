@@ -23,6 +23,6 @@
 Vime 的发展离不开以下贡献者的支持。
 
 ```{include} ../../en/community/contributors.md
-:start-after: <!-- CONTRIBUTORS:START -->
-:end-before: <!-- CONTRIBUTORS:END -->
+:start-after: "<!-- CONTRIBUTORS:START -->"
+:end-before: "<!-- CONTRIBUTORS:END -->"
 ```
