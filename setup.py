@@ -14,38 +14,6 @@ def _fetch_requirements(path):
 
 DEPS_REQUIRES = _fetch_requirements("requirements.txt")
 
-DEPS_NPU_REQUIRES = [
-    "accelerate",
-    "anthropic",
-    "blake3",
-    "blobfile",
-    "cloudpickle",
-    "datasets==5.0.1",
-    "e2b",
-    "httpx[http2]",
-    "mcp[cli]",
-    "memray",
-    "msgspec==0.22.0",
-    "numba",
-    "omegaconf",
-    "openai",
-    "openai-agents",
-    "pillow",
-    "pylatexenc",
-    "pyyaml",
-    "qwen_vl_utils",
-    "ray[default]>=2.47.1,<=2.48.0",
-    "safetensors",
-    "straw-queue==0.1.6",
-    "sunabako==0.1.2",
-    "tensorboard",
-    "transformers==5.19.0",
-    "vllm-router>=0.1.15",
-    "wandb==0.31.0",
-    "xxhash",
-    "zstandard",
-]
-
 setup(
     author="Vime Team",
     name="vime",
@@ -60,10 +28,9 @@ setup(
     ),
     include_package_data=True,
     install_requires=[],
-    # "deps" is the default CUDA dependency set; "deps-npu" pins the tested NPU stack.
+    # "deps" is the default CUDA dependency set.
     extras_require={
         "deps": DEPS_REQUIRES,
-        "deps-npu": DEPS_NPU_REQUIRES,
     },
     python_requires=">=3.10",
     classifiers=[
