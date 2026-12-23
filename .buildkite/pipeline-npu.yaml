@@ -46,6 +46,8 @@ steps:
                 value: smk
               - label: "run-npu-ci-nightly"
                 value: nightly
+              - label: "run-npu-ci-perf (performance guard)"
+                value: perf
 
       - label: ":pipeline: upload NPU suites"
         key: upload-npu-suites
