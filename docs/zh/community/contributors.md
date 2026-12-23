@@ -2,7 +2,7 @@
 
 下列 Maintainer 和 Committer 人选尚待社区确认。有关各角色的职责和提名方式，请参阅[社区治理](governance.md)。
 
-如果你正在 GitHub 上阅读本文，请前往[英文页面](https://github.com/vllm-project/vime/blob/main/docs/en/community/contributors.md)查看完整名单。
+如果你正在 GitHub 上阅读本文，请前往[英文页面](../../en/community/contributors.md)查看完整名单。<!-- github-only -->
 
 ## Maintainers
 
