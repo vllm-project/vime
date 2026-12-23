@@ -27,6 +27,9 @@ scope-expanding actions.
   dated naming convention.
 - Search the repository for the old vime version and review every remaining
   occurrence instead of replacing unrelated dependency versions.
+- Before a release, fetch the branches listed in `BRANCHES` and preview contributor
+  updates with `python tools/collect_contributors.py --github --dry-run`.
+  Review the changes, then omit `--dry-run` to update the table.
 
 ## Audit the Docker patch stack
 
