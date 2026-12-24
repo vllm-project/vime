@@ -38,7 +38,7 @@ int4_dir = Path("vime/backends/megatron_utils/kernels/int4_qat")
 def expected_tracked_files():
     try:
         output = subprocess.check_output(
-            ["git", "ls-files", "-z", "--", "vime", "vime_plugins", "train.py", "scripts/models"],
+            ["git", "ls-files", "-z", "--", "vime", "vime_plugins", "train.py", "scripts/models", "tools"],
             text=True,
         )
         candidates = [Path(name) for name in output.split("\0") if name]
@@ -49,6 +49,7 @@ def expected_tracked_files():
             for path in Path(root).rglob("*.py")
         ]
         candidates.extend(Path("scripts/models").rglob("*.sh"))
+        candidates.extend(Path("tools").rglob("*.py"))
         if Path("train.py").is_file():
             candidates.append(Path("train.py"))
 
@@ -60,7 +61,7 @@ def expected_tracked_files():
         elif posix.startswith("scripts/models/") and path.suffix == ".sh":
             expected.add(posix)
         elif path.suffix == ".py" and (
-            posix.startswith("vime/") or posix.startswith("vime_plugins/")
+            posix.startswith("vime/") or posix.startswith("vime_plugins/") or posix.startswith("tools/")
         ):
             if not path.is_relative_to(int4_dir):
                 expected.add(posix)
@@ -99,7 +100,6 @@ from pathlib import Path
 from zipfile import ZipFile
 
 wheel = Path(sys.argv[1])
-readme = Path("README.md").read_text(encoding="utf-8")
 with ZipFile(wheel) as archive:
     metas = [n for n in archive.namelist() if n.endswith(".dist-info/METADATA")]
     if len(metas) != 1:
@@ -111,17 +111,31 @@ if "\n\n" not in raw:
 headers, body = raw.split("\n\n", 1)
 
 
-def norm(s):
-    return s.replace("\r\n", "\n").strip()
+def is_relative(target):
+    value = target.strip()
+    if value.startswith("<") and ">" in value:
+        value = value[1 : value.index(">")]
+    parts = value.split()
+    if parts:
+        value = parts[0]
+    if not value or value.startswith(("#", "/", "//")):
+        return False
+    return not re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", value)
 
 
 if "text/markdown" not in headers:
     sys.exit("Description-Content-Type is not text/markdown")
-if norm(body) != norm(readme):
-    sys.exit(
-        f"METADATA long_description does not match README.md "
-        f"(metadata {len(norm(body))} chars, README {len(norm(readme))} chars)"
-    )
+relative_links = []
+for pattern in (
+    r"\]\(\s*<?([^)>\s]+)",
+    r"(?m)^\s*\[[^\]]+\]:\s*(\S+)",
+    r"(?i)\b(?:src|href)\s*=\s*[\"']([^\"']+)[\"']",
+):
+    for match in re.finditer(pattern, body):
+        if is_relative(match.group(1)):
+            relative_links.append(match.group(0))
+if relative_links:
+    sys.exit(f"METADATA long_description still contains relative links: {relative_links}")
 
 message = email.message_from_string(raw)
 requires = message.get_all("Requires-Dist") or []
@@ -133,7 +147,7 @@ if not requires:
 extras = set(message.get_all("Provides-Extra") or [])
 if extras != {"deps"}:
     sys.exit(f"Expected only the 'deps' extra in METADATA, found {sorted(extras)}")
-print("METADATA long_description matches README.md and dependencies stay in the deps extra")
+print("METADATA long_description has no relative links and dependencies stay in the deps extra")
 PY
 
 "$PYTHON" -m venv "$stage/venv"

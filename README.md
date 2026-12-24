@@ -1,6 +1,6 @@
 # Vime
 
-[中文版](https://github.com/vllm-project/vime/blob/main/README_zh.md) · [Repository](https://github.com/vllm-project/vime) · [Governance](https://github.com/vllm-project/vime/blob/main/docs/en/community/governance.md) · [Contributors](https://github.com/vllm-project/vime/blob/main/docs/en/community/contributors.md)
+[中文版](./README_zh.md) · [Repository](https://github.com/vllm-project/vime) · [Governance](./docs/en/community/governance.md) · [Contributors](./docs/en/community/contributors.md)
 
 [![Documentation](https://img.shields.io/badge/docs-latest-brightgreen.svg?style=flat)](https://docs.vllm.ai/projects/vime/en/latest/)
 [![DeepWiki](https://img.shields.io/badge/DeepWiki-vllm-project%2Fvime-blue.svg?logo=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACwAAAAyCAYAAAAnWDnqAAAAAXNSR0IArs4c6QAAA05JREFUaEPtmUtyEzEQhtWTQyQLHNak2AB7ZnyXZMEjXMGeK/AIi+QuHrMnbChYY7MIh8g01fJoopFb0uhhEqqcbWTp06/uv1saEDv4O3n3dV60RfP947Mm9/SQc0ICFQgzfc4CYZoTPAswgSJCCUJUnAAoRHOAUOcATwbmVLWdGoH//PB8mnKqScAhsD0kYP3j/Yt5LPQe2KvcXmGvRHcDnpxfL2zOYJ1mFwrryWTz0advv1Ut4CJgf5uhDuDj5eUcAUoahrdY/56ebRWeraTjMt/00Sh3UDtjgHtQNHwcRGOC98BJEAEymycmYcWwOprTgcB6VZ5JK5TAJ+fXGLBm3FDAmn6oPPjR4rKCAoJCal2eAiQp2x0vxTPB3ALO2CRkwmDy5WohzBDwSEFKRwPbknEggCPB/imwrycgxX2NzoMCHhPkDwqYMr9tRcP5qNrMZHkVnOjRMWwLCcr8ohBVb1OMjxLwGCvjTikrsBOiA6fNyCrm8V1rP93iVPpwaE+gO0SsWmPiXB+jikdf6SizrT5qKasx5j8ABbHpFTx+vFXp9EnYQmLx02h1QTTrl6eDqxLnGjporxl3NL3agEvXdT0WmEost648sQOYAeJS9Q7bfUVoMGnjo4AZdUMQku50McDcMWcBPvr0SzbTAFDfvJqwLzgxwATnCgnp4wDl6Aa+Ax283gghmj+vj7feE2KBBRMW3FzOpLOADl0Isb5587h/U4gGvkt5v60Z1VLG8BhYjbzRwyQZemwAd6cCR5/XFWLYZRIMpX39AR0tjaGGiGzLVyhse5C9RKC6ai42ppWPKiBagOvaYk8lO7DajerabOZP46Lby5wKjw1HCRx7p9sVMOWGzb/vA1hwiWc6jm3MvQDTogQkiqIhJV0nBQBTU+3okKCFDy9WwferkHjtxib7t3xIUQtHxnIwtx4mpg26/HfwVNVDb4oI9RHmx5WGelRVlrtiw43zboCLaxv46AZeB3IlTkwouebTr1y2NjSpHz68WNFjHvupy3q8TFn3Hos2IAk4Ju5dCo8B3wP7VPr/FGaKiG+T+v+TQqIrOqMTL1VdWV1DdmcbO8KXBz6esmYWYKPwDL5b5FA1a0hwapHiom0r/cKaoqr+27/XcrS5UwSMbQAAAABJRU5ErkJggg==)](https://deepwiki.com/vllm-project/vime)
@@ -22,7 +22,7 @@ Vime inherits broad model support from slime, including:
 Discussion channels:
 
 - [slack](https://vllm-dev.slack.com/archives/C0B8W5QFL22/p1780899164831779)
-- [wechat group](https://raw.githubusercontent.com/vllm-project/vime/main/imgs/wechat_group.png)
+- [wechat group](./imgs/wechat_group.png)
 
 ## Positioning
 
@@ -48,7 +48,7 @@ The vLLM community horizontally supports many LLM post-training frameworks, incl
 
 ## Architecture Overview
 
-![arch](https://raw.githubusercontent.com/vllm-project/vime/main/imgs/arch.png)
+![arch](./imgs/arch.png)
 
 **Module Descriptions**:
 
@@ -56,47 +56,47 @@ The vLLM community horizontally supports many LLM post-training frameworks, incl
 - **rollout (vLLM + router)**: Launches vLLM inference engines and routes generation requests; custom generate functions can wrap generation with multi-turn loops, tool calls, environment/sandbox interaction, and verifier-based rewards.
 - **data buffer**: A bridge module that manages prompt initialization, custom data, and rollout generation methods, including agentic workflows that produce samples through the same interface.
 
-The default payload transport is Ray `object-store`. `--rollout-data-transport straw` persists prompt tasks, rollout continuations, and training batches on shared storage. See the [straw architecture and recovery guide](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/straw.md).
+The default payload transport is Ray `object-store`. `--rollout-data-transport straw` persists prompt tasks, rollout continuations, and training batches on shared storage. See the [straw architecture and recovery guide](docs/en/advanced/straw.md).
 
 ## Quick Start
 
 For a comprehensive quick start guide covering environment setup, data preparation, training startup, and key code analysis, please refer to:
 
-- [Quick Start Guide](https://github.com/vllm-project/vime/blob/main/docs/en/get_started/quick_start.md)
+- [Quick Start Guide](./docs/en/get_started/quick_start.md)
 
-We also provide examples for some use cases not covered in the quick start guide; please check [examples](https://github.com/vllm-project/vime/tree/main/examples).
+We also provide examples for some use cases not covered in the quick start guide; please check [examples](examples/).
 
 ### Agentic RL examples
 
 Agentic workloads use the standard rollout / Data Buffer loop through Vime's customization interfaces; they are not a separate framework:
 
-- [`examples/multi_agent`](https://github.com/vllm-project/vime/blob/main/examples/multi_agent/README.md): Multi-agent generation through `--custom-generate-function-path`.
-- [`examples/fully_async`](https://github.com/vllm-project/vime/blob/main/examples/fully_async/README.md): Fully asynchronous rollout for long-tail agent generation.
-- [`examples/coding_agent_rl`](https://github.com/vllm-project/vime/blob/main/examples/coding_agent_rl/README.md): Qwen3.8-27B coding-agent RL on Xiaomi MiMo SWE data, using sunabako sandboxes, official test rewards, and token-correct trajectories.
+- [`examples/multi_agent`](examples/multi_agent/README.md): Multi-agent generation through `--custom-generate-function-path`.
+- [`examples/fully_async`](examples/fully_async/README.md): Fully asynchronous rollout for long-tail agent generation.
+- [`examples/coding_agent_rl`](examples/coding_agent_rl/README.md): Qwen3.8-27B coding-agent RL on Xiaomi MiMo SWE data, using sunabako sandboxes, official test rewards, and token-correct trajectories.
 
-See the [Agentic RL Training Roadmap](https://github.com/vllm-project/vime/blob/main/docs/en/get_started/agent.md) and [Customization Guide](https://github.com/vllm-project/vime/blob/main/docs/en/get_started/customization.md). The coding-agent example ships an E2B-compatible backend, while the shared `vime.agent.sandbox.Sandbox` contract can be implemented for Docker, Modal, or local VMs.
+See the [Agentic RL Training Roadmap](docs/en/get_started/agent.md) and [Customization Guide](docs/en/get_started/customization.md). The coding-agent example ships an E2B-compatible backend, while the shared `vime.agent.sandbox.Sandbox` contract can be implemented for Docker, Modal, or local VMs.
 
 ## Arguments Walkthrough
 
 Arguments in Vime are divided into three categories:
 
 1. **Megatron arguments**: Vime reads all arguments in Megatron. You can configure Megatron by passing arguments like `--tensor-model-parallel-size 2`.
-2. **vLLM arguments**: vLLM server and engine options are exposed with a `--vllm-` prefix (for example, `--vllm-gpu-memory-utilization`). vllm-router's native options use `--router-` (for example, `--router-policy round_robin`). Vime-side router options use `--vllm-router-`, including `--vllm-router-ip`, `--vllm-router-port`, and `--vllm-router-request-timeout-secs`. See [vime/backends/vllm_utils/arguments.py](https://github.com/vllm-project/vime/blob/main/vime/backends/vllm_utils/arguments.py) for the full surface.
-3. **Framework-specific arguments**: Shared Vime orchestration flags (rollout GPUs, data paths, RL algorithms, etc.). Please refer to [vime/utils/arguments.py](https://github.com/vllm-project/vime/blob/main/vime/utils/arguments.py).
+2. **vLLM arguments**: vLLM server and engine options are exposed with a `--vllm-` prefix (for example, `--vllm-gpu-memory-utilization`). vllm-router's native options use `--router-` (for example, `--router-policy round_robin`). Vime-side router options use `--vllm-router-`, including `--vllm-router-ip`, `--vllm-router-port`, and `--vllm-router-request-timeout-secs`. See [vime/backends/vllm_utils/arguments.py](vime/backends/vllm_utils/arguments.py) for the full surface.
+3. **Framework-specific arguments**: Shared Vime orchestration flags (rollout GPUs, data paths, RL algorithms, etc.). Please refer to [vime/utils/arguments.py](vime/utils/arguments.py).
 
 `--rollout-num-gpus-per-engine` sets the GPU count of each vLLM engine; it equals TP only when DP, PP and PCP are all 1. The default rollout entry is `vime.rollout.vllm_rollout.generate_rollout`.
 
-For complete usage instructions, please refer to the [Usage Documentation](https://github.com/vllm-project/vime/blob/main/docs/en/get_started/usage.md).
+For complete usage instructions, please refer to the [Usage Documentation](docs/en/get_started/usage.md).
 
 ## Engine Deployment
 
 Vime keeps the Megatron and vLLM control surfaces close to the upstream engines while adding the RL dataflow around them. Beyond the argument pass-through described above, see:
 
-- [vLLM Config](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/vllm-config.md) for optional YAML topology configuration, heterogeneous server groups, multi-model serving, and per-group overrides;
-- [PD Disaggregation](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/pd-disaggregation.md) for multi-turn and agentic workloads with different prefill/decode resource needs;
-- router policies such as session affinity for multi-turn agents (see [vLLM Config](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/vllm-config.md));
-- [Delta Weight Sync](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/delta-weight-sync.md) for disk-based updates of disaggregated rollout engines;
-- [External Rollout Engines](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/external-rollout-engines.md) for serving managed outside the training job. Serving can use an independent environment; disk transport avoids an NCCL group between training and serving. Different GPU models or vendors still require compatible model formats, precision, and vLLM hardware support.
+- [vLLM Config](docs/en/advanced/vllm-config.md) for optional YAML topology configuration, heterogeneous server groups, multi-model serving, and per-group overrides;
+- [PD Disaggregation](docs/en/advanced/pd-disaggregation.md) for multi-turn and agentic workloads with different prefill/decode resource needs;
+- router policies such as session affinity for multi-turn agents (see [vLLM Config](docs/en/advanced/vllm-config.md));
+- [Delta Weight Sync](docs/en/advanced/delta-weight-sync.md) for disk-based updates of disaggregated rollout engines;
+- [External Rollout Engines](docs/en/advanced/external-rollout-engines.md) for serving managed outside the training job. Serving can use an independent environment; disk transport avoids an NCCL group between training and serving. Different GPU models or vendors still require compatible model formats, precision, and vLLM hardware support.
 
 ## Correctness, Stability, and CI
 
@@ -104,12 +104,12 @@ RL bugs can be silent. Vime keeps the dataflow explicit and supports separate ro
 
 Useful engineering docs:
 
-- [CI](https://github.com/vllm-project/vime/blob/main/docs/en/developer_guide/ci.md)
-- [Debugging](https://github.com/vllm-project/vime/blob/main/docs/en/developer_guide/debug.md)
-- [Reproducibility](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/reproducibility.md)
-- [Fault Tolerance](https://github.com/vllm-project/vime/blob/main/docs/en/advanced/fault-tolerance.md)
-- [Trace Viewer](https://github.com/vllm-project/vime/blob/main/docs/en/developer_guide/trace.md)
-- [Profiling](https://github.com/vllm-project/vime/blob/main/docs/en/developer_guide/profiling.md)
+- [CI](docs/en/developer_guide/ci.md)
+- [Debugging](docs/en/developer_guide/debug.md)
+- [Reproducibility](docs/en/advanced/reproducibility.md)
+- [Fault Tolerance](docs/en/advanced/fault-tolerance.md)
+- [Trace Viewer](docs/en/developer_guide/trace.md)
+- [Profiling](docs/en/developer_guide/profiling.md)
 
 ## Code Reading Path
 
@@ -142,7 +142,7 @@ pre-commit install
 pre-commit run --all-files --show-diff-on-failure --color=always
 ```
 
-- For debugging tips, please refer to the [Debugging Guide](https://github.com/vllm-project/vime/blob/main/docs/en/developer_guide/debug.md)
+- For debugging tips, please refer to the [Debugging Guide](docs/en/developer_guide/debug.md)
 
 ## slime doc
 
@@ -152,12 +152,12 @@ Vime is derived from slime. The following upstream resources and in-repo guides 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/THUDM/slime)
 
 - Upstream repository: [THUDM/slime](https://github.com/THUDM/slime)
-- English docs in this repo: [docs/en/](https://github.com/vllm-project/vime/tree/main/docs/en)
-- Chinese docs in this repo: [docs/zh/](https://github.com/vllm-project/vime/tree/main/docs/zh)
+- English docs in this repo: [docs/en/](docs/en/)
+- Chinese docs in this repo: [docs/zh/](docs/zh/)
 
 ## FAQ
 
-For frequently asked questions, please see the [Q&A](https://github.com/vllm-project/vime/blob/main/docs/en/get_started/qa.md)
+For frequently asked questions, please see the [Q&A](docs/en/get_started/qa.md)
 
 ## Acknowledgements
 
