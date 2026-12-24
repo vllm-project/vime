@@ -4,7 +4,6 @@ import subprocess
 from pathlib import Path
 
 from setuptools import find_namespace_packages, setup
-from setuptools.command.sdist import sdist as _sdist
 
 INT4_PACKAGE = "vime.backends.megatron_utils.kernels.int4_qat"
 ROOT = Path(__file__).resolve().parent
@@ -16,12 +15,6 @@ def _fetch_requirements(path):
     with open(ROOT / path, encoding="utf-8") as fd:
         lines = (raw.split("#", 1)[0].strip() for raw in fd)
         return [line for line in lines if line]
-
-
-class _SdistCommand(_sdist):
-    def make_release_tree(self, base_dir, files):
-        super().make_release_tree(base_dir, files)
-        self.copy_file(str(ROOT / "requirements.txt"), str(Path(base_dir) / "requirements.txt"))
 
 
 def _git(*args):
@@ -74,7 +67,6 @@ setup(
     author="Vime Team",
     name="vime",
     version="0.4.0",
-    cmdclass={"sdist": _SdistCommand},
     description="LLM reinforcement learning with Megatron and vLLM",
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
