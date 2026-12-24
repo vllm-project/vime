@@ -39,7 +39,7 @@ LONG_DESCRIPTION = PYPI_README.render_pypi_readme(
 setup(
     author="Vime Team",
     name="vime",
-    version=VERSION,
+    version="0.4.0",
     description="LLM reinforcement learning with Megatron and vLLM",
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
