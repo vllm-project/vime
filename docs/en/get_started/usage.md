@@ -398,7 +398,7 @@ vime supports customizing data generation (rollout) to various degrees.
 The default rollout transport is Ray `object-store`, which does not require a
 shared directory. `--rollout-data-transport nixl` selects Ray's NIXL tensor transport.
 For persistent queues and packed tensor storage across machines, use
-[straw](../advanced/straw.md) with a shared JuiceFS directory.
+[straw](../advanced/straw.md) with a shared [JuiceFS](https://juicefs.com/docs/community/introduction/) directory.
 
 To enable distributed fully async rollout with straw, add:
 
