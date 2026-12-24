@@ -899,5 +899,15 @@ def test_update_weight_broadcast_mode_argument_removed(monkeypatch):
         parser.parse_args(["--rollout-batch-size", "1", "--update-weight-broadcast-mode", "flattened-bucket"])
 
 
+@pytest.mark.unit
+def test_rollout_ignore_eos_defaults_to_false_and_can_be_enabled(monkeypatch):
+    module = load_vime_arguments_module(monkeypatch)
+    parser = argparse.ArgumentParser()
+    module.get_vime_extra_args_provider()(parser)
+
+    assert parser.parse_args(["--rollout-batch-size", "1"]).rollout_ignore_eos is False
+    assert parser.parse_args(["--rollout-batch-size", "1", "--rollout-ignore-eos"]).rollout_ignore_eos is True
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

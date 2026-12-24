@@ -243,6 +243,7 @@ steps:
             tests/test_reloadable_process_group_megatron_bindings.py \
             tests/test_rollout_buffer_order.py \
             tests/test_rollout_data_utils.py \
+            tests/test_rollout_ignore_eos.py \
             tests/test_rollout_metrics.py \
             tests/test_rollout_sample_hooks.py \
             tests/test_vllm_rollout.py \
