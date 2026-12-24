@@ -1,6 +1,6 @@
 # Contributing to vime
 
-[中文版](#贡献指南)
+[中文版](#贡献指南) · [Governance](docs/en/community/governance.md) · [Contributors](docs/en/community/contributors.md)
 
 Thank you for your interest in contributing to vime! This document describes our project principles, collaboration guidelines, and the development workflow.
 
@@ -28,7 +28,7 @@ We aim to keep vime **lightweight**, **stable**, and **easy to maintain**:
 - **Lightweight** — Focus on the RL training loop and rollout integration; avoid turning the repo into a monolithic application framework.
 - **Stable** — Prefer changes that are testable, reviewable, and safe for production-scale training runs.
 - **Concise code** — Match existing patterns; avoid unnecessary abstraction or large refactors without clear benefit.
-- **Hardware support** — vime targets **GPU** (CUDA) and **NPU** (e.g., Ascend). To keep the codebase concise, GPU- and NPU-related changes are currently maintained on **separate branches** instead of folding both paths into heavy abstractions on one branch.
+- **Hardware support** — `main` supports both GPU and Ascend NPU workloads. Keep shared logic in the framework and place device-specific behavior behind the [accelerator interface](vime/utils/accelerator/) or in the [Ascend plugin](vime_plugins/ascend/). For changes that span both, involve reviewers from both areas and describe the hardware tested.
 
 ## How Can I Contribute?
 
@@ -177,9 +177,9 @@ If a PR spans multiple areas, include all relevant prefixes (e.g., `[Bugfix][Rol
 ### Review Process
 
 1. **Automated CI** — Pre-commit checks run on pre-commit.ci; PR tests run on Buildkite (see [.buildkite/README.md](.buildkite/README.md))
-2. **Code review** — Maintainers review for correctness, scope, and maintainability
+2. **Code review** — Everyone can review a PR. Invite contributors familiar with the affected code to review your changes.
 3. **Feedback** — Address review comments and re-request review when ready
-4. **Merge** — Maintainer merges after approval
+4. **Merge** — A Committer or Maintainer merges the PR once it passes review and meets the repository's CI requirements.
 
 ### Tips for a Good PR
 
@@ -225,7 +225,9 @@ By contributing to vime, you agree that your contributions will be licensed unde
 
 ## 贡献指南
 
-感谢你对vime的关注与支持！本文档说明项目理念、协作方式与开发流程。
+[社区治理](docs/zh/community/governance.md) · [社区贡献者](docs/zh/community/contributors.md)
+
+感谢你对 Vime 的关注！这份指南介绍项目的设计原则和协作方式，帮助你搭建开发环境、提交改动并参与评审。
 
 ## 目录
 
@@ -251,7 +253,7 @@ By contributing to vime, you agree that your contributions will be licensed unde
 - **轻量** — 聚焦RL训练主链路与rollout集成，避免演化成臃肿的一体化应用框架。
 - **稳定** — 优先合入可测试、可评审、对大规模训练安全的代码变更。
 - **代码简洁** — 遵循现有模式；无明确收益时避免过度抽象或大范围重构。
-- **硬件支持** — vime支持**GPU**（CUDA）与**NPU**（如Ascend）。为保证代码简洁，当前通过**独立的分支**分别承载GPU与NPU相关改动，而非在单分支中用大量抽象同时兼容。
+- **硬件支持** — `main` 同时支持 GPU 和 Ascend NPU。请将不同平台共用的逻辑保留在框架中，通过[加速器接口](vime/utils/accelerator/)或 [Ascend 插件](vime_plugins/ascend/)适配具体设备。如果改动同时涉及框架和设备适配，请邀请熟悉这两部分代码的贡献者参与评审，并说明在哪些硬件上做过测试。
 
 ## 如何参与贡献
 
@@ -388,10 +390,10 @@ AI辅助代码须满足全部质量标准：充分测试、完善文档、遵守
 
 ### 审查流程
 
-1. pre-commit.ci运行静态检查，Buildkite运行PR测试（见[.buildkite/README.md](.buildkite/README.md)）
-2. 维护者审查正确性、范围与可维护性
-3. 根据反馈修改并在就绪后请求再次审查
-4. 通过后由维护者合并
+1. **自动检查** — pre-commit.ci 负责静态检查，Buildkite 运行 PR 测试。详情请参阅 [CI 说明](.buildkite/README.md)。
+2. **代码评审** — 欢迎所有社区成员参与评审。请邀请熟悉相关代码的贡献者查看改动。
+3. **跟进反馈** — 请根据评审意见完善改动，完成后再邀请评审人复核。
+4. **合入改动** — PR 通过评审并满足仓库的 CI 要求后，由 Committer 或 Maintainer 合入。
 
 ### 优质PR建议
 

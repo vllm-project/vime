@@ -160,9 +160,25 @@ def _sync_examples(app):
         (target_dir / "README.md").write_text(content)
 
 
+def _omit_github_only(app, docname, source):
+    # GitHub needs a link to the roster. Sphinx includes it directly, and the
+    # English Markdown file is outside the Chinese build's source directory.
+    if docname == "community/contributors" and app.config.language == "zh":
+        source[0] = re.sub(r"^.*<!-- github-only -->$", "", source[0], flags=re.MULTILINE)
+
+
+def _localize_contributor_table(app, relative_path, parent_docname, content):
+    # Translate the shared table's labels without duplicating its rows or date.
+    if app.config.language == "zh" and relative_path.as_posix() == "../en/community/contributors.md":
+        content[0] = re.sub(r"^Updated on (\d{4}/\d{2}/\d{2}):$", r"更新于 \1", content[0], flags=re.MULTILINE)
+        content[0] = content[0].replace("| Contributor | Date | Commit ID |", "| 贡献者 | 首次提交日期 | 提交 ID |")
+
+
 def setup(app):
     # ensure examples are synced before reading source files
     app.connect("builder-inited", _sync_examples)
+    app.connect("source-read", _omit_github_only)
+    app.connect("include-read", _localize_contributor_table)
     app.connect("html-page-context", _example_source_context, priority=499)
     app.connect("html-page-context", _experiment_home)
 

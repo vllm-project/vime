@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DOC_SOURCES = (
     ROOT / "README.md",
     ROOT / "README_zh.md",
+    ROOT / "CONTRIBUTING.md",
     ROOT / "docs" / "en",
     ROOT / "docs" / "zh",
     ROOT / "examples",
