@@ -3,9 +3,11 @@ This file is not for vime framework itself, but as an optional utility to easily
 """
 
 import datetime
+import importlib.util
 import json
 import os
 import random
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
@@ -17,6 +19,34 @@ from vime.utils.misc import exec_command
 _ = exec_command, dataclass_cli
 
 repo_base_dir = Path(os.path.abspath(__file__)).resolve().parents[3]
+
+
+def _model_script_path(megatron_model_type):
+    filename = f"{megatron_model_type}.sh"
+    candidates = (
+        repo_base_dir / "scripts" / "models" / filename,
+        Path(os.path.abspath(__file__)).resolve().parents[2] / "scripts" / "models" / filename,
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    searched = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(f"Model script {filename!r} not found; searched: {searched}")
+
+
+def _train_script_path():
+    candidates = [repo_base_dir / "train.py"]
+    try:
+        spec = importlib.util.find_spec("train")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        candidates.append(Path(spec.origin))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    searched = ", ".join(str(path) for path in candidates)
+    raise FileNotFoundError(f"train.py not found; searched: {searched}")
 
 
 def convert_checkpoint(
@@ -51,9 +81,10 @@ def convert_checkpoint(
             f"--master-addr {master_addr} " "--master-port 23456 " f"--nnodes={nnodes} " f"--node-rank {node_rank} "
         )
 
+    model_script = _model_script_path(megatron_model_type)
     exec_command(
-        f"source {repo_base_dir}/scripts/models/{megatron_model_type}.sh && "
-        f"PYTHONPATH={repo_base_dir}:/root/Megatron-LM:${{PYTHONPATH:-}} "
+        f"source {shlex.quote(str(model_script))} && "
+        f"PYTHONPATH={shlex.quote(str(repo_base_dir))}:/root/Megatron-LM:${{PYTHONPATH:-}} "
         f"torchrun "
         f"--nproc-per-node {num_gpus_per_node} "
         f"{multinode_args}"
@@ -157,11 +188,12 @@ def execute_train(
 
     if get_bool_env_var("VIME_SCRIPT_ENABLE_RAY_SUBMIT", "1"):
         cmd_megatron_model_source = (
-            f'source "{repo_base_dir}/scripts/models/{megatron_model_type}.sh" && '
+            f"source {shlex.quote(str(_model_script_path(megatron_model_type)))} && "
             if megatron_model_type is not None
             else ""
         )
         model_args = "${MODEL_ARGS[@]}" if megatron_model_type is not None else ""
+        train_command = f"python3 {shlex.quote(str(_train_script_path()))}"
         import torch
 
         if torch.version.hip is not None:
@@ -178,13 +210,11 @@ def execute_train(
                 **extra_env_vars,
                 **_parse_extra_env_vars(config.extra_env_vars),
             }
-            import shlex
-
             amd_exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in amd_env.items())
             exec_command(
                 f"export {amd_exports} && "
                 f"{cmd_megatron_model_source}"
-                f"python3 train.py {model_args} {train_args}"
+                f"{train_command} {model_args} {train_args}"
             )
         else:
             exec_command(
@@ -192,7 +222,7 @@ def execute_train(
                 f"{cmd_megatron_model_source}"
                 f'ray job submit --address="http://127.0.0.1:8265" '
                 f"--runtime-env-json='{runtime_env_json}' "
-                f"-- python3 train.py "
+                f"-- {train_command} "
                 f"{model_args} "
                 f"{train_args}"
             )

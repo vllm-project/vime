@@ -23,9 +23,13 @@ setup(
     long_description_content_type="text/markdown",
     url="https://github.com/vllm-project/vime",
     packages=find_namespace_packages(
-        include=["vime", "vime.*", "vime_plugins", "vime_plugins.*"],
+        include=["vime", "vime.*", "vime_plugins", "vime_plugins.*", "scripts", "scripts.*"],
         exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],
     ),
+    py_modules=["train"],
+    package_data={
+        "scripts": ["models/*.sh"],
+    },
     include_package_data=True,
     install_requires=[],
     # "deps" is the default CUDA dependency set.
