@@ -212,9 +212,7 @@ def execute_train(
             }
             amd_exports = " ".join(f"{k}={shlex.quote(str(v))}" for k, v in amd_env.items())
             exec_command(
-                f"export {amd_exports} && "
-                f"{cmd_megatron_model_source}"
-                f"{train_command} {model_args} {train_args}"
+                f"export {amd_exports} && " f"{cmd_megatron_model_source}" f"{train_command} {model_args} {train_args}"
             )
         else:
             exec_command(
