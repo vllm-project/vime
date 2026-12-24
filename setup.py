@@ -1,6 +1,4 @@
-import os
 import re
-import subprocess
 from pathlib import Path
 
 from setuptools import find_namespace_packages, setup
@@ -8,7 +6,8 @@ from setuptools import find_namespace_packages, setup
 INT4_PACKAGE = "vime.backends.megatron_utils.kernels.int4_qat"
 ROOT = Path(__file__).resolve().parent
 VERSION = "0.4.0"
-DEFAULT_REPO_URL = "https://github.com/vllm-project/vime"
+REPO = "vllm-project/vime"
+REPO_URL = f"https://github.com/{REPO}"
 
 
 def _fetch_requirements(path):
@@ -17,44 +16,21 @@ def _fetch_requirements(path):
         return [line for line in lines if line]
 
 
-def _git(*args):
-    try:
-        return subprocess.check_output(
-            ["git", "-C", str(ROOT), *args],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except (OSError, subprocess.CalledProcessError):
-        return ""
-
-
-def _readme_url():
-    repo = os.environ.get("VIME_REPO_URL") or _git("config", "--get", "remote.origin.url") or DEFAULT_REPO_URL
-    repo = re.sub(r"^https://[^/@]+@", "https://", repo)
-    repo = repo.replace("git@github.com:", "https://github.com/").removesuffix(".git").rstrip("/")
-    ref = os.environ.get("VIME_README_REF") or _git("rev-parse", "HEAD") or f"v{VERSION}"
-    raw = (
-        os.environ.get("VIME_README_RAW_BASE")
-        or f"https://raw.githubusercontent.com/{repo.split('github.com/')[-1]}/{ref}"
-    )
-    return repo, ref, raw.rstrip("/")
-
-
 def _pypi_readme():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    repo_url, ref, raw_base_url = _readme_url()
+    ref = f"v{VERSION}"
+    raw_base_url = f"https://raw.githubusercontent.com/{REPO}/{ref}"
 
     def replace(match):
         image, label, target = match.groups()
         if target.startswith(("http://", "https://", "#", "/", "mailto:")):
             return match.group(0)
         path = target.removeprefix("./")
-        is_dir = path.endswith("/") or (ROOT / path).is_dir()
         if image:
             url = f"{raw_base_url}/{path}"
         else:
-            kind = "tree" if is_dir else "blob"
-            url = f"{repo_url}/{kind}/{ref}/{path}"
+            kind = "tree" if path.endswith("/") else "blob"
+            url = f"{REPO_URL}/{kind}/{ref}/{path}"
         return f"{image}[{label}]({url})"
 
     return re.sub(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)", replace, readme)
@@ -66,11 +42,11 @@ LONG_DESCRIPTION = _pypi_readme()
 setup(
     author="Vime Team",
     name="vime",
-    version="0.4.0",
+    version=VERSION,
     description="LLM reinforcement learning with Megatron and vLLM",
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
-    url=DEFAULT_REPO_URL,
+    url=REPO_URL,
     packages=find_namespace_packages(
         include=["vime", "vime.*", "vime_plugins", "vime_plugins.*", "scripts", "scripts.*", "tools", "tools.*"],
         exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],

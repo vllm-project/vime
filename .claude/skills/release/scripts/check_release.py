@@ -16,6 +16,8 @@ def _setup_version(path: Path) -> str:
             continue
         for keyword in node.keywords:
             if keyword.arg == "version":
+                if isinstance(keyword.value, ast.Name) and keyword.value.id == "VERSION":
+                    return _assigned_string(path, "VERSION")
                 return ast.literal_eval(keyword.value)
     raise ValueError(f"setup version not found in {path}")
 
