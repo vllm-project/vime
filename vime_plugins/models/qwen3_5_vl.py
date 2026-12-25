@@ -241,7 +241,10 @@ class Qwen3_5VLModel(MegatronModule):
             raise ValueError("Qwen3.5-VL native training currently requires packed sequences")
 
         cp_group = mpu.get_context_parallel_group()
-        full_input_ids = gather_packed_input_ids(input_ids, packed_seq_params.cu_seqlens_q, cp_group)
+        get_full_input_ids = getattr(packed_seq_params, "get_full_input_ids", None)
+        full_input_ids = get_full_input_ids() if get_full_input_ids is not None else None
+        if full_input_ids is None:
+            full_input_ids = gather_packed_input_ids(input_ids, packed_seq_params.cu_seqlens_q, cp_group)
 
         decoder_input = None
         if self.pre_process:
