@@ -167,6 +167,7 @@ class GenerateState(metaclass=SingletonMeta):
             top_p=args.rollout_top_p,
             top_k=args.rollout_top_k,
             max_new_tokens=args.rollout_max_response_len,
+            ignore_eos=bool(getattr(args, "rollout_ignore_eos", False)),
             stop=args.rollout_stop,
             stop_token_ids=args.rollout_stop_token_ids,
             skip_special_tokens=args.rollout_skip_special_tokens,
@@ -246,6 +247,8 @@ def _build_inference_sampling_params(sampling_params: dict[str, Any], logprobs: 
         sp["skip_special_tokens"] = bool(sampling_params["skip_special_tokens"])
     if sampling_params.get("spaces_between_special_tokens") is not None:
         sp["spaces_between_special_tokens"] = bool(sampling_params["spaces_between_special_tokens"])
+    if sampling_params.get("ignore_eos") is not None:
+        sp["ignore_eos"] = bool(sampling_params["ignore_eos"])
     return sp
 
 
