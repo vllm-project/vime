@@ -10,7 +10,7 @@ REPO = "vllm-project/vime"
 REPO_URL = f"https://github.com/{REPO}"
 
 
-def _fetch_requirements(path):
+def _fetch_requirements(path: str) -> list[str]:
     with open(ROOT / path, encoding="utf-8") as fd:
         lines = (raw.split("#", 1)[0].strip() for raw in fd)
         return [line for line in lines if line]
