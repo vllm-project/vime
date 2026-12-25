@@ -5,6 +5,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 from vime.utils import accelerator
+from vime.utils.accelerator import gcu as gcu_backend
 from vime.utils.accelerator import npu as npu_backend
 
 NUM_GPUS = 0
@@ -69,6 +70,7 @@ def reset_accelerator_selection(monkeypatch):
         "ASCEND_HOME_PATH",
         "SUPA_VISIBLE_DEVICES",
         "BIREN_HOME",
+        "TOPS_VISIBLE_DEVICES",
     ):
         monkeypatch.delenv(name, raising=False)
     accelerator._REGISTRY.clear()
@@ -79,6 +81,8 @@ def reset_accelerator_selection(monkeypatch):
     monkeypatch.setattr(accelerator, "_NPU_BOOTSTRAP_CHECKED", False)
     accelerator._SUPA_RUNTIME_IMPORTED = False
     accelerator._SUPA_BOOTSTRAP_CHECKED = False
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_IMPORTED", False)
+    monkeypatch.setattr(gcu_backend, "_RUNTIME_CHECKED", False)
     yield
     accelerator._REGISTRY.clear()
     accelerator._REGISTRY.update(registry)
@@ -206,6 +210,7 @@ def test_cpu_only_initialization_does_not_require_an_accelerator(monkeypatch):
     monkeypatch.setattr(accelerator, "is_musa_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_npu_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_supa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_gcu_available", lambda: False)
     monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
 
     assert accelerator.initialize_accelerator() is None
@@ -327,6 +332,7 @@ def test_an_ascend_toolkit_without_devices_does_not_select_npu(monkeypatch):
     monkeypatch.setattr(accelerator, "_has_npu_device", lambda: False)
     monkeypatch.setattr(accelerator, "is_musa_available", lambda: False)
     monkeypatch.setattr(accelerator, "is_supa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_gcu_available", lambda: False)
     monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
     monkeypatch.setattr(accelerator, "_import_torch_npu", lambda: pytest.fail("the runtime must not be imported"))
 
@@ -438,6 +444,78 @@ def test_supa_availability_handles_missing_torch_namespace(monkeypatch):
     monkeypatch.delattr(accelerator.torch, "supa", raising=False)
 
     assert accelerator.is_supa_available() is False
+
+
+@pytest.mark.unit
+def test_gcu_backend_maps_devices_and_process_groups(monkeypatch):
+    monkeypatch.setattr(accelerator.GCUAccelerator, "is_available", lambda self: True)
+    monkeypatch.setenv("TOPS_VISIBLE_DEVICES", "2,5")
+    accelerator.set_accelerator(accelerator.GCUAccelerator())
+
+    assert accelerator.device_type() == "cuda"
+    assert accelerator.visible_devices_env_key() == "TOPS_VISIBLE_DEVICES"
+    assert accelerator.resolve_visible_device_id("5") == 1
+    assert accelerator.process_group_backend() == "eccl"
+    assert accelerator.weight_update_backend() == "eccl"
+    assert accelerator.process_group_backend("gloo") == "gloo"
+    assert accelerator.is_accelerator_backend("eccl") is True
+    assert accelerator.is_accelerator_backend("gloo") is False
+
+
+@pytest.mark.unit
+def test_gcu_backend_skips_cuda_only_capabilities():
+    backend = accelerator.GCUAccelerator()
+
+    assert backend.supports("nvml_affinity") is False
+    assert backend.supports("requires_cpu_initialization") is False
+    for capability in ("triton_kernels", "vllm_fp8_utils", "cuda_int4_extension", "strict_fp32_logits"):
+        assert backend.supports(capability) is False
+
+
+@pytest.mark.unit
+def test_gcu_backend_is_selected_when_a_device_is_visible(monkeypatch):
+    monkeypatch.setattr(gcu_backend, "glob", lambda pattern: ["/dev/gcu0"])
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", lambda: True)
+    monkeypatch.setattr(gcu_backend, "_is_gcu_device", lambda index=0: True)
+    monkeypatch.setattr(gcu_backend.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gcu_backend.torch.cuda, "device_count", lambda: 8)
+    monkeypatch.setattr(accelerator, "is_musa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_npu_available", lambda: False)
+    monkeypatch.setattr(accelerator, "is_supa_available", lambda: False)
+    monkeypatch.setattr(accelerator, "_cuda_available", lambda: True)
+
+    assert accelerator.initialize_accelerator().name == "gcu"
+    assert accelerator.process_group_backend() == "eccl"
+
+
+@pytest.mark.unit
+def test_gcu_runtime_is_not_imported_without_a_visible_device(monkeypatch):
+    monkeypatch.setattr(gcu_backend, "glob", lambda pattern: [])
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", lambda: pytest.fail("the runtime must not be imported"))
+    monkeypatch.setattr(accelerator, "_cuda_available", lambda: False)
+
+    assert gcu_backend.is_gcu_available() is False
+    assert accelerator.initialize_accelerator() is None
+
+
+@pytest.mark.unit
+def test_gcu_bootstrap_imports_runtime_once(monkeypatch):
+    imports = []
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", lambda: imports.append("torch_gcu") or True)
+
+    assert gcu_backend.bootstrap_torch_gcu() is True
+    assert gcu_backend.bootstrap_torch_gcu() is True
+    assert imports == ["torch_gcu"]
+
+
+@pytest.mark.unit
+def test_explicit_gcu_request_reports_missing_runtime(monkeypatch):
+    monkeypatch.setenv("VIME_ACCELERATOR", "gcu")
+    monkeypatch.setattr(gcu_backend, "glob", lambda pattern: [])
+    monkeypatch.setattr(gcu_backend, "_import_torch_gcu", lambda: False)
+
+    with pytest.raises(RuntimeError, match="torch_gcu is unavailable"):
+        accelerator.get_accelerator()
 
 
 if __name__ == "__main__":

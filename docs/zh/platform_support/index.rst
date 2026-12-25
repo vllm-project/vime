@@ -8,3 +8,4 @@
 
    ../platform_support/amd_tutorial.md
    npu_tutorial.md
+   gcu_tutorial.md

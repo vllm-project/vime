@@ -18,6 +18,7 @@
 GPU CI 主要覆盖 H100/H200。使用其他平台时，请先核对具体训练配方的硬件和并行配置要求。
 
 AMD 支持见 [AMD 使用教程](../platform_support/amd_tutorial.md)。
+燧原 GCU 支持见 [GCU 使用教程](../platform_support/gcu_tutorial.md)。
 
 ### 拉取并启动 Docker 容器
 
