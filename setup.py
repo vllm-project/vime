@@ -1,50 +1,72 @@
-import sys
-import platform
+import re
+from pathlib import Path
 
-from setuptools import find_packages, setup
-from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
+from setuptools import find_namespace_packages, setup
+
+INT4_PACKAGE = "vime.backends.megatron_utils.kernels.int4_qat"
+ROOT = Path(__file__).resolve().parent
+VERSION = "0.4.0"
+REPO = "vllm-project/vime"
+REPO_URL = f"https://github.com/{REPO}"
 
 
-def _fetch_requirements(path):
-    with open(path) as fd:
-        return [r.strip() for r in fd.readlines() if r.strip() and not r.startswith("#")]
+def _fetch_requirements(path: str) -> list[str]:
+    with open(ROOT / path, encoding="utf-8") as fd:
+        lines = (raw.split("#", 1)[0].strip() for raw in fd)
+        return [line for line in lines if line]
 
 
-# Custom wheel class to modify the wheel name
-class bdist_wheel(_bdist_wheel):
-    def finalize_options(self):
-        _bdist_wheel.finalize_options(self)
-        self.root_is_pure = False
+def _pypi_readme():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    ref = f"v{VERSION}"
+    raw_base_url = f"https://raw.githubusercontent.com/{REPO}/{ref}"
 
-    def get_tag(self):
-        python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        abi_tag = f"{python_version}"
-
-        if platform.system() == "Linux":
-            platform_tag = "manylinux1_x86_64" if platform.machine() == "x86_64" else _bdist_wheel.get_tag(self)[2]
+    def replace(match):
+        image, label, target = match.groups()
+        if target.startswith(("http://", "https://", "#", "/", "mailto:")):
+            return match.group(0)
+        path = target.removeprefix("./")
+        if image:
+            url = f"{raw_base_url}/{path}"
         else:
-            platform_tag = platform.system().lower()
+            kind = "tree" if path.endswith("/") else "blob"
+            url = f"{REPO_URL}/{kind}/{ref}/{path}"
+        return f"{image}[{label}]({url})"
 
-        return python_version, abi_tag, platform_tag
+    return re.sub(r"(!?)\[([^\]]*)\]\(([^)\s]+)\)", replace, readme)
 
 
-# Setup configuration
+DEPS_REQUIRES = _fetch_requirements("requirements.txt")
+LONG_DESCRIPTION = _pypi_readme()
+
 setup(
-    author="slime Team",
+    author="Vime Team",
     name="vime",
-    version="0.4.0",
-    packages=find_packages(include=["vime*", "vime_plugins*"]),
+    version=VERSION,
+    description="LLM reinforcement learning with Megatron and vLLM",
+    long_description=LONG_DESCRIPTION,
+    long_description_content_type="text/markdown",
+    url=REPO_URL,
+    packages=find_namespace_packages(
+        include=["vime", "vime.*", "vime_plugins", "vime_plugins.*", "scripts", "scripts.*", "tools", "tools.*"],
+        exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],
+    ),
+    py_modules=["train"],
+    package_data={
+        "scripts": ["models/*.sh"],
+    },
     include_package_data=True,
-    install_requires=_fetch_requirements("requirements.txt"),
-    extras_require={},
+    install_requires=[],
+    # "deps" is the default CUDA dependency set.
+    extras_require={
+        "deps": DEPS_REQUIRES,
+    },
     python_requires=">=3.10",
     classifiers=[
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
-        "Environment :: GPU :: NVIDIA CUDA",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: System :: Distributed Computing",
     ],
-    cmdclass={"bdist_wheel": bdist_wheel},
 )

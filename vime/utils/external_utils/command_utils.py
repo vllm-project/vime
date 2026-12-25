@@ -57,7 +57,7 @@ def convert_checkpoint(
         f"torchrun "
         f"--nproc-per-node {num_gpus_per_node} "
         f"{multinode_args}"
-        f"tools/convert_hf_to_torch_dist.py "
+        f"{repo_base_dir}/tools/convert_hf_to_torch_dist.py "
         "${MODEL_ARGS[@]} "
         f"--hf-checkpoint {hf_checkpoint} "
         f"--save {path_dst}"
@@ -80,7 +80,9 @@ def fp8_cast_bf16(path_src, path_dst):
         return
 
     exec_command(
-        "python tools/fp8_cast_bf16.py " f"--input-fp8-hf-path {path_src} " f"--output-bf16-hf-path {path_dst} "
+        f"python {repo_base_dir}/tools/fp8_cast_bf16.py "
+        f"--input-fp8-hf-path {path_src} "
+        f"--output-bf16-hf-path {path_dst} "
     )
 
 
@@ -184,7 +186,7 @@ def execute_train(
             exec_command(
                 f"export {amd_exports} && "
                 f"{cmd_megatron_model_source}"
-                f"python3 train.py {model_args} {train_args}"
+                f"python3 -m train {model_args} {train_args}"
             )
         else:
             exec_command(
@@ -192,7 +194,7 @@ def execute_train(
                 f"{cmd_megatron_model_source}"
                 f'ray job submit --address="http://127.0.0.1:8265" '
                 f"--runtime-env-json='{runtime_env_json}' "
-                f"-- python3 train.py "
+                f"-- python3 -m train "
                 f"{model_args} "
                 f"{train_args}"
             )
