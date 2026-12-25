@@ -23,13 +23,7 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
-from vime.backends.vllm_utils.weight_checker import (
-    WeightCheckBaseline,
-    expected_rank_prefixes,
-    unpack_native_checksums,
-    validate_checksums,
-    validate_worker_ids,
-)
+from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes, validate_checksums
 from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
@@ -466,8 +460,8 @@ class VLLMEngine(RayActor):
         action: Literal["checksum", "reset", "compare"],
         *,
         expected_ranks: Sequence[str] | None = None,
-        baseline: WeightCheckBaseline | None = None,
-    ) -> WeightCheckBaseline | None:
+        baseline: dict[str, str] | None = None,
+    ) -> dict[str, str] | None:
         """Return a validated baseline, or raise if the requested check fails."""
         if self.node_rank != 0:
             return None
@@ -481,31 +475,27 @@ class VLLMEngine(RayActor):
             return None
         if action == "checksum":
             if expected_ranks is None:
-                raise ValueError("Weight checker checksum requires the expected ranks")
-            return self._weight_check_snapshot(expected_ranks, timeout)
+                raise ValueError("Weight checker requires the expected ranks")
+            response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
+            return validate_checksums(response, expected_ranks)
 
-        if baseline is None:
+        if not baseline:
             raise ValueError("Weight checker compare requires a baseline")
-        current = self._weight_check_snapshot(baseline.rank_prefixes, timeout)
-        if current.worker_ids != baseline.worker_ids:
-            raise ValueError("weight checker worker instances changed after taking the baseline")
-        mismatches = sorted(
-            key
-            for key in current.checksums.keys() | baseline.checksums.keys()
-            if current.checksums.get(key) != baseline.checksums.get(key)
-        )
+        response = self._make_request("weight_checker", {"action": "compare", "baseline": baseline}, timeout=timeout)
+        if not isinstance(response, dict):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
+        matched = response.get("match")
+        mismatches = response.get("mismatches")
+        if (
+            not isinstance(matched, bool)
+            or not isinstance(mismatches, list)
+            or not all(isinstance(key, str) and key for key in mismatches)
+            or matched == bool(mismatches)
+        ):
+            raise ValueError(f"Invalid weight checker compare response {response!r}")
         if mismatches:
             raise ValueError(f"mismatches={mismatches}")
         return None
-
-    def _weight_check_snapshot(self, expected_ranks: Sequence[str], timeout: float) -> WeightCheckBaseline:
-        response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
-        state = unpack_native_checksums(response)
-        return WeightCheckBaseline(
-            rank_prefixes=tuple(expected_ranks),
-            checksums=validate_checksums(state, expected_ranks),
-            worker_ids=validate_worker_ids(state, expected_ranks),
-        )
 
     def get_weight_check_info(self) -> dict | None:
         if self.node_rank != 0:
@@ -945,16 +935,6 @@ def _compute_server_args(
                 f"Sparse updates require weight_transfer_config.backend={weight_backend!r} on rollout rank {rank}. "
                 "Remove the conflicting weight_transfer_config override from --vllm-config."
             )
-
-    if (
-        getattr(args, "check_weight_update_equal", False)
-        and not args.rollout_external
-        and worker_type != "encoder"
-        and kwargs.get("worker_cls") in (None, "auto")
-    ):
-        checker_worker = accelerator.weight_checker_worker_qualname()
-        if checker_worker is not None:
-            kwargs["worker_cls"] = checker_worker
 
     speculative = kwargs.get("speculative_config")
     if (
