@@ -195,6 +195,105 @@ def test_dspark_train_reports_compound_loss_metrics(monkeypatch):
 
 
 @pytest.mark.unit
+def test_dflash2_train_reports_unary_and_greedy_accept_lengths(monkeypatch):
+    import vime.backends.speculative_training.draft_trainer as module
+
+    model = torch.nn.Linear(1, 1, bias=False)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.target_weight_version = "9"
+    trainer.algorithm = "dflash2"
+    trainer.device = torch.device("cpu")
+    trainer.device_type = "cpu"
+    trainer.world_size = 2
+    trainer.model = model
+    trainer.algorithm_train_kwargs = {"loss_config": {"ce": (None, 0.1), "tv": (None, 0.9)}}
+    trainer.args = Namespace(
+        draft_train_steps_per_trigger=2,
+        draft_batch_size_per_gpu=1,
+        draft_dflash2_block_size=2,
+        draft_max_grad_norm=1.0,
+    )
+    trainer.queue = type(
+        "Queue",
+        (),
+        {
+            "count": lambda self, version: 1,
+            "take": lambda self, version, batch_size, repeat: [object()],
+        },
+    )()
+    trainer.optimizer = optimizer
+    trainer.scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.0)
+    trainer.trainable_parameters = list(model.parameters())
+    trainer.optimizer_steps = 0
+    trainer.draft_version = 0
+
+    metric_steps = iter(
+        [
+            (2.0, 1.0, 6.0, 2.0, 7.0, 1.0, 3.0, 1.0, 4.0, 5.0, 6.0, 2.0, 7.0, 2.0),
+            (4.0, 1.0, 10.0, 2.0, 9.0, 1.0, 5.0, 1.0, 6.0, 5.0, 8.0, 2.0, 10.0, 2.0),
+        ]
+    )
+
+    def compute_loss(model, batch, train_kwargs):
+        (
+            ce_sum,
+            ce_total,
+            tv_sum,
+            tv_total,
+            unary_sum,
+            unary_total,
+            selector_sum,
+            selector_total,
+            accept_rate_sum,
+            accept_rate_total,
+            accept_len_sum,
+            accept_len_total,
+            eal_sum,
+            eal_total,
+        ) = next(metric_steps)
+        loss = model.weight.square().sum()
+        scalar = loss.detach().new_tensor
+        return loss, {
+            "loss_sum": loss.detach() * 5,
+            "token_count": scalar(5.0),
+            "top1_correct": scalar(3.0),
+            "top5_correct": scalar(0.0),
+            "accept_rate_sum": scalar(accept_rate_sum),
+            "accept_rate_total": scalar(accept_rate_total),
+            "accept_len_sum": scalar(accept_len_sum),
+            "accept_len_total": scalar(accept_len_total),
+            "eal_sum": scalar(eal_sum),
+            "eal_total": scalar(eal_total),
+            "ce_loss_sum": scalar(ce_sum),
+            "ce_loss_total": scalar(ce_total),
+            "tv_loss_sum": scalar(tv_sum),
+            "tv_loss_total": scalar(tv_total),
+            "unary_loss_sum": scalar(unary_sum),
+            "unary_loss_total": scalar(unary_total),
+            "selector_loss_sum": scalar(selector_sum),
+            "selector_loss_total": scalar(selector_total),
+        }
+
+    def fake_all_reduce(tensor, op=None):
+        if op == module.dist.ReduceOp.SUM:
+            tensor.mul_(2)
+
+    monkeypatch.setattr(module.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(module, "collate_dflash2_samples", lambda *args, **kwargs: {})
+    monkeypatch.setattr(module, "compute_dflash2_loss", compute_loss)
+
+    result = trainer.train(4)
+
+    assert result["accept_rate"] == pytest.approx(1.0)
+    assert result["expected_accept_length"] == pytest.approx(3.5)
+    assert result["greedy_accept_length"] == pytest.approx(4.25)
+    assert result["unary_loss"] == pytest.approx(8.0)
+    assert result["selector_loss"] == pytest.approx(4.0)
+    assert result["successful_steps"] == 2
+
+
+@pytest.mark.unit
 def test_dspark_publish_includes_synced_frozen_lm_head():
     model = _Draft(rows=4, hidden=3)
     model.embed_tokens.weight.requires_grad_(False)
@@ -221,10 +320,40 @@ def test_dspark_publish_includes_synced_frozen_lm_head():
     assert "verifier_lm_head.weight" not in names
     assert "verifier_norm.weight" not in names
     assert "verifier_norm.bias" not in names
+    assert "d2t" not in names
     tensors = dict(snapshot["named_tensors"])
     assert tensors["lm_head.weight"].dtype == torch.bfloat16
     assert tensors["confidence_head.weight"].dtype == torch.float32
     assert tensors["confidence_head.bias"].dtype == torch.float32
+
+
+@pytest.mark.unit
+def test_dspark_publish_includes_reduced_vocab_d2t_mapping():
+    model = _Draft(rows=4, hidden=3)
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head = torch.nn.Linear(3, 3, bias=False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head = torch.nn.Linear(3, 3, bias=False)
+    mapping = torch.tensor([0, 2, 3], dtype=torch.long)
+    model.register_buffer("d2t", mapping)
+    model.register_buffer("t2d", torch.tensor([True, False, True, True], dtype=torch.bool))
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.rank = 0
+    trainer.draft_version = 2
+    trainer.target_weight_version = "9"
+    trainer.algorithm = "dspark"
+    trainer.args = Namespace(draft_publish_dtype="bf16")
+    trainer.model = model
+    trainer.architecture_fingerprint = "fingerprint"
+
+    snapshot = trainer.prepare_publish_snapshot()
+
+    names = [name for name, _ in snapshot["named_tensors"]]
+    assert "d2t" in names
+    assert "t2d" not in names
+    tensors = dict(snapshot["named_tensors"])
+    assert tensors["d2t"].dtype == torch.long
+    assert torch.equal(tensors["d2t"], mapping)
 
 
 @pytest.mark.unit

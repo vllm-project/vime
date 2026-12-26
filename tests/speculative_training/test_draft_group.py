@@ -55,7 +55,7 @@ def test_draft_group_delegates_to_actor_rank_zero(monkeypatch):
             {
                 "target_weight_version": "7",
                 "draft_features_ref": "features",
-                "draft_target_lm_head_ref": "head",
+                "draft_target_weights_ref": "head",
             }
         ]
     )
@@ -76,7 +76,7 @@ def _manifest():
     return {
         "target_weight_version": "7",
         "draft_features_ref": "features",
-        "draft_target_lm_head_ref": "head",
+        "draft_target_weights_ref": "head",
     }
 
 
