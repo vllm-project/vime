@@ -19,6 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 from vime.platforms import current_platform
 from vime.utils.misc import load_function
 
+from .backends.common import sync_speculator_embedding
 from .backends.dflash2 import collate_dflash2_samples, compute_dflash2_loss, dflash2_trainer_kwargs
 from .backends.dspark import (
     collate_dspark_samples,
@@ -29,6 +30,7 @@ from .backends.dspark import (
 from .backends.eagle3 import collate_eagle3_samples, compute_eagle3_loss, eagle3_trainer_kwargs
 from .config import load_draft_checkpoint_config
 from .feature_schema import DraftFeatureSample, VersionedFeatureQueue
+from .publish_fingerprint import SNAPSHOT_FINGERPRINT_LOG_PREFIX, snapshot_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -56,19 +58,24 @@ def _publish_dtype(name: str) -> torch.dtype:
     }[name]
 
 
-_TRAINING_ONLY_PARTS = {"verifier_lm_head", "verifier_norm", "t2d", "d2t"}
+# ``t2d`` only masks draft-vocab loss computation; serving never consumes it.
+# ``d2t`` is different: reduced-vocabulary DSpark engines require it so sampled
+# draft ids can be mapped back to target ids.
+_TRAINING_ONLY_PARTS = {"verifier_lm_head", "verifier_norm", "t2d"}
 _TARGET_SHARED_PARTS = {"embed_tokens", "lm_head"}
+_DFLASH2_TARGET_SHARED_PARTS = _TARGET_SHARED_PARTS | {"d2t"}
 
 
 def _training_only_tensor(name: str, algorithm: str) -> bool:
-    """Return whether a Speculators tensor has no vLLM draft counterpart."""
+    """Return whether a Speculators tensor has no serving-side counterpart."""
 
     parts = set(name.split("."))
     if parts & _TRAINING_ONLY_PARTS:
         return True
     # DFlash2 shares the Target embedding and LM head inside every engine, so
-    # publishing them would overwrite the Target's own weights.
-    return algorithm == "dflash2" and bool(parts & _TARGET_SHARED_PARTS)
+    # publishing them would overwrite the Target's own weights. It also
+    # requires the full vocabulary, so it has no d2t mapping to publish.
+    return algorithm == "dflash2" and bool(parts & _DFLASH2_TARGET_SHARED_PARTS)
 
 
 def _publish_tensor_sort_key(name: str) -> int:
@@ -340,9 +347,23 @@ class ExternalDraftTrainer:
         samples = [DraftFeatureSample.from_payload(payload) for payload in payloads]
         return self.queue.add(samples, expected_version=str(expected_version))
 
-    def sync_target_lm_head(self, weight: torch.Tensor, target_version: str) -> None:
+    def sync_target_weights(self, target_weights: dict[str, Any], target_version: str) -> None:
+        """Refresh Target-owned Draft weights for the collected Target version.
+
+        ``target_weights["lm_head"]`` is the full Target LM Head snapshot and
+        ``target_weights["embedding"]`` is the full Target input embedding when
+        the Target does not tie input/output embeddings. A ``None`` embedding
+        means that the LM Head snapshot is also the tied embedding.
+        """
+
+        if not isinstance(target_weights, dict):
+            raise ValueError("Target weight snapshot must be a device mapping with 'lm_head' and 'embedding' entries")
+        weight = target_weights.get("lm_head")
         if not torch.is_tensor(weight) or weight.dim() != 2:
             raise ValueError("Target LM Head snapshot must be a two-dimensional tensor")
+        embedding_weight = target_weights.get("embedding")
+        if embedding_weight is not None and (not torch.is_tensor(embedding_weight) or embedding_weight.dim() != 2):
+            raise ValueError("Target embedding snapshot must be a two-dimensional tensor")
         if self.draft_to_target_rows is not None:
             if self.draft_to_target_rows.numel() == 0 or int(self.draft_to_target_rows.max().item()) >= weight.size(0):
                 raise ValueError("Draft t2d mapping references rows outside the exported Target LM Head")
@@ -358,21 +379,30 @@ class ExternalDraftTrainer:
                     device=self.device,
                 )
         target_lm_head_weight = weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
+        raw_model = _unwrap_model(self.model)
         if self.algorithm == "eagle3":
             # EAGLE3 keeps its trainable draft head; only the frozen verifier
             # projection is Target-owned and needs the per-version sync.
             sync_speculator_lm_heads(
-                _unwrap_model(self.model),
+                raw_model,
                 target_lm_head_weight,
                 self.draft_to_target_rows,
                 heads=("verifier_lm_head",),
             )
         else:
             sync_speculator_lm_heads(
-                _unwrap_model(self.model),
+                raw_model,
                 target_lm_head_weight,
                 self.draft_to_target_rows,
             )
+        target_embedding_weight = (
+            target_lm_head_weight
+            if embedding_weight is None
+            else embedding_weight.detach().to(device=self.device, dtype=torch.bfloat16).contiguous()
+        )
+        # Embeddings use the full Target vocabulary; never index them through
+        # draft_to_target_rows, which only selects reduced-vocabulary LM Head rows.
+        sync_speculator_embedding(raw_model, target_embedding_weight)
         self.target_weight_version = str(target_version)
         self.queue.clear_except(self.target_weight_version)
 
@@ -401,6 +431,8 @@ class ExternalDraftTrainer:
         accept_rate_total = 0.0
         accept_len_sum = 0.0
         accept_len_total = 0.0
+        eal_sum = 0.0
+        eal_total = 0.0
         loss_metric_names: tuple[str, ...] = ()
         if self.algorithm in ("dspark", "dflash2"):
             loss_config = self.algorithm_train_kwargs.get("loss_config", {})
@@ -480,6 +512,8 @@ class ExternalDraftTrainer:
             accept_rate_total += float(metrics.get("accept_rate_total", loss.new_zeros(())).item())
             accept_len_sum += float(metrics.get("accept_len_sum", loss.new_zeros(())).item())
             accept_len_total += float(metrics.get("accept_len_total", loss.new_zeros(())).item())
+            eal_sum += float(metrics.get("eal_sum", loss.new_zeros(())).item())
+            eal_total += float(metrics.get("eal_total", loss.new_zeros(())).item())
             for name in loss_metric_names:
                 metric_sum = metrics.get(f"{name}_sum")
                 metric_total = metrics.get(f"{name}_total")
@@ -502,6 +536,8 @@ class ExternalDraftTrainer:
                     accept_rate_total,
                     accept_len_sum,
                     accept_len_total,
+                    eal_sum,
+                    eal_total,
                     grad_norm_sum,
                     float(successful_steps),
                     *loss_metric_values,
@@ -511,7 +547,7 @@ class ExternalDraftTrainer:
             )
             dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
             reduced_values = reduced.tolist()
-            base_metric_count = 10
+            base_metric_count = 12
             (
                 loss_sum,
                 token_sum,
@@ -521,6 +557,8 @@ class ExternalDraftTrainer:
                 accept_rate_total,
                 accept_len_sum,
                 accept_len_total,
+                eal_sum,
+                eal_total,
                 grad_norm_sum,
                 successful,
             ) = reduced_values[:base_metric_count]
@@ -551,6 +589,8 @@ class ExternalDraftTrainer:
             result["accept_rate"] = accept_rate_sum / accept_rate_total
         if accept_len_total > 0:
             result["expected_accept_length"] = accept_len_sum / accept_len_total
+        if eal_total > 0:
+            result["greedy_accept_length"] = eal_sum / eal_total
         for name in loss_metric_names:
             if loss_metric_totals[name] > 0:
                 result[name] = loss_metric_sums[name] / loss_metric_totals[name]
@@ -571,6 +611,13 @@ class ExternalDraftTrainer:
                 for name, parameter in raw_model.named_parameters()
                 if parameter.requires_grad or (self.algorithm == "dspark" and name == "lm_head.weight")
             ]
+            if self.algorithm == "dspark":
+                # d2t is a Speculators buffer, not a named parameter. Reduced-
+                # vocabulary DSpark engines require it to map draft ids back to
+                # target ids (and validate its presence on every weight update).
+                d2t = getattr(raw_model, "d2t", None)
+                if torch.is_tensor(d2t):
+                    named_tensors.append(("d2t", d2t))
         normalized_tensors = []
         for name, tensor in named_tensors:
             name = str(name)
@@ -602,6 +649,16 @@ class ExternalDraftTrainer:
             # first materializes every layer's qkv before the first rebuild;
             # later chunks contain no self_attn tensors and are safe.
             normalized_tensors.sort(key=lambda item: _publish_tensor_sort_key(item[0]))
+        if self.algorithm == "dflash2":
+            fingerprint = snapshot_fingerprint(normalized_tensors)
+            logger.info(
+                SNAPSHOT_FINGERPRINT_LOG_PREFIX + "%s",
+                {
+                    "draft_version": str(self.draft_version),
+                    "algorithm": self.algorithm,
+                    **fingerprint,
+                },
+            )
         return {
             "named_tensors": normalized_tensors,
             "draft_version": str(self.draft_version),

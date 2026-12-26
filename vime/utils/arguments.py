@@ -1851,7 +1851,10 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--draft-feature-layer-ids",
                 type=str,
                 default=None,
-                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+                help=(
+                    "Comma-separated or JSON list of vLLM capture layer ids: 0 is the embedding output and "
+                    "k is the output after the k-th Target decoder block (negative values count from the end)."
+                ),
             )
             group.add_argument("--draft-collect-interval", type=int, default=1)
             group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)

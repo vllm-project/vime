@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import json
+import logging
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -82,6 +84,8 @@ class _FakeDFlash2(torch.nn.Module):
             "accept_rate_total": scalar(5.0),
             "accept_len_sum": scalar(6.0),
             "accept_len_total": scalar(2.0),
+            "eal_sum": scalar(7.0),
+            "eal_total": scalar(2.0),
             "ce_loss_sum": scalar(2.0),
             "ce_loss_total": scalar(1.0),
             "tv_loss_sum": scalar(6.0),
@@ -105,6 +109,10 @@ def test_dflash2_loss_adapts_speculators_metrics():
     assert metrics["token_count"].item() == 5.0
     assert metrics["top1_correct"].item() == 3.0
     assert metrics["accept_rate_sum"].item() == 4.0
+    assert metrics["accept_len_sum"].item() == 6.0
+    assert metrics["accept_len_total"].item() == 2.0
+    assert metrics["eal_sum"].item() == 7.0
+    assert metrics["eal_total"].item() == 2.0
     assert metrics["ce_loss_sum"].item() == 2.0
     assert metrics["unary_loss_sum"].item() == 8.0
     assert metrics["selector_loss_sum"].item() == 3.0
@@ -174,6 +182,9 @@ def test_dflash2_training_only_filter_protects_target_owned_tensors():
     assert not _training_only_tensor("candidate_selector.hidden_projection.weight", "dflash2")
     # DSpark publishes its own LM head; only the shared embed is excluded there.
     assert not _training_only_tensor("lm_head.weight", "dspark")
+    assert _training_only_tensor("t2d", "dspark")
+    # d2t is required by reduced-vocabulary DSpark serving, not training-only.
+    assert not _training_only_tensor("d2t", "dspark")
 
 
 class _DFlash2Draft(torch.nn.Module):
@@ -194,11 +205,14 @@ class _DFlash2Draft(torch.nn.Module):
 
 
 @pytest.mark.unit
-def test_dflash2_publish_excludes_target_owned_and_puts_self_attn_first():
+def test_dflash2_publish_excludes_target_owned_and_puts_self_attn_first(caplog):
     model = _DFlash2Draft()
     model.embed_tokens.weight.requires_grad_(False)
     model.lm_head.weight.requires_grad_(False)
     model.verifier_lm_head.weight.requires_grad_(False)
+    # DFlash2 is full-vocabulary only; even an exporter-provided d2t must not
+    # be published for this algorithm.
+    model.register_buffer("d2t", torch.arange(4, dtype=torch.long))
     trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
     trainer.rank = 0
     trainer.draft_version = 2
@@ -208,13 +222,22 @@ def test_dflash2_publish_excludes_target_owned_and_puts_self_attn_first():
     trainer.model = model
     trainer.architecture_fingerprint = "fingerprint"
 
-    snapshot = trainer.prepare_publish_snapshot()
+    with caplog.at_level(logging.INFO):
+        snapshot = trainer.prepare_publish_snapshot()
 
+    assert "External Draft publish fingerprint: " in caplog.text
+    fingerprint_line = next(
+        line for line in caplog.text.splitlines() if "External Draft publish fingerprint: " in line
+    )
+    fingerprint_text = fingerprint_line.split("External Draft publish fingerprint: ", 1)[1]
+    fingerprint_payload = ast.literal_eval(fingerprint_text)
+    assert fingerprint_payload["draft_version"] == "2"
     names = [name for name, _ in snapshot["named_tensors"]]
     assert snapshot["algorithm"] == "dflash2"
     assert "embed_tokens.weight" not in names
     assert "lm_head.weight" not in names
     assert "verifier_lm_head.weight" not in names
+    assert "d2t" not in names
     assert "candidate_selector.hidden_projection.weight" in names
     first_non_attention = next(index for index, name in enumerate(names) if ".self_attn." not in name)
     assert all(".self_attn." in name for name in names[:first_non_attention])
@@ -244,6 +267,110 @@ def test_dflash2_rejects_reduced_vocabulary():
 
     with pytest.raises(ValueError, match="full verifier vocabulary"):
         _validate_config(args, config)
+
+
+class _SyncQueue:
+    def __init__(self):
+        self.cleared = None
+
+    def clear_except(self, version):
+        self.cleared = version
+
+
+def _sync_trainer(
+    model,
+    *,
+    algorithm="dflash2",
+    draft_to_target_rows=None,
+    draft_vocab_size=4,
+):
+    trainer = ExternalDraftTrainer.__new__(ExternalDraftTrainer)
+    trainer.algorithm = algorithm
+    trainer.device = torch.device("cpu")
+    trainer.model = model
+    trainer.draft_to_target_rows = draft_to_target_rows
+    trainer.draft_vocab_size = draft_vocab_size
+    trainer.target_weight_version = None
+    trainer.queue = _SyncQueue()
+    return trainer
+
+
+@pytest.mark.unit
+def test_dflash2_sync_target_weights_updates_tied_embedding_and_heads():
+    model = _DFlash2Draft()
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head.weight.requires_grad_(False)
+    trainer = _sync_trainer(model)
+    target = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+
+    trainer.sync_target_weights({"lm_head": target, "embedding": None}, "7")
+
+    assert torch.equal(model.embed_tokens.weight, target)
+    assert torch.equal(model.lm_head.weight, target)
+    assert torch.equal(model.verifier_lm_head.weight, target)
+    assert trainer.target_weight_version == "7"
+    assert trainer.queue.cleared == "7"
+
+
+@pytest.mark.unit
+def test_dflash2_sync_target_weights_uses_distinct_untied_embedding():
+    model = _DFlash2Draft()
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head.weight.requires_grad_(False)
+    trainer = _sync_trainer(model)
+    target_head = torch.arange(12, dtype=torch.float32).reshape(4, 3)
+    target_embedding = target_head + 100.0
+
+    trainer.sync_target_weights({"lm_head": target_head, "embedding": target_embedding}, "8")
+
+    assert torch.equal(model.embed_tokens.weight, target_embedding)
+    assert torch.equal(model.lm_head.weight, target_head)
+    assert torch.equal(model.verifier_lm_head.weight, target_head)
+
+
+@pytest.mark.unit
+def test_dspark_sync_target_weights_keeps_full_embedding_for_reduced_vocab_heads():
+    model = torch.nn.Module()
+    model.embed_tokens = torch.nn.Embedding(5, 3)
+    model.lm_head = torch.nn.Linear(3, 3, bias=False)
+    model.verifier_lm_head = torch.nn.Linear(3, 3, bias=False)
+    model.embed_tokens.weight.requires_grad_(False)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head.weight.requires_grad_(False)
+    trainer = _sync_trainer(
+        model,
+        algorithm="dspark",
+        draft_to_target_rows=torch.tensor([0, 2, 4]),
+        draft_vocab_size=3,
+    )
+    target_head = torch.arange(15, dtype=torch.float32).reshape(5, 3)
+    target_embedding = target_head + 100.0
+
+    trainer.sync_target_weights({"lm_head": target_head, "embedding": target_embedding}, "9")
+
+    assert torch.equal(model.embed_tokens.weight, target_embedding)
+    assert torch.equal(model.lm_head.weight, target_head[[0, 2, 4]])
+    assert torch.equal(model.verifier_lm_head.weight, target_head[[0, 2, 4]])
+
+
+@pytest.mark.unit
+def test_sync_target_weights_does_not_overwrite_trainable_embedding():
+    model = _DFlash2Draft()
+    model.embed_tokens.weight.requires_grad_(True)
+    with torch.no_grad():
+        model.embed_tokens.weight.fill_(7.0)
+    model.lm_head.weight.requires_grad_(False)
+    model.verifier_lm_head.weight.requires_grad_(False)
+    trainer = _sync_trainer(model)
+    target = torch.zeros(4, 3)
+
+    trainer.sync_target_weights({"lm_head": target, "embedding": None}, "10")
+
+    assert bool((model.embed_tokens.weight == 7.0).all())
+    assert torch.equal(model.lm_head.weight, target)
+    assert torch.equal(model.verifier_lm_head.weight, target)
 
 
 if __name__ == "__main__":

@@ -62,6 +62,8 @@ class _FakeDSpark(torch.nn.Module):
             "full_acc_total": torch.tensor(5.0, device=device),
             "accept_rate_sum": torch.tensor(4.0, device=device),
             "accept_rate_total": torch.tensor(5.0, device=device),
+            "eal_sum": torch.tensor(7.0, device=device),
+            "eal_total": torch.tensor(2.0, device=device),
             "ce_loss_sum": torch.tensor(2.0, device=device),
             "ce_loss_total": torch.tensor(1.0, device=device),
             "tv_loss_sum": torch.tensor(6.0, device=device),
@@ -83,6 +85,8 @@ def test_dspark_loss_adapts_speculators_metrics():
     assert metrics["token_count"].item() == 5.0
     assert metrics["top1_correct"].item() == 3.0
     assert metrics["accept_rate_sum"].item() == 4.0
+    assert metrics["eal_sum"].item() == 7.0
+    assert metrics["eal_total"].item() == 2.0
     assert metrics["ce_loss_sum"].item() == 2.0
     assert metrics["ce_loss_total"].item() == 1.0
     assert metrics["tv_loss_sum"].item() == 6.0

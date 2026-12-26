@@ -61,15 +61,15 @@ class ExternalDraftTrainGroup:
         feature_refs = [
             value["draft_features_ref"] for value in results if value.get("draft_features_ref") is not None
         ]
-        head_refs = [
-            value["draft_target_lm_head_ref"] for value in results if value.get("draft_target_lm_head_ref") is not None
+        weight_refs = [
+            value["draft_target_weights_ref"] for value in results if value.get("draft_target_weights_ref") is not None
         ]
-        if not head_refs:
-            raise RuntimeError("No Actor rank exported the Target LM Head for Draft supervision")
+        if not weight_refs:
+            raise RuntimeError("No Actor rank exported the Target weights for Draft supervision")
         worker_result = ray.get(
             self._draft_actor.collect_external_draft_features.remote(
                 feature_refs,
-                head_refs[0],
+                weight_refs[0],
                 target_version,
             )
         )

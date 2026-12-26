@@ -33,17 +33,82 @@ TARGET_MODEL="${TARGET_MODEL:-/data/weights/Qwen3-4B}"
 DRAFT_MODEL="${DRAFT_MODEL:-/data/weights/Qwen3-4B-speculator.dflash2}"
 PROMPT_DATA="${PROMPT_DATA:-/data/datasets/dapo-math-17k/dapo-math-17k.jsonl}"
 DRAFT_CHECKPOINT_PATH="${DRAFT_CHECKPOINT_PATH:-/data/dflash2-output/draft}"
+ACTOR_CHECKPOINT_PATH="${ACTOR_CHECKPOINT_PATH:-/data/dflash2-output/actor}"
+SAVE_INTERVAL="${SAVE_INTERVAL:-5}"
+# RESUME=0: fresh run; existing Draft/Actor checkpoints are archived, not deleted.
+# RESUME=1: resume from matching Actor and Draft checkpoints.
+RESUME="${RESUME:-0}"
 RAY_DASHBOARD_PORT="${RAY_DASHBOARD_PORT:-8866}"
 RAY_GCS_PORT="${RAY_GCS_PORT:-8880}"
 RAY_AGENT_LISTEN_PORT="${RAY_AGENT_LISTEN_PORT:-52578}"
 RAY_TEMP_DIR="${RAY_TEMP_DIR:-/tmp/ray_vime_dflash2_8c}"
 NUM_ROLLOUT="${NUM_ROLLOUT:-1}"
 
-CKPT_ARGS=(
-   --hf-checkpoint "${TARGET_MODEL}/"
-   --load "${TARGET_MODEL}/"
-   --ref-load "${TARGET_MODEL}/"
-)
+if [[ ! "${SAVE_INTERVAL}" =~ ^[1-9][0-9]*$ ]]; then
+   echo "SAVE_INTERVAL must be a positive integer, got '${SAVE_INTERVAL}'" >&2
+   exit 1
+fi
+
+case "${RESUME}" in
+   0|1) ;;
+   *)
+      echo "RESUME must be 0 (fresh run) or 1 (resume from checkpoint), got '${RESUME}'" >&2
+      exit 1
+      ;;
+esac
+
+mkdir -p "$(dirname "${DRAFT_CHECKPOINT_PATH}")" "$(dirname "${ACTOR_CHECKPOINT_PATH}")"
+
+if [[ "${RESUME}" == "1" ]]; then
+   actor_tracker="${ACTOR_CHECKPOINT_PATH}/latest_checkpointed_iteration.txt"
+   draft_checkpoint="${DRAFT_CHECKPOINT_PATH}/draft_latest.pt"
+   if [[ ! -f "${actor_tracker}" ]]; then
+      echo "RESUME=1 requires an Actor checkpoint tracker at ${actor_tracker}" >&2
+      exit 1
+   fi
+   if [[ ! -f "${draft_checkpoint}" ]]; then
+      echo "RESUME=1 requires a Draft checkpoint at ${draft_checkpoint}" >&2
+      exit 1
+   fi
+   saved_step="$(<"${actor_tracker}")"
+   if [[ ! "${saved_step}" =~ ^[0-9]+$ ]]; then
+      echo "Invalid Actor checkpoint step in ${actor_tracker}: '${saved_step}'" >&2
+      exit 1
+   fi
+   next_rollout=$((saved_step + 1))
+   if (( NUM_ROLLOUT <= next_rollout )); then
+      echo "RESUME=1: Actor checkpoint is at rollout ${saved_step}; NUM_ROLLOUT=${NUM_ROLLOUT} leaves no rollout to run (need at least $((next_rollout + 1)))" >&2
+      exit 1
+   fi
+   # Megatron asserts the optimizer-scheduler total iteration count matches
+   # the checkpoint. A resume that extends NUM_ROLLOUT changes that total, so
+   # rebuild the scheduler from the current args while still restoring the
+   # checkpoint step progress (and optimizer state).
+   CKPT_ARGS=(
+      --hf-checkpoint "${TARGET_MODEL}/"
+      --load "${ACTOR_CHECKPOINT_PATH}/"
+      --ref-load "${TARGET_MODEL}/"
+      --save "${ACTOR_CHECKPOINT_PATH}"
+      --save-interval "${SAVE_INTERVAL}"
+      --override-opt-param-scheduler
+   )
+else
+   for checkpoint_dir in "${DRAFT_CHECKPOINT_PATH}" "${ACTOR_CHECKPOINT_PATH}"; do
+      if [[ -e "${checkpoint_dir}" ]]; then
+         archive_path="${checkpoint_dir}.retired-$(date +%Y%m%d-%H%M%S)-$$"
+         echo "Fresh run: preserving existing checkpoint ${checkpoint_dir} at ${archive_path}"
+         mv "${checkpoint_dir}" "${archive_path}"
+      fi
+   done
+   mkdir -p "${DRAFT_CHECKPOINT_PATH}" "${ACTOR_CHECKPOINT_PATH}"
+   CKPT_ARGS=(
+      --hf-checkpoint "${TARGET_MODEL}/"
+      --load "${TARGET_MODEL}/"
+      --ref-load "${TARGET_MODEL}/"
+      --save "${ACTOR_CHECKPOINT_PATH}"
+      --save-interval "${SAVE_INTERVAL}"
+   )
+fi
 
 ROLLOUT_ARGS=(
    --prompt-data "${PROMPT_DATA}"
@@ -112,7 +177,7 @@ DRAFT_ARGS=(
    --draft-dflash2-loss-fn '{"ce":0.1,"tv":0.9}'
    --draft-dflash2-selector-loss-alpha 0.1
    --draft-checkpoint-path "${DRAFT_CHECKPOINT_PATH}"
-   --draft-save-interval 5
+   --draft-save-interval "${SAVE_INTERVAL}"
    --update-weight-mode full
    --update-weight-transport nccl
 )
@@ -126,8 +191,6 @@ MISC_ARGS=(
    --micro-batch-size 1
    --use-flash-attn
 )
-
-mkdir -p "$(dirname "${DRAFT_CHECKPOINT_PATH}")"
 
 ray start --head --num-gpus 0 --resources '{"NPU": 8}' --node-ip-address 127.0.0.1 --disable-usage-stats --dashboard-host=0.0.0.0 --dashboard-agent-listen-port="${RAY_AGENT_LISTEN_PORT}" --dashboard-port="${RAY_DASHBOARD_PORT}" --port="${RAY_GCS_PORT}" --temp-dir="${RAY_TEMP_DIR}"
 

@@ -101,6 +101,10 @@ rollout engines ──tokens / logprobs──► Actor reference-logprob forward
 | Publish | every `--draft-publish-interval` rollouts, if training succeeded | the result of `prepare_publish_snapshot()` | atomic Draft replacement inside the engines |
 | Save | every `--draft-save-interval` rollouts or the last round | model / optimizer / scheduler state | `draft_latest.pt`, restored automatically on the next start |
 
+Target-owned Draft weights follow the collected Target version. At collection time the Actor exports the pre-update Target LM Head and, when input and output embeddings are not tied, the Target input embedding. The trainer refreshes the frozen `lm_head` / `verifier_lm_head` heads (EAGLE3 only refreshes `verifier_lm_head`) and the frozen `embed_tokens` from that same snapshot. For tied targets such as Qwen3-4B, the LM Head snapshot is also the input embedding and is reused without a second export. Reduced-vocabulary DSpark applies `t2d` row selection only to the heads; `embed_tokens` always receives the full Target embedding.
+
+Training logs report two acceptance-length estimates under `draft/train_*`: `expected_accept_length` comes from Speculators' `accept_len_sum/_total` (the unary analytical TV-overlap estimate), and `greedy_accept_length` comes from `eal_sum/_total` (greedy accepted length, including the verifier's bonus token). For DSpark, `eal` is the unary top-1 greedy acceptance; for DFlash2, Speculators replaces it with the candidate selector's greedy acceptance, counting only positions whose target is in the unary top-k candidate set, so it tracks the selector alongside the unary estimate. Both are training-time proxies, not rollout acceptance.
+
 ### Quick start
 
 ```bash
@@ -130,10 +134,10 @@ rollout engines ──tokens / logprobs──► Actor reference-logprob forward
 | `--draft-algorithm` | `eagle3` | all | `eagle3` / `dspark` / `dflash2` |
 | `--draft-model-path` | required | all | initial Draft checkpoint, local directory or HF ID; must equal the speculative config's `model` |
 | `--draft-model-factory-path` | empty | custom | import path of `callable(args, device)`; not needed by built-in algorithms |
-| `--draft-target-embedding-path` | `--hf-checkpoint` | all | Target checkpoint used to initialize the Draft embedding |
+| `--draft-target-embedding-path` | `--hf-checkpoint` | all | Target checkpoint used to initialize the Draft embedding; frozen embeddings are re-synced to each Target version during collection |
 | `--draft-target-embedding-key` | `model.embed_tokens.weight` | all | key read from the Target checkpoint for the embedding |
 | `--draft-vocab-mapping-path` | empty | reduced vocab | `t2d` / `d2t` mapping file; DFlash2 requires the full vocabulary and does not need it |
-| `--draft-freeze-embeddings` | frozen | all | pass `--no-draft-freeze-embeddings` to train the embedding |
+| `--draft-freeze-embeddings` | frozen | all | pass `--no-draft-freeze-embeddings` to train the embedding; a trainable embedding is no longer overwritten by the per-version Target sync |
 | `--draft-num-nodes` | 1 | compatibility | deprecated and ignored |
 | `--draft-num-gpus-per-node` | 1 | compatibility | deprecated and ignored |
 
@@ -141,7 +145,7 @@ rollout engines ──tokens / logprobs──► Actor reference-logprob forward
 
 | Parameter | Default | Applies to | Meaning |
 |---|---|---|---|
-| `--draft-feature-layer-ids` | inferred from the checkpoint | all | zero-based Target layer ids, comma-separated or JSON; negative values count from the end. eagle3 must match the checkpoint's `eagle_aux_hidden_state_layer_ids`; dspark / dflash2 read `aux_hidden_state_layer_ids` or `target_layer_ids` |
+| `--draft-feature-layer-ids` | inferred from the checkpoint | all | vLLM capture layer ids, comma-separated or JSON: `0` is the embedding output and `k` is the output after the k-th Target decoder block; negative values count from the end. eagle3 must match the checkpoint's `eagle_aux_hidden_state_layer_ids`; dspark / dflash2 read `aux_hidden_state_layer_ids` or `target_layer_ids` |
 | `--draft-collect-interval` | 1 | all | collect every N rollouts, decided by `(rollout_id + 1) % N == 0` |
 | `--draft-collection-sample-rate` | 1.0 | all | per-sample inclusion probability, deterministic hash, in `(0, 1]` |
 | `--draft-max-samples-per-rollout-per-dp` | 16 | all | sample cap per rollout and per DP rank |
@@ -311,9 +315,17 @@ File: `vime/backends/speculative_training/feature_collector.py`, `_maybe_collect
 ```python
 min_rows = self.block_size + 2 if self.algorithm in ("dspark", "dflash2", "foo") else 3
 min_response = self.block_size + 1 if self.algorithm in ("dspark", "dflash2", "foo") else 2
+
+window_loss_mask = token_loss_mask[start:end]
+if self.algorithm in ("dspark", "dflash2", "foo") and not self._has_supervised_block(
+    window_loss_mask,
+    block_size=self.block_size,
+    anchor_supervised=self.algorithm == "dspark",
+):
+    return
 ```
 
-A block-parallel algorithm needs at least `block_size + 2` rows and a response of at least `block_size + 1` rows. Forgetting this does not raise: every sample is silently dropped as too short, and the log shows `collect accepted=0`. Sequence-level algorithms such as eagle3 do not need this change.
+The length checks above only establish **anchor eligibility**: at least one response row must fall outside the trailing `block_size` rows that the collator masks, which requires at least `block_size + 2` rows and a response of at least `block_size + 1` rows. **Token supervision is a separate condition.** `_has_supervised_block()` mirrors the collator tail mask and Speculators' anchor selection: DSpark supervises the anchor slot itself, while DFlash2 zeroes slot 0 and therefore needs a second supervised row inside the same block (with a contiguous front window, DFlash2 needs at least `block_size + 3` rows and `block_size + 2` response rows). Without this check, a `block_size + 2` window passes collection but yields `token_count = 0`, so the trainer skips the step. Forgetting either rule does not raise: short samples are silently dropped (`collect accepted=0`), or zero-supervision samples cause `no_valid_optimizer_step`. Sequence-level algorithms such as eagle3 do not need either rule.
 
 #### Step 5: wire the trainer dispatch
 
@@ -343,7 +355,7 @@ loss_metric_names = tuple(sorted(f"{name}_loss" for name in loss_config))
 
 Two more places depend on algorithm semantics:
 
-- `_training_only_tensor()`: filter verifier heads, `t2d` / `d2t`, and tensors shared with the Target (embedding, LM head) out of the publication snapshot;
+- `_training_only_tensor()`: filter verifier heads, the training-only `t2d` mask, and DFlash2 tensors shared with the Target (embedding, LM head) out of the publication snapshot; the `d2t` mapping required by reduced-vocabulary DSpark serving is retained;
 - `prepare_publish_snapshot()`: for block-parallel algorithms whose engine rebuilds fused KV buffers, put all `.self_attn.` tensors first.
 
 #### Step 6: implement the data and loss adapters
@@ -412,14 +424,14 @@ If you do not want a factory, point `--draft-model-factory-path` at any `callabl
 
 1. **Unit tests**: collate (cross-document tail masking, foreign-algorithm rejection, short-window rejection), loss / metric normalization, publish filtering and sorting.
 2. **One-round smoke**: collect logs `accepted > 0`, train logs `trained=1`, `draft_latest.pt` is written, and every publish session returns 200.
-3. **Three-round E2E**: run `tests/draft_update_checks.py` and confirm `draft_version` increments, every publish session returns 200, each round's `spec_accept_length` stays above the floor, and the last round keeps at least 70% of the first (the DFlash2 floor is 2.0).
-4. Confirm the engines never restart and the next rollout serves the new `draft_version`.
+3. **Three-round E2E**: run `tests/draft_update_checks.py` and confirm `draft_version` increments, every publish session returns 200, each round's `spec_accept_length` stays above the floor, and the last round keeps at least 70% of the first (the DFlash2 floor is 2.0). For DFlash2 the checker also matches the trainer's published-snapshot fingerprint against the live engine draft-model fingerprint (TP-sharded weights summed across ranks, replicated weights checked per rank, fused-KV derived buffers in sync) and verifies the updated fingerprint persists through the next rollout; the smoke enables this through `--vllm-worker-cls`.
+4. Confirm the engines never restart and the next rollout serves the new `draft_version` (for DFlash2 this is the engine-fingerprint check above, not just the publish HTTP status).
 
 #### Common pitfalls
 
 - **Mismatched capture layers**: an eagle3 checkpoint must declare `eagle_aux_hidden_state_layer_ids`; dspark / dflash2 prefer the checkpoint declaration. Without it vLLM silently falls back to its own layers and training no longer matches serving.
 - **Missing block tail mask**: block-parallel anchors must not cross documents. `common.collate_block_samples` clears the trailing `block_size` rows of every document; do not omit this in a custom collator.
-- **Publishing shared tensors**: never publish the embedding, LM head, verifier heads, or `t2d` / `d2t`; they overwrite the Target or flip the engine's weight-ownership flags.
+- **Publishing shared tensors**: never publish the embedding, LM head, verifier heads, or training-only `t2d`; they overwrite the Target or flip the engine's weight-ownership flags. Even though they are not published, frozen Draft `embed_tokens`, `lm_head`, and `verifier_lm_head` are refreshed from the collected Target version so training matches the Target used for feature collection. Reduced-vocabulary DSpark checkpoints must publish their own `lm_head` and `d2t` mapping so sampled draft ids can be converted back to target ids; DFlash2 requires the full vocabulary and has no `d2t`.
 - **`self_attn` ordering**: packed weight sync chunks at 1 GiB and the engine rebuilds fused KV buffers at the end of every chunk; `.self_attn.` must come first or the rebuild fails on meta-device tensors.
 - **Fused loss on NPU**: Triton kernels do not run on Ascend; force `loss_implementation="eager"` in the factory and confirm the installed Speculators provides an explicit `tv_loss_fn`.
 - **Changing the sample format without a version bump**: `FEATURE_SCHEMA_VERSION` rejects incompatible cached and queued samples; increment it when field shapes change.

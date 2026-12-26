@@ -93,7 +93,14 @@ def compute_block_loss(
         "top1_correct": top1_correct,
         "top5_correct": reference,
     }
-    for name in ("accept_rate_sum", "accept_rate_total", "accept_len_sum", "accept_len_total"):
+    for name in (
+        "accept_rate_sum",
+        "accept_rate_total",
+        "accept_len_sum",
+        "accept_len_total",
+        "eal_sum",
+        "eal_total",
+    ):
         value = raw_metrics.get(name)
         if torch.is_tensor(value):
             metrics[name] = value.detach().float()
@@ -137,3 +144,26 @@ def sync_speculator_lm_heads(
             )
         with torch.no_grad():
             weight.copy_(selected.to(device=weight.device, dtype=weight.dtype))
+
+
+def sync_speculator_embedding(
+    model: torch.nn.Module,
+    target_weight: torch.Tensor,
+) -> None:
+    """Keep a frozen Speculators input embedding aligned with the current Target."""
+
+    embedding = getattr(model, "embed_tokens", None)
+    if embedding is None:
+        return
+    weight = getattr(embedding, "weight", None)
+    if not torch.is_tensor(weight):
+        raise RuntimeError("Speculators model embed_tokens does not expose weight")
+    if weight.requires_grad:
+        return
+    if weight.shape != target_weight.shape:
+        raise ValueError(
+            "Target embedding shape "
+            f"{tuple(target_weight.shape)} does not match Speculators embed_tokens {tuple(weight.shape)}"
+        )
+    with torch.no_grad():
+        weight.copy_(target_weight.to(device=weight.device, dtype=weight.dtype))

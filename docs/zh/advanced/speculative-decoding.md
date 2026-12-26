@@ -101,6 +101,10 @@ rollout 引擎 ──tokens / logprobs──► Actor reference-logprob 前向
 | 发布 | 每 `--draft-publish-interval` 轮，且本轮训练成功 | `prepare_publish_snapshot()` 的结果 | 引擎内 draft 权重原子替换 |
 | 保存 | 每 `--draft-save-interval` 轮或最后一轮 | draft 的模型 / 优化器 / scheduler 状态 | `draft_latest.pt`，下次启动自动恢复 |
 
+Draft 中归属 Target 的权重会跟随本次采集的 Target 版本更新。采集时 Actor 会导出更新前的 Target LM Head，以及输入/输出 embedding 不 tied 时的 Target input embedding。训练器用这份快照刷新冻结的 `lm_head` / `verifier_lm_head`（EAGLE3 只刷新 `verifier_lm_head`）和冻结的 `embed_tokens`。对于 Qwen3-4B 这类 tied target，LM Head 快照本身就是输入 embedding，直接复用，不再重复导出。缩减词表 DSpark 只对 heads 应用 `t2d` 行选择；`embed_tokens` 始终接收完整的 Target embedding。
+
+训练日志在 `draft/train_*` 下同时输出两种接受长度估计：`expected_accept_length` 来自 Speculators 的 `accept_len_sum/_total`（unary 分布的 TV 重叠解析估计）；`greedy_accept_length` 来自 `eal_sum/_total`（贪心接受长度，包含 verifier 的 bonus token）。DSpark 的 `eal` 是 unary top-1 贪心接受长度；DFlash2 的 Speculators 会用候选 selector 的贪心接受长度覆盖它，只统计 target 位于 unary top-k 候选集内的位置，因此可以在 unary 估计旁边直接观察 selector。两者都是训练期代理指标，不等同于线上 rollout acceptance。
+
 ### 快速开始
 
 ```bash
@@ -130,10 +134,10 @@ rollout 引擎 ──tokens / logprobs──► Actor reference-logprob 前向
 | `--draft-algorithm` | `eagle3` | 全部 | `eagle3` / `dspark` / `dflash2` |
 | `--draft-model-path` | 必填 | 全部 | 初始 draft checkpoint，本地目录或 HF ID；须与 speculative config 的 `model` 相同 |
 | `--draft-model-factory-path` | 空 | 自定义 | `callable(args, device)` 的 import path；内置算法不需要 |
-| `--draft-target-embedding-path` | `--hf-checkpoint` | 全部 | 初始化 draft embedding 的 Target checkpoint |
+| `--draft-target-embedding-path` | `--hf-checkpoint` | 全部 | 初始化 draft embedding 的 Target checkpoint；冻结的 embedding 会在每次采集时同步到对应 Target 版本 |
 | `--draft-target-embedding-key` | `model.embed_tokens.weight` | 全部 | 从 Target checkpoint 读取 embedding 的 key |
 | `--draft-vocab-mapping-path` | 空 | 缩减词表 | `t2d` / `d2t` 映射文件；DFlash2 要求全词表，不需要 |
-| `--draft-freeze-embeddings` | 冻结 | 全部 | 传 `--no-draft-freeze-embeddings` 可训练 embedding |
+| `--draft-freeze-embeddings` | 冻结 | 全部 | 传 `--no-draft-freeze-embeddings` 可训练 embedding；可训练的 embedding 不再被每版本 Target 同步覆盖 |
 | `--draft-num-nodes` | 1 | 兼容 | 已废弃并被忽略 |
 | `--draft-num-gpus-per-node` | 1 | 兼容 | 已废弃并被忽略 |
 
@@ -141,7 +145,7 @@ rollout 引擎 ──tokens / logprobs──► Actor reference-logprob 前向
 
 | 参数 | 默认值 | 适用 | 说明 |
 |---|---|---|---|
-| `--draft-feature-layer-ids` | 从 checkpoint 推断 | 全部 | 0-based Target 层 id，逗号分隔或 JSON；负值从末尾计。eagle3 必须与 checkpoint 的 `eagle_aux_hidden_state_layer_ids` 一致；dspark / dflash2 读 `aux_hidden_state_layer_ids` 或 `target_layer_ids` |
+| `--draft-feature-layer-ids` | 从 checkpoint 推断 | 全部 | vLLM 采集层 id，逗号分隔或 JSON：`0` 为 embedding 输出，`k` 为第 k 个 Target decoder block 的输出；负值从末尾计。eagle3 必须与 checkpoint 的 `eagle_aux_hidden_state_layer_ids` 一致；dspark / dflash2 读 `aux_hidden_state_layer_ids` 或 `target_layer_ids` |
 | `--draft-collect-interval` | 1 | 全部 | 每 N 轮采集一次，按 `(rollout_id + 1) % N == 0` 判定 |
 | `--draft-collection-sample-rate` | 1.0 | 全部 | 每个样本的入选概率，确定性哈希，取值 `(0, 1]` |
 | `--draft-max-samples-per-rollout-per-dp` | 16 | 全部 | 每个 rollout、每个 DP rank 的样本数上限 |
@@ -311,9 +315,17 @@ def resolve_foo_block_size(args):
 ```python
 min_rows = self.block_size + 2 if self.algorithm in ("dspark", "dflash2", "foo") else 3
 min_response = self.block_size + 1 if self.algorithm in ("dspark", "dflash2", "foo") else 2
+
+window_loss_mask = token_loss_mask[start:end]
+if self.algorithm in ("dspark", "dflash2", "foo") and not self._has_supervised_block(
+    window_loss_mask,
+    block_size=self.block_size,
+    anchor_supervised=self.algorithm == "dspark",
+):
+    return
 ```
 
-block-parallel 算法需要至少 `block_size + 2` 行、response 至少 `block_size + 1` 行。漏改不会报错，但所有样本都会因为“窗口太短”被静默丢弃，现象是日志里 `collect accepted=0`。序列级算法（如 eagle3）不需要改这里。
+上面的长度检查只负责 **anchor 资格**：至少要有一个 response token 落在 collator 清掉的尾部 `block_size` 行之外，因此至少需要 `block_size + 2` 行、response 至少 `block_size + 1` 行。**token 监督是独立条件。** `_has_supervised_block()` 复现 collator 尾部掩码与 Speculators 的 anchor 选择规则：DSpark 的 anchor slot 本身受监督；DFlash2 会把 slot 0 清零，因此同一个 block 内还需要第二个受监督位置（连续 front 窗口下，DFlash2 至少需要 `block_size + 3` 行、response 至少 `block_size + 2` 行）。缺少这项检查时，`block_size + 2` 的窗口会通过采集但 `token_count = 0`，训练器会跳过该步。漏掉任一规则都不会直接报错：窗口太短会静默丢弃（`collect accepted=0`），零监督窗口会导致 `no_valid_optimizer_step`。序列级算法（如 eagle3）不需要这两项规则。
 
 #### 第 5 步：接进训练器分派
 
@@ -343,7 +355,7 @@ loss_metric_names = tuple(sorted(f"{name}_loss" for name in loss_config))
 
 另外两处按算法语义处理：
 
-- `_training_only_tensor()`：模型有 verifier 头、`t2d` / `d2t`，或与 Target 共享 embedding / LM head 时，发布前必须过滤；
+- `_training_only_tensor()`：过滤 verifier 头、训练专用的 `t2d` 掩码，以及 DFlash2 与 Target 共享的 embedding / LM head；缩减词表 DSpark 的 serving 必需映射 `d2t` 需要保留；
 - `prepare_publish_snapshot()`：block-parallel 且引擎会重建 fused KV 的算法，把 `.self_attn.` 张量排在最前。
 
 #### 第 6 步：实现数据与损失适配器
@@ -412,14 +424,14 @@ def build_model(args, device):
 
 1. **单测**：collate（跨文档尾部掩码、异算法样本拒绝、短窗口拒绝）、loss / metrics 归一化、publish 过滤与排序。
 2. **一轮 smoke**：日志里 collect `accepted > 0`、train `trained=1`、`draft_latest.pt` 落盘、publish 会话全部 200。
-3. **三轮 E2E**：用 `tests/draft_update_checks.py` 检查 `draft_version` 递增、发布会话全 200、每轮 `spec_accept_length` 不低于门限、末轮不低于首轮的 70%（DFlash2 的门限是 2.0）。
-4. 确认引擎没有重启，且下一轮 rollout 使用的是新 `draft_version`。
+3. **三轮 E2E**：用 `tests/draft_update_checks.py` 检查 `draft_version` 递增、发布会话全 200、每轮 `spec_accept_length` 不低于门限、末轮不低于首轮的 70%（DFlash2 的门限是 2.0）。DFlash2 还会把 trainer 的发布快照指纹与引擎内实时 draft 模型指纹做精确比对（TP 分片权重跨 rank 求和、复制权重逐 rank 核对、fused-KV derived buffer 一致），并校验更新后的指纹持续到下一轮 rollout；smoke 通过 `--vllm-worker-cls` 启用这项检查。
+4. 确认引擎没有重启，且下一轮 rollout 使用的是新 `draft_version`（DFlash2 由上面的引擎指纹检查证明，而不只依赖 publish HTTP 状态码）。
 
 #### 常见坑
 
 - **采集层对不上**：eagle3 的 checkpoint 必须声明 `eagle_aux_hidden_state_layer_ids`；dspark / dflash2 优先读 checkpoint 声明。声明缺失时 vLLM 会静默使用 fallback 层，训练和推理就会错位。
 - **忘记 block 尾部掩码**：block-parallel 的 anchor 不能跨文档。`common.collate_block_samples` 已经对每个文档末尾 `block_size` 行清零，自己写 collate 时不要漏。
-- **发布了共享张量**：embedding、LM head、verifier 头、`t2d` / `d2t` 都不能发给引擎，否则会覆盖 Target 或翻转权重归属标记。
+- **发布了共享张量**：embedding、LM head、verifier 头、训练专用 `t2d` 都不能发给引擎，否则会覆盖 Target 或翻转权重归属标记。虽然不发布，冻结的 draft `embed_tokens`、`lm_head`、`verifier_lm_head` 仍会按采集时的 Target 版本刷新，保证训练与服务/特征版本一致。缩减词表 DSpark 必须发布自己的 `lm_head` 和 `d2t` 映射，引擎才能把 draft id 转回 target id；DFlash2 要求全词表，没有 `d2t`。
 - **self_attn 顺序**：打包权重按 1 GiB 分块广播，引擎每块末尾重建 fused KV buffer；`.self_attn.` 不排最前会在 meta device 上报错。
 - **NPU 上用了 fused loss**：Triton kernel 在 Ascend 上不可用，工厂里要强制 `loss_implementation="eager"`，并确认已安装的 Speculators 提供显式 `tv_loss_fn`。
 - **改了样本格式却没升级版本**：`FEATURE_SCHEMA_VERSION` 用于拒绝不兼容的缓存和队列样本，字段形状变化时要加一。

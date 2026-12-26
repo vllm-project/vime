@@ -34,6 +34,10 @@ JOB_LOG_PATH = f"{TEST_ROOT}/dflash2-draft-smoke-output/job.log"
 # the checkpoint's offline 3.82.
 NUM_ROLLOUT = 3
 MIN_ACCEPT_LENGTH = 2.0
+# Vime's NPU worker logs the live draft-model fingerprint before/after every
+# draft publish so the post-run checker can prove the trained snapshot (not
+# the original checkpoint) served the next rollout.
+DRAFT_EVIDENCE_WORKER = "vime.backends.vllm_utils.ascend_weight_checker_worker.AscendWeightCheckerWorker"
 
 
 def prepare():
@@ -125,6 +129,7 @@ def execute():
         # value. Tune after the first smoke if PIECEWISE capture OOMs.
         "--vllm-gpu-memory-utilization 0.4 "
         "--vllm-max-model-len 4096 "
+        f"--vllm-worker-cls {DRAFT_EVIDENCE_WORKER} "
         f"--vllm-speculative-config '{speculative_config}' "
     )
 
@@ -212,6 +217,7 @@ def main():
         JOB_LOG_PATH,
         num_rollouts=NUM_ROLLOUT,
         min_accept_length=MIN_ACCEPT_LENGTH,
+        require_draft_weight_fingerprint=True,
     )
 
 

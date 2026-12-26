@@ -129,6 +129,11 @@ def require_eagle3_declared_layer_ids(args: Namespace) -> list[int]:
 
 
 def resolve_feature_layer_ids(args: Namespace) -> list[int]:
+    """Resolve Target capture ids using vLLM's layer-index convention.
+
+    Id 0 is the embedding output; id k (1..num_layers) is the output of
+    Target decoder block k - 1, matching vLLM's aux-hidden-state hooks.
+    """
     explicit = parse_int_list(getattr(args, "draft_feature_layer_ids", None))
     num_layers = int(getattr(args, "num_layers", 0) or 0)
     algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
@@ -166,8 +171,10 @@ def resolve_feature_layer_ids(args: Namespace) -> list[int]:
         if layer_id < 0:
             if num_layers <= 0:
                 raise ValueError("Negative Draft layer ids require --num-layers")
-            layer_id += num_layers
-        if layer_id < 0 or (num_layers > 0 and layer_id >= num_layers):
+            # Capture ids are indexed like HF output_hidden_states: 0 is the
+            # embedding output and num_layers is the last decoder block output.
+            layer_id += num_layers + 1
+        if layer_id < 0 or (num_layers > 0 and layer_id > num_layers):
             raise ValueError(f"Draft feature layer id {layer_id} is outside Target depth {num_layers}")
         normalized.append(layer_id)
     return normalized
