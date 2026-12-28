@@ -8,10 +8,10 @@ Use the provided Docker images to get a compatible vLLM, Megatron, and patch sta
 
 ### Hardware and Image Selection
 
-| Hardware | Image | CUDA |
-| --- | --- | --- |
-| H100/H200 | `vllm/vime:latest` | 13.0 |
-| B200/B300 (Blackwell, x86) | `vllm/vime:latest` | 13.0 |
+| Hardware | Release | Latest | CUDA |
+| --- | --- | --- | --- |
+| H100/H200 | `vllm/vime:v0.4.0` | `vllm/vime:latest` | 13.0 |
+| B200/B300 (Blackwell, x86) | `vllm/vime:v0.4.0` | `vllm/vime:latest` | 13.0 |
 
 New builds use the same CUDA 13 image for Hopper and Blackwell. On supported data-center GPUs, the image automatically enables CUDA 13 forward-compatibility libraries for older drivers, including 535 and 570, without replacing the host driver. See the [Docker guide](https://github.com/vllm-project/vime/blob/main/docker/README.md) for build options and driver compatibility.
 
@@ -19,14 +19,22 @@ GPU CI primarily covers H100/H200. Check each recipe's hardware and parallelism 
 
 For AMD, see the [AMD tutorial](../platform_support/amd_tutorial.md).
 
+For Ascend NPUs, see the [NPU tutorial](../platform_support/npu_tutorial.md).
+
 ### Pull and Start Docker Container
 
 On a Linux x86_64 GPU host, prepare Git, Docker, a compatible NVIDIA driver and [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html). Run these commands on the **host** to pull the image, clone vime and start a container:
 
 ```shell
-VIME_IMAGE=vllm/vime:latest
+VIME_IMAGE=vllm/vime:v0.4.0
+VIME_REF=v0.4.0
+
+# To use the latest image, uncomment both lines below.
+# VIME_IMAGE=vllm/vime:latest
+# VIME_REF=main
+
 docker pull "$VIME_IMAGE"
-git clone https://github.com/vllm-project/vime.git
+git clone --branch "$VIME_REF" https://github.com/vllm-project/vime.git
 cd vime
 mkdir -p ../vime-data
 docker run --rm -it --gpus all --ipc=host \
