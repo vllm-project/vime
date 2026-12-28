@@ -561,7 +561,7 @@ class _FallbackGatherFromSPRegion(torch.autograd.Function):
         rank, world_size = _get_vocab_parallel_rank_size(ctx.tp_group)
         if world_size == 1:
             return grad_output, None
-        grad_full = grad_output.contiguous()
+        grad_full = grad_output.contiguous().clone()
         dist.all_reduce(grad_full, op=dist.ReduceOp.SUM, group=ctx.tp_group)
         return grad_full.chunk(world_size, dim=0)[rank].contiguous(), None
 
