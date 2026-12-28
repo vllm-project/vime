@@ -19,10 +19,18 @@ Only `python==3.12` is supported.
 
 The recommended path for validation is the published vime NPU image.
 
+| Hardware | Release | Latest |
+| --- | --- | --- |
+| Atlas A2 | `quay.io/ascend/vime:v0.4.0-a2` | `quay.io/ascend/vime:main-a2` |
+| Atlas A3 | `quay.io/ascend/vime:v0.4.0-a3` | `quay.io/ascend/vime:main-a3` |
+| Atlas A5 | `quay.io/ascend/vime:v0.4.0-a5` | `quay.io/ascend/vime:main-a5` |
+
+The example below uses Atlas A3. For A2 or A5, set `IMAGE` to the corresponding image name from the table.
+
 ```bash
-export IMAGE=quay.io/ascend/vime:main-a3
-# A2:  export IMAGE=quay.io/ascend/vime:main-a2
-# A5:  export IMAGE=quay.io/ascend/vime:main-a5
+export IMAGE=quay.io/ascend/vime:v0.4.0-a3
+# To use the latest image, uncomment the next line.
+# export IMAGE=quay.io/ascend/vime:main-a3
 
 docker pull "${IMAGE}"
 ```

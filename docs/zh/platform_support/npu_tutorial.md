@@ -16,10 +16,18 @@
 
 建议使用已发布的 vime NPU 镜像进行验证。
 
+| 硬件 | Release | Latest |
+| --- | --- | --- |
+| Atlas A2 | `quay.io/ascend/vime:v0.4.0-a2` | `quay.io/ascend/vime:main-a2` |
+| Atlas A3 | `quay.io/ascend/vime:v0.4.0-a3` | `quay.io/ascend/vime:main-a3` |
+| Atlas A5 | `quay.io/ascend/vime:v0.4.0-a5` | `quay.io/ascend/vime:main-a5` |
+
+以下以 Atlas A3 为例。使用 A2 或 A5 时，请将 `IMAGE` 设为上表中对应的镜像名。
+
 ```bash
-export IMAGE=quay.io/ascend/vime:main-a3
-# A2:  export IMAGE=quay.io/ascend/vime:main-a2
-# A5:  export IMAGE=quay.io/ascend/vime:main-a5
+export IMAGE=quay.io/ascend/vime:v0.4.0-a3
+# 如需使用最新镜像，取消下面一行的注释。
+# export IMAGE=quay.io/ascend/vime:main-a3
 
 docker pull "${IMAGE}"
 ```
