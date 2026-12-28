@@ -586,6 +586,7 @@ def test_build_inference_sampling_params_maps_rollout_fields():
             "seed": 42,
             "skip_special_tokens": False,
             "spaces_between_special_tokens": False,
+            "ignore_eos": True,
         }
     )
     assert sp["max_tokens"] == 16
@@ -599,6 +600,7 @@ def test_build_inference_sampling_params_maps_rollout_fields():
     assert sp["seed"] == 42
     assert sp["skip_special_tokens"] is False
     assert sp["spaces_between_special_tokens"] is False
+    assert sp["ignore_eos"] is True
     assert sp["logprobs"] == 1
     assert sp["detokenize"] is True
 
