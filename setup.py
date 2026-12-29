@@ -47,6 +47,7 @@ setup(
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
     url=REPO_URL,
+    license_expression="Apache-2.0",
     packages=find_namespace_packages(
         include=["vime", "vime.*", "vime_plugins", "vime_plugins.*", "scripts", "scripts.*", "tools", "tools.*"],
         exclude=[INT4_PACKAGE, f"{INT4_PACKAGE}.*", "*.__pycache__"],
