@@ -69,6 +69,28 @@ def find_target_output_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
     return weight
 
 
+def find_target_input_weight(model: Sequence[torch.nn.Module]) -> torch.Tensor:
+    """Return the Target token-embedding weight used on the pre-process stage."""
+
+    if len(model) != 1:
+        raise RuntimeError("External Draft MVP requires one virtual pipeline model chunk")
+    root = _unwrap_module(model[0])
+    for path in (
+        "embedding.word_embeddings",
+        "language_model.embedding.word_embeddings",
+        "embedding",
+        "language_model.embedding",
+    ):
+        module = _getattr_path(root, path)
+        weight = getattr(module, "weight", None)
+        if not torch.is_tensor(weight):
+            nested = getattr(module, "word_embeddings", None)
+            weight = getattr(nested, "weight", None)
+        if torch.is_tensor(weight):
+            return weight
+    raise RuntimeError("Target model does not expose a token embedding weight for Draft synchronization")
+
+
 def _first_tensor(value: Any) -> torch.Tensor:
     if torch.is_tensor(value):
         return value
@@ -127,7 +149,7 @@ class DraftFeatureCollector:
         self.target_weight_version = str(target_weight_version)
         self.algorithm = str(getattr(args, "draft_algorithm", "eagle3")).lower()
         self.layer_ids = tuple(resolve_feature_layer_ids(args))
-        self.block_size = int(getattr(args, "draft_dspark_block_size", 0) or 0)
+        self.block_size = int(getattr(args, f"draft_{self.algorithm}_block_size", 0) or 0)
         self.sample_rate = float(getattr(args, "draft_collection_sample_rate", 1.0))
         self.max_samples = int(getattr(args, "draft_max_samples_per_rollout_per_dp", 16))
         self.max_tokens = int(getattr(args, "draft_max_tokens_per_rollout_per_dp", 16384))
@@ -144,18 +166,41 @@ class DraftFeatureCollector:
 
         root = _unwrap_module(model[0])
         layers = _find_transformer_layers(root)
-        if max(self.layer_ids) >= len(layers):
+        if not layers or max(self.layer_ids) > len(layers):
             raise RuntimeError(
                 f"Configured Draft layer ids {self.layer_ids} exceed local Target layer count {len(layers)}"
             )
         for layer_id in self.layer_ids:
-            self._handles.append(layers[layer_id].register_forward_hook(self._make_layer_hook(layer_id)))
+            if layer_id == 0:
+                # vLLM captures id 0 before the first decoder block (the
+                # embedding output). Megatron passes hidden_states as a
+                # keyword argument, so read it from the pre-hook kwargs.
+                self._handles.append(
+                    layers[0].register_forward_pre_hook(
+                        self._make_embedding_hook(layer_id),
+                        with_kwargs=True,
+                    )
+                )
+            else:
+                # vLLM captures id k from the output of decoder block k - 1.
+                self._handles.append(layers[layer_id - 1].register_forward_hook(self._make_layer_hook(layer_id)))
         self._handles.append(_find_output_layer(root).register_forward_pre_hook(self._final_hidden_hook))
 
     def _make_layer_hook(self, layer_id: int):
         def hook(_module, _inputs, output):
             if self._current_batch is not None:
                 self._captured_layers[layer_id] = _as_token_hidden(_first_tensor(output))
+
+        return hook
+
+    def _make_embedding_hook(self, layer_id: int):
+        def hook(_module, args, kwargs):
+            if self._current_batch is not None:
+                hidden_states = kwargs.get("hidden_states")
+                if hidden_states is None and args:
+                    hidden_states = args[0]
+                if hidden_states is not None:
+                    self._captured_layers[layer_id] = _as_token_hidden(_first_tensor(hidden_states))
 
         return hook
 
@@ -198,6 +243,33 @@ class DraftFeatureCollector:
         except ImportError:
             return 0
         return int(mpu.get_data_parallel_rank(with_context_parallel=False))
+
+    @staticmethod
+    def _has_supervised_block(loss_mask: torch.Tensor, *, block_size: int, anchor_supervised: bool) -> bool:
+        """Whether a window has at least one token that can contribute to the loss.
+
+        Anchor eligibility and token supervision are distinct. The collator
+        clears the trailing ``block_size`` rows and Speculators' anchor selector
+        only picks positions outside that tail, so the remaining positive rows
+        are eligible anchors. DSpark supervises slot 0 (the anchor itself);
+        DFlash2 masks slot 0 and therefore needs a second positive row inside
+        the same anchor block.
+        """
+        masked = loss_mask.clone()
+        masked[-block_size:] = 0
+        limit = masked.numel() - block_size
+        if limit <= 0:
+            return False
+        positions = torch.nonzero(masked[:limit] > 0, as_tuple=False).flatten()
+        if positions.numel() == 0:
+            return False
+        if anchor_supervised:
+            return True
+        if positions.numel() < 2:
+            return False
+        # Two positive rows within one block distance provide an eligible
+        # anchor and a supervised non-anchor slot.
+        return bool((positions[1:] - positions[:-1] < block_size).any().item())
 
     def end_microbatch(self) -> None:
         batch = self._current_batch
@@ -262,8 +334,11 @@ class DraftFeatureCollector:
         if len(self._payloads) >= self.max_samples or self._collected_tokens >= self.max_tokens:
             return
         prompt_length = total_length - response_length
-        min_rows = self.block_size + 2 if self.algorithm == "dspark" else 3
-        min_response = self.block_size + 1 if self.algorithm == "dspark" else 2
+        # Anchor eligibility: one response row must sit outside the trailing
+        # block_size rows that the collator clears. Token supervision is checked
+        # separately below because DFlash2 excludes the anchor slot from loss.
+        min_rows = self.block_size + 2 if self.algorithm in ("dspark", "dflash2") else 3
+        min_response = self.block_size + 1 if self.algorithm in ("dspark", "dflash2") else 2
         if response_length < min_response or total_length < min_rows:
             return
         sample_id = f"dp{self._dp_rank()}-sample{original_index}"
@@ -283,10 +358,17 @@ class DraftFeatureCollector:
         token_loss_mask = torch.zeros(total_length, dtype=torch.float32, device=response_mask.device)
         response_mask = response_mask.reshape(-1)[:response_length].float()
         token_loss_mask[prompt_length : prompt_length + response_mask.numel()] = response_mask
+        window_loss_mask = token_loss_mask[start:end]
+        if self.algorithm in ("dspark", "dflash2") and not self._has_supervised_block(
+            window_loss_mask,
+            block_size=self.block_size,
+            anchor_supervised=self.algorithm == "dspark",
+        ):
+            return
         positions = torch.arange(start, end, dtype=torch.long, device=tokens.device)
         sample = DraftFeatureSample(
             input_ids=tokens.reshape(-1)[start:end],
-            loss_mask=token_loss_mask[start:end],
+            loss_mask=window_loss_mask,
             position_ids=positions,
             aux_hidden_states=aux_hidden[start:end],
             final_hidden_states=final_hidden[start:end],

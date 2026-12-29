@@ -9,7 +9,7 @@ import torch
 
 
 FEATURE_SCHEMA_VERSION = 1
-_ALGORITHMS = {"eagle3", "dspark"}
+_ALGORITHMS = {"eagle3", "dspark", "dflash2"}
 
 
 def _cpu_contiguous(tensor: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:

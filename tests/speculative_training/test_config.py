@@ -62,6 +62,17 @@ def test_eagle3_layers_default_to_checkpoint_declaration(tmp_path):
 
 
 @pytest.mark.unit
+def test_feature_layer_ids_follow_vllm_capture_semantics():
+    # Capture id 0 is the embedding output, id k is decoder block k - 1, and
+    # id num_layers is the last block output. Negative ids count from the end
+    # of the same num_layers + 1 capture points.
+    assert resolve_feature_layer_ids(_args(draft_feature_layer_ids="0,1,36", num_layers=36)) == [0, 1, 36]
+    assert resolve_feature_layer_ids(_args(draft_feature_layer_ids="0,-2", num_layers=36)) == [0, 35]
+    with pytest.raises(ValueError, match="outside Target depth"):
+        resolve_feature_layer_ids(_args(draft_feature_layer_ids="37", num_layers=36))
+
+
+@pytest.mark.unit
 def test_eagle3_layers_without_declaration_are_rejected(tmp_path):
     (tmp_path / "config.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="eagle_aux_hidden_state_layer_ids"):

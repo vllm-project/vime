@@ -99,6 +99,7 @@ SUITES = {
         Case("test_qwen3_4B_npu.py", A3_8),
         Case("test_qwen3_4B_eagle3_npu.py", A3_8),
         Case("test_qwen3_4B_dspark_npu.py", A3_8),
+        Case("test_qwen3_4B_dflash2_npu.py", A3_8),
         Case("test_qwen3_30B_A3B_npu.py", A3_16),
         Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A3_8),
         Case("test_qwen3_30B_A3B_sparse_hccl_npu.py", A3_8, extra_args="--offload-train"),

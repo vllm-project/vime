@@ -1808,9 +1808,9 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--enable-external-draft-training",
                 action="store_true",
                 default=False,
-                help="Train an external EAGLE3 or Qwen DSpark speculative Draft model during RL.",
+                help="Train an external EAGLE3, DSpark, or DFlash2 speculative Draft model during RL.",
             )
-            group.add_argument("--draft-algorithm", choices=["eagle3", "dspark"], default="eagle3")
+            group.add_argument("--draft-algorithm", choices=["eagle3", "dspark", "dflash2"], default="eagle3")
             group.add_argument("--draft-model-path", type=str, default=None)
             group.add_argument(
                 "--draft-target-embedding-path",
@@ -1830,7 +1830,7 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 help=(
                     "Optional import path to a Draft model factory. The callable receives "
                     "(args, device) and must return a compatible trainable Draft module. "
-                    "Qwen DSpark uses VIME's Speculators factory by default."
+                    "DSpark and DFlash2 use VIME's Speculators factories by default."
                 ),
             )
             # Kept so older launch scripts continue to parse. Actor-colocated
@@ -1851,7 +1851,10 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 "--draft-feature-layer-ids",
                 type=str,
                 default=None,
-                help="Comma-separated or JSON list of zero-based Target transformer layer ids.",
+                help=(
+                    "Comma-separated or JSON list of vLLM capture layer ids: 0 is the embedding output and "
+                    "k is the output after the k-th Target decoder block (negative values count from the end)."
+                ),
             )
             group.add_argument("--draft-collect-interval", type=int, default=1)
             group.add_argument("--draft-collection-sample-rate", type=float, default=1.0)
@@ -1892,6 +1895,22 @@ def get_vime_extra_args_provider(add_custom_arguments=None):
                 default="fixed-exp-decay",
             )
             group.add_argument("--draft-dspark-dpace-alpha", type=float, default=0.5)
+            group.add_argument(
+                "--draft-dflash2-block-size",
+                type=int,
+                default=None,
+                help="DFlash2 block size; inferred from the checkpoint config when omitted.",
+            )
+            group.add_argument("--draft-dflash2-max-anchors", type=int, default=64)
+            group.add_argument("--draft-dflash2-loss-fn", type=str, default='{"ce": 0.1, "tv": 0.9}')
+            group.add_argument("--draft-dflash2-decay-gamma", type=float, default=4.0)
+            group.add_argument("--draft-dflash2-selector-loss-alpha", type=float, default=0.1)
+            group.add_argument(
+                "--draft-dflash2-per-position-loss-weight",
+                choices=["fixed-exp-decay", "dpace"],
+                default="fixed-exp-decay",
+            )
+            group.add_argument("--draft-dflash2-dpace-alpha", type=float, default=0.5)
             group.add_argument("--draft-publish-interval", type=int, default=1)
             group.add_argument("--draft-publish-dtype", choices=["bf16", "fp16", "fp32"], default="bf16")
             group.add_argument("--draft-checkpoint-path", type=str, default=None)
