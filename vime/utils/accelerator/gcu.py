@@ -74,8 +74,10 @@ def _attach_gcu_devices() -> None:
         pass
     try:
         transfer = importlib.import_module(f"{_RUNTIME_MODULE}.transfer_to_gcu")
-    except ModuleNotFoundError:
-        return
+    except ModuleNotFoundError as exc:
+        if exc.name == f"{_RUNTIME_MODULE}.transfer_to_gcu":
+            return
+        raise
     init = getattr(transfer, "init", None)
     if callable(init):
         try:

@@ -26,7 +26,8 @@ _ECCL_INIT_INFO = "ECCLTrainerInitInfo"
 
 
 def _load_vllm_gcu() -> None:
-    import torch_gcu  # noqa: F401  (attaches the GCU devices to torch.cuda)
+    from vime.utils.accelerator.gcu import bootstrap_torch_gcu
+    bootstrap_torch_gcu()
     from vllm.plugins import load_general_plugins
 
     # Engine workers load general plugins during vLLM startup; a trainer
