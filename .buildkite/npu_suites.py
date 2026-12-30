@@ -119,40 +119,17 @@ SUITES = {
     ],
     "nightly": [
         Case(
-            "performance/test_qwen3_5_35B_A3B.py",
+            script,
             A3_8,
-            env={"PERF_RUN_ID": "run1", "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
+            env={"PERF_RUN_ID": run_id, "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
             timeout_in_minutes=2880,
-            name="run1",
-        ),
-        Case(
+            name=run_id,
+        )
+        for script in (
+            "performance/test_qwen3_30B_A3B.py",
             "performance/test_qwen3_5_35B_A3B.py",
-            A3_8,
-            env={"PERF_RUN_ID": "run2", "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
-            timeout_in_minutes=2880,
-            name="run2",
-        ),
-        Case(
-            "performance/test_qwen3_5_35B_A3B.py",
-            A3_8,
-            env={"PERF_RUN_ID": "run3", "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
-            timeout_in_minutes=2880,
-            name="run3",
-        ),
-        Case(
-            "performance/test_qwen3_5_35B_A3B.py",
-            A3_8,
-            env={"PERF_RUN_ID": "run4", "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
-            timeout_in_minutes=2880,
-            name="run4",
-        ),
-        Case(
-            "performance/test_qwen3_5_35B_A3B.py",
-            A3_8,
-            env={"PERF_RUN_ID": "run5", "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
-            timeout_in_minutes=2880,
-            name="run5",
-        ),
+        )
+        for run_id in ("run1", "run2", "run3", "run4", "run5")
     ],
 }
 
@@ -267,12 +244,10 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         "env": step_env,
     }
     if suite == "nightly":
-        # baseline json + charts + judgement json are the guard's outputs
-        step["artifact_paths"] = [
-            "tests/performance/test_*_baseline.json",
-            "perf_output/*.png",
-            "perf_output/*.json",
-        ]
+        # Repeated runs produce the same filenames. Keep each run's artifacts separate.
+        out_dir = f"perf_output/{Path(case.script).stem}/{case.name}"
+        step["env"].update(PERF_BASELINE_PATH=out_dir, PERF_OUT_DIR=out_dir)
+        step["artifact_paths"] = [f"{out_dir}/*.json", f"{out_dir}/*.png"]
     return step
 
 
