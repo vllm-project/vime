@@ -104,7 +104,7 @@ def execute():
         "--vllm-additional-config '{\"weight_nz_mode\":0}' "
         "--rollout-num-gpus-per-engine 4 "
         "--vllm-enable-sleep-mode "
-        "--vllm-gpu-memory-utilization 0.65 "
+        "--vllm-gpu-memory-utilization 0.7 "
         f"--vllm-cudagraph-capture-sizes {capture_sizes} "
         "--vllm-enable-expert-parallel "
         "--vllm-max-model-len 10240 "
