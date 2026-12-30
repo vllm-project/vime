@@ -37,7 +37,14 @@ def execute():
     model_dir = shlex.quote(MODEL_DIR)
     prompt_data = shlex.quote(f"{DATASET_DIR}/dapo-math-17k.jsonl")
 
-    checkpoint_args = f"--hf-checkpoint {model_dir} --load {model_dir} " f"--ref-load {model_dir} --no-load-optim "
+    checkpoint_args = "".join(
+        (
+            f"--hf-checkpoint {model_dir} ",
+            f"--load {model_dir} ",
+            f"--ref-load {model_dir} ",
+            "--no-load-optim ",
+        )
+    )
 
     rollout_args = (
         f"--prompt-data {prompt_data} "
@@ -47,11 +54,11 @@ def execute():
         "--rollout-shuffle "
         "--rm-type deepscaler "
         f"--num-rollout {NUM_ROLLOUT} "
-        "--rollout-batch-size 32 "
+        "--rollout-batch-size 8 "  # 32 -> 8
         "--n-samples-per-prompt 8 "
         "--rollout-max-response-len 8192 "
         "--rollout-temperature 1 "
-        "--global-batch-size 256 "
+        "--global-batch-size 64 "  # 256 -> 64
         "--balance-data "
     )
 

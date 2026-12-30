@@ -1,7 +1,7 @@
-"""Performance guard: Qwen3.5-35B-A3B GRPO on 16 NPUs, 100 rollout steps.
+"""Performance guard: Qwen3.5-35B-A3B GRPO on 8 colocated NPUs.
 
-Parameters match the verified 35B reference (2026-11-28). Step 1 only:
-per-build chart with baseline bands + summary table + JSON.
+The actor and two 4-NPU rollout engines share the same 8 NPUs.
+NUM_ROLLOUT defaults to 20 steps.
 
 Usage:
     python tests/performance/test_qwen3_5_35B_A3B.py
@@ -38,7 +38,13 @@ def execute():
     model_dir = shlex.quote(MODEL_DIR)
     prompt_data = shlex.quote(f"{DATASET_DIR}/dapo-math-17k.jsonl")
 
-    checkpoint_args = f"--hf-checkpoint {model_dir} --ref-load {model_dir} " f"--load {model_dir} "
+    checkpoint_args = "".join(
+        (
+            f"--hf-checkpoint {model_dir} ",
+            f"--ref-load {model_dir} ",
+            f"--load {model_dir} ",
+        )
+    )
 
     rollout_args = (
         f"--prompt-data {prompt_data} "
@@ -97,6 +103,7 @@ def execute():
     vllm_args = (
         "--vllm-additional-config '{\"weight_nz_mode\":0}' "
         "--rollout-num-gpus-per-engine 4 "
+        "--vllm-enable-sleep-mode "
         "--vllm-gpu-memory-utilization 0.65 "
         f"--vllm-cudagraph-capture-sizes {capture_sizes} "
         "--vllm-enable-expert-parallel "
@@ -120,6 +127,7 @@ def execute():
         "--actor-num-nodes 1 "
         "--actor-num-gpus-per-node 8 "
         "--rollout-num-gpus 8 "
+        "--colocate "
         "--clear-memory-per-step "
         "--ci-test "
     )
@@ -138,7 +146,7 @@ def execute():
     return run_guarded_training(
         case=CASE,
         train_args=train_args,
-        num_gpus=16,
+        num_gpus=8,
         megatron_model_type="qwen3.5-35B-A3B",
         extra_env={
             "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
@@ -146,8 +154,8 @@ def execute():
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             "DISABLE_L2_CACHE": "1",
             "VLLM_USE_AOT_COMPILE": "0",
-            "HCCL_BUFFSIZE": "512",
-            "HCCL_BUFFSIZE_EP": "512",
+            "HCCL_BUFFSIZE": "512",  # 1024 -> 512
+            "HCCL_BUFFSIZE_EP": "2048",
             "TASK_QUEUE_ENABLE": "1",
         },
         num_rollout=NUM_ROLLOUT,

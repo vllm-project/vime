@@ -37,7 +37,14 @@ def execute():
     model_dir = shlex.quote(MODEL_DIR)
     prompt_data = shlex.quote(f"{DATASET_DIR}/dapo-math-17k.jsonl")
 
-    checkpoint_args = f"--hf-checkpoint {model_dir} --ref-load {model_dir} " f"--load {model_dir} --no-load-optim "
+    checkpoint_args = "".join(
+        (
+            f"--hf-checkpoint {model_dir} ",
+            f"--ref-load {model_dir} ",
+            f"--load {model_dir} ",
+            "--no-load-optim ",
+        )
+    )
 
     rollout_args = (
         f"--prompt-data {prompt_data} "
@@ -66,6 +73,7 @@ def execute():
         "--recompute-num-layers 1 "
         "--use-dynamic-batch-size "
         "--max-tokens-per-gpu 8192 "
+        "--micro-batch-size 1 "
     )
 
     grpo_args = (
@@ -104,7 +112,6 @@ def execute():
         "--accumulate-allreduce-grads-in-fp32 "
         "--attention-softmax-in-fp32 "
         "--attention-backend flash "
-        "--micro-batch-size 1 "
         "--use-flash-attn "
     )
 
