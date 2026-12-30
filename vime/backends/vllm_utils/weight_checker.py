@@ -2,35 +2,10 @@
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
 from itertools import product
-
-NATIVE_WORKER_ID_PREFIX = "__vime_worker_id__:"
 
 _KEY_PATTERN = re.compile(r"(dp\d+:pp\d+:pcp\d+:tp\d+):(.+)")
 _DIGEST_PATTERN = re.compile(r"[0-9a-f]{64}")
-_INSTANCE_PATTERN = re.compile(r"[0-9a-f]{32}")
-
-
-@dataclass(frozen=True)
-class WeightCheckBaseline:
-    rank_prefixes: tuple[str, ...]
-    checksums: dict[str, str]
-    worker_ids: dict[str, str]
-
-
-def unpack_native_checksums(response: dict) -> dict[str, dict[str, str]]:
-    """Separate worker identities carried by the stock all-DP checksum route."""
-    payload = response.get("checksums") if isinstance(response, dict) else None
-    if not isinstance(payload, dict):
-        raise ValueError("Weight checker checksum response requires a checksums object")
-    checksums, worker_ids = {}, {}
-    for key, value in payload.items():
-        if key.startswith(NATIVE_WORKER_ID_PREFIX):
-            worker_ids[key.removeprefix(NATIVE_WORKER_ID_PREFIX)] = value
-        else:
-            checksums[key] = value
-    return {"checksums": checksums, "worker_ids": worker_ids}
 
 
 def _parallel_int(config: dict, key: str, *, default: int = 1, minimum: int = 1, nullable: bool = False) -> int:
@@ -89,15 +64,3 @@ def validate_checksums(response: dict, expected_ranks: Sequence[str]) -> dict[st
             f"unexpected={sorted(ranks - set(expected_ranks))}"
         )
     return dict(checksums)
-
-
-def validate_worker_ids(response: dict, expected_ranks: Sequence[str]) -> dict[str, str]:
-    worker_ids = response.get("worker_ids") if isinstance(response, dict) else None
-    if not isinstance(worker_ids, dict) or set(worker_ids) != set(expected_ranks) or not worker_ids:
-        raise ValueError(
-            "Weight checker requires worker_ids covering every managed rank; "
-            "configure the VIME checksum worker on every serving engine"
-        )
-    if any(not isinstance(value, str) or _INSTANCE_PATTERN.fullmatch(value) is None for value in worker_ids.values()):
-        raise ValueError("Invalid weight checker worker instance ID")
-    return dict(worker_ids)

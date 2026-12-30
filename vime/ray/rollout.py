@@ -628,7 +628,7 @@ class RolloutManager:
                 "Weight checker prepared engines=%d ranks=%d parameters=%d",
                 len(records),
                 sum(len(record["info"]["rank_prefixes"]) for record in records),
-                sum(len(record["baseline"].checksums) for record in records),
+                sum(len(record["baseline"]) for record in records),
             )
             return True
         except Exception:
