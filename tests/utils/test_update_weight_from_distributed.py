@@ -522,3 +522,33 @@ def test_ep_broadcast_source_map_tracks_pp_groups(monkeypatch, weight_modules):
     monkeypatch.setattr(direct.dist, "all_gather_object", all_gather_object)
 
     assert direct._get_ep_broadcast_src_rank_map() == {0: 0, 2: 0, 1: 1, 3: 1}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fail", [False, True])
+def test_external_draft_job_commits_only_after_both_transfers(update_module, monkeypatch, fail):
+    updater = _updater_for_transfer(update_module)
+    monkeypatch.setattr(update_module.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(update_module.dist, "barrier", lambda *args, **kwargs: None)
+    engine = updater.rollout_engines[0]
+
+    def run(send_target, group, version):
+        assert version == 0
+        send_target()
+        assert updater.weight_version == 0
+        assert not engine.continue_generation.calls
+        updater._trainer.fail = fail
+        return {"named_tensors": [("weight", torch.ones(1))]}, "1"
+
+    job = types.SimpleNamespace(run=run)
+    if fail:
+        with pytest.raises(RuntimeError, match="transfer failed"):
+            updater.update_weights(job=job)
+    else:
+        updater.update_weights(job=job)
+    assert updater._trainer.draft_states == [False, True]
+    assert updater.weight_version == int(not fail)
+    assert len(engine.continue_generation.calls) == int(not fail)
+    assert updater._external_draft_named_tensors is None
+    assert updater._external_draft_version is None
+    assert updater._publishing_version is None

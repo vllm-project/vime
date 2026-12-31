@@ -370,10 +370,23 @@ def restored_rollout_id_from_load(args: Namespace, loaded_rollout_id: int | None
     return int(loaded_rollout_id) if is_training_checkpoint else None
 
 
-def _atomic_torch_save(state: dict, path: Path) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
-    torch.save(state, temporary)
-    os.replace(temporary, path)
+def _atomic_torch_save(state: dict, path: Path, *, link_from: Path | None = None) -> None:
+    # Never overwrite an existing checkpoint in place: latest may share its inode.
+    temporary = path.with_name(f".{path.name}.tmp-{uuid4().hex}")
+    try:
+        if link_from is None:
+            torch.save(state, temporary)
+        else:
+            try:
+                os.link(link_from, temporary)
+            except OSError as exc:
+                logger.warning("Cannot hard-link %s to %s, saving a separate copy: %s", link_from, path, exc)
+                temporary = path.with_name(f".{path.name}.tmp-{uuid4().hex}")
+                torch.save(state, temporary)
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 class ExternalDraftTrainer:
@@ -774,14 +787,14 @@ class ExternalDraftTrainer:
                 result[name] = loss_metric_sums[name] / loss_metric_totals[name]
         return result
 
-    def prepare_publish_snapshot(self) -> dict[str, Any] | None:
+    def prepare_publish_snapshot(self, *, device="cpu") -> dict[str, Any] | None:
         if self.rank != 0 or self.draft_version <= 0:
             return None
         dtype = _publish_dtype(str(self.args.draft_publish_dtype))
         raw_model = _unwrap_model(self.model)
         exporter = getattr(raw_model, "export_for_vllm", None)
         if callable(exporter):
-            exported = exporter(dtype=dtype, device="cpu")
+            exported = exporter(dtype=dtype, device=device)
             named_tensors = list(exported.items()) if isinstance(exported, dict) else list(exported)
         else:
             extra = self._alg.extra_published_params
@@ -813,7 +826,9 @@ class ExternalDraftTrainer:
                 tensor_dtype = self._alg.published_dtype(name, dtype)
             else:
                 tensor_dtype = dtype
-            normalized_tensors.append((name, tensor.detach().to(device="cpu", dtype=tensor_dtype).contiguous()))
+            # Same-device .to() can alias live optimizer storage.
+            frozen = tensor.detach().to(device=device, dtype=tensor_dtype, copy=True)
+            normalized_tensors.append((name, frozen.contiguous()))
         if not normalized_tensors:
             raise RuntimeError("Draft publication snapshot is empty")
         if self._alg.order_published_tensors is not None:
@@ -850,9 +865,10 @@ class ExternalDraftTrainer:
         # Keep the round-numbered copy first: the Actor checkpoints on its own
         # schedule, so a crash between the two saves must still leave the Draft
         # version that belongs to the Actor's committed round on disk.
-        _atomic_torch_save(state, draft_checkpoint_for_round(directory, rollout_id))
+        round_path = draft_checkpoint_for_round(directory, rollout_id)
+        _atomic_torch_save(state, round_path)
         final_path = directory / "draft_latest.pt"
-        _atomic_torch_save(state, final_path)
+        _atomic_torch_save(state, final_path, link_from=round_path)
         return str(final_path)
 
     def export_hf_model(self, rollout_id: int) -> str | None:

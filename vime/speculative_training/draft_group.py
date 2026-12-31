@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from argparse import Namespace
 from contextlib import contextmanager
@@ -56,7 +57,7 @@ def create_draft_model(args, actor_model):
 class ExternalDraftTrainGroup:
     """Draft control plane backed by Actor rank zero.
 
-    Draft optimization is serialized after the Actor phase and uses the same
+    Draft optimization follows the Actor step and uses the same
     device already owned by Actor rank zero.  This wrapper intentionally keeps
     the driver-facing API used by ``train.py`` while avoiding another Ray actor
     and another placement group.
@@ -87,10 +88,11 @@ class ExternalDraftTrainGroup:
         """The Draft trainer has the same lifetime as its owning Actor worker."""
         return None
 
-    def collect_actor_results(self, actor_results) -> dict[str, int | str]:
+    @staticmethod
+    def collection_inputs(actor_results):
         results = [value for value in actor_results if isinstance(value, dict)]
         if not results:
-            return {"accepted": 0, "received": 0, "reason": "no_actor_feature_manifests"}
+            return None
         versions = {str(value["target_weight_version"]) for value in results}
         if len(versions) != 1:
             raise RuntimeError(f"Actor Draft feature versions diverged: {sorted(versions)}")
@@ -108,14 +110,14 @@ class ExternalDraftTrainGroup:
         ]
         if not head_refs:
             raise RuntimeError("No Actor rank exported the Target LM Head for Draft supervision")
-        worker_result = ray.get(
-            self._draft_actor.collect_external_draft_features.remote(
-                feature_refs,
-                head_refs[0],
-                target_version,
-                embedding_refs[0] if embedding_refs else None,
-            )
-        )
+        return feature_refs, head_refs[0], target_version, embedding_refs[0] if embedding_refs else None
+
+    def collect_actor_results(self, actor_results) -> dict[str, int | str]:
+        inputs = self.collection_inputs(actor_results)
+        if inputs is None:
+            return {"accepted": 0, "received": 0, "reason": "no_actor_feature_manifests"}
+        worker_result = ray.get(self._draft_actor.collect_external_draft_features.remote(*inputs))
+        target_version = inputs[2]
         return {
             "accepted": int(worker_result.get("accepted", 0)),
             "received": int(worker_result.get("received", 0)),
@@ -230,6 +232,35 @@ class DraftTrainingLoop:
 
     def should_publish(self, rollout_id: int) -> bool:
         return should_run_draft_interval(rollout_id, self._args.draft_publish_interval)
+
+    def can_overlap(self, rollout_id: int, actor_save_due: bool) -> bool:
+        """Save rounds need a completed Draft checkpoint before the Actor commits."""
+        return (
+            os.getenv("VIME_DRAFT_OVERLAP") == "1"
+            and not self._args.offload_train
+            and not getattr(self._args, "debug_train_only", False)
+            and not self.should_save(rollout_id, actor_save_due)
+            and self.pending_snapshot is None
+            and should_run_draft_interval(rollout_id, self._args.draft_collect_interval)
+            and should_run_draft_interval(rollout_id, self._args.draft_train_interval)
+            and self.should_publish(rollout_id)
+        )
+
+    def publish_overlapped(self, actors, rollout_id, results):
+        inputs = self._group.collection_inputs(results)
+        if inputs is None:
+            raise RuntimeError("Missing Actor manifests on Draft overlap round")
+        report = actors.publish_with_draft(rollout_id, inputs)
+        self._stage_seconds.update(report["seconds"])
+        for stage in ("collect", "train"):
+            _log_draft_result(self._args, rollout_id, stage, report[stage])
+        version = report["version"]
+        if version is not None:
+            self._group.trained_draft_version = int(version)
+            self._group.last_train_result = report["train"]
+            # The updater already consumed the local snapshot. Only commit
+            # bookkeeping remains; never attach a second copy to the next round.
+            self._pending_snapshot = (None, version)
 
     def prepare_snapshot(self) -> None:
         with self._time_stage("prepare"):
