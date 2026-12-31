@@ -1451,6 +1451,45 @@ def test_check_weights_rejects_invalid_requests(vllm_engine, monkeypatch, action
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("baseline", [None, {}, ["layer.weight"], "invalid", 123])
+def test_compare_rejects_invalid_baseline_before_http(vllm_engine, monkeypatch, baseline):
+    post = Mock()
+    monkeypatch.setattr(mod.requests, "post", post)
+    with pytest.raises(ValueError, match="non-empty baseline dictionary"):
+        vllm_engine.check_weights("compare", baseline=baseline)
+    post.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("count", [1, 10, 11, 1000])
+def test_compare_limits_mismatch_details_in_errors(vllm_engine, monkeypatch, caplog, count):
+    keys = [f"dp0:pp0:pcp0:tp0:layer.{i}.weight" for i in range(count)]
+    monkeypatch.setattr(vllm_engine, "_make_request", Mock(return_value={"match": False, "mismatches": keys}))
+
+    with caplog.at_level("DEBUG", logger=mod.__name__), pytest.raises(ValueError) as error:
+        vllm_engine.check_weights("compare", baseline={keys[0]: "a" * 64})
+
+    if count <= 10:
+        assert str(error.value) == f"mismatches={keys}"
+        assert not caplog.messages
+    else:
+        assert str(error.value) == f"mismatch_count={count}, mismatches={keys[:10]}, omitted={count - 10}"
+        assert caplog.messages == [f"Full weight checker mismatches: {keys}"]
+
+
+@pytest.mark.unit
+def test_compare_omits_full_mismatch_list_at_info(vllm_engine, monkeypatch, caplog):
+    keys = [f"layer.{i}.weight" for i in range(11)]
+    monkeypatch.setattr(vllm_engine, "_make_request", Mock(return_value={"match": False, "mismatches": keys}))
+
+    with caplog.at_level("INFO", logger=mod.__name__), pytest.raises(ValueError) as error:
+        vllm_engine.check_weights("compare", baseline={keys[0]: "a" * 64})
+
+    assert keys[-1] not in str(error.value)
+    assert keys[-1] not in caplog.text
+
+
+@pytest.mark.unit
 def test_check_weights_propagates_http_failure(vllm_engine, monkeypatch):
     monkeypatch.setattr(mod.requests, "post", lambda *args, **kwargs: _MockResponse(status_code=404))
     with pytest.raises(requests.HTTPError, match="404"):
