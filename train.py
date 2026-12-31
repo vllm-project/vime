@@ -65,26 +65,33 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
             actor_model.create()
 
         actor_trains = (not args.use_critic) or rollout_id >= args.num_critic_only_steps
+        actor_save_due = should_run_periodic_action(
+            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
+        )
+        overlap = (
+            actor_trains
+            and draft_loop is not None
+            and not release_train
+            and draft_loop.can_overlap(rollout_id, actor_save_due)
+        )
+        options = {"local_draft": True} if overlap else {}
         actor_train_results = None
         if args.use_critic:
             value_refs = critic_model.async_train(rollout_id, rollout_data_ref)
             if actor_trains:
                 actor_train_results = ray.get(
-                    actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs)
+                    actor_model.async_train(rollout_id, rollout_data_ref, external_data=value_refs, **options)
                 )
             else:
                 ray.get(value_refs)
         else:
-            actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref))
+            actor_train_results = ray.get(actor_model.async_train(rollout_id, rollout_data_ref, **options))
 
         # Runtime completion releases queue capacity, without claiming that the
         # model/optimizer or this data progress have a durable joint checkpoint.
         ray.get(rollout_manager.training_completed.remote(rollout_id))
 
-        # Draft stages: train.py only sequences them; interval decisions,
-        # snapshot bookkeeping, timing and metric reporting live in
-        # DraftTrainingLoop.
-        if draft_loop is not None and actor_trains and actor_train_results is not None:
+        if draft_loop is not None and actor_trains and actor_train_results is not None and not overlap:
             draft_loop.collect(rollout_id, actor_train_results)
             if draft_loop.should_train(rollout_id):
                 draft_loop.train(rollout_id)
@@ -92,9 +99,6 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
                 draft_loop.prepare_snapshot()
 
         was_paused = ray.get(rollout_manager.pause_rollout_admission.remote())
-        actor_save_due = should_run_periodic_action(
-            rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        )
         actor_saving = release_train or actor_save_due
         # Save the Draft BEFORE the Actor commits its checkpoint: a failed Draft
         # save aborts the process while no recoverable Actor checkpoint for this
@@ -115,9 +119,13 @@ def train(args, pgs, rollout_manager, num_rollout_per_epoch, restore_plan, *, we
         offload_train(actor_trains)
         if args.offload_rollout and not release_train:
             ray.get(rollout_manager.onload_weights.remote())
-        if draft_loop is not None:
-            draft_loop.attach(actor_model)
-        published = actor_model.update_weights()
+        if overlap:
+            draft_loop.publish_overlapped(actor_model, rollout_id, actor_train_results)
+            published = True
+        else:
+            if draft_loop is not None:
+                draft_loop.attach(actor_model)
+            published = actor_model.update_weights()
         if published and draft_loop is not None:
             draft_loop.commit_publish(rollout_id)
         if draft_loop is not None:

@@ -22,6 +22,22 @@ collection, draft training, snapshot preparation, and weight publication. An
 optimizer step updates the training model. The serving version is committed after
 publication succeeds, so the next rollout can use the new weights.
 
+## Overlapping draft training with weight publication
+
+Set `VIME_DRAFT_OVERLAP=1` on the training driver to opt in. When collection,
+training and publication coincide, Actor rank zero trains the draft on a
+separate accelerator stream while the Actor ranks publish the target. The
+snapshot stays on the accelerator until transfer, which requires additional
+device memory. Generation resumes only after both transfers succeed.
+Checkpoint rounds (including the final rollout), pending snapshots and
+training offload use serial publication. Leave the variable unset for serial
+publication throughout.
+
+Feature collection can reuse a single-step Actor training forward independently
+of this flag. The collector closes each microbatch before backward recomputation.
+When training cannot safely supply the features, the Actor uses a separate
+forward pass, reusing the log-probability pass when available.
+
 ## Adding an algorithm
 
 1. **Identify what the serving model expects.** Confirm that the inference

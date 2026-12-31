@@ -149,7 +149,7 @@ class RayTrainGroup:
                 setattr(self.args, name, value)
             self._disk_weight_version = configuration["update_weight_start_version"]
 
-    def async_train(self, rollout_id, rollout_data_ref, external_data=None):
+    def async_train(self, rollout_id, rollout_data_ref, external_data=None, *, local_draft=False):
         """Do one rollout training. Returns a list of Ray refs (one per worker).
 
         For critics, each ref resolves to ``{"values": [cpu tensors...]}`` (or ``{}``
@@ -159,14 +159,15 @@ class RayTrainGroup:
         ``external_data`` may be a list (one item per worker) or a single dict
         broadcast to all workers.
         """
+        options = {"local_draft": True} if local_draft else {}
         if isinstance(external_data, list):
             assert len(external_data) == len(self._actor_handlers)
             return [
-                actor.train.remote(rollout_id, rollout_data_ref, external_data=ed)
+                actor.train.remote(rollout_id, rollout_data_ref, external_data=ed, **options)
                 for actor, ed in zip(self._actor_handlers, external_data, strict=False)
             ]
         return [
-            actor.train.remote(rollout_id, rollout_data_ref, external_data=external_data)
+            actor.train.remote(rollout_id, rollout_data_ref, external_data=external_data, **options)
             for actor in self._actor_handlers
         ]
 
@@ -200,6 +201,19 @@ class RayTrainGroup:
         self._reload_rollout_weights_from_disk(
             disk_weight_dir, str(weight_version), resume_generation=resume_generation
         )
+
+    def publish_with_draft(self, rollout_id, inputs):
+        if self._full_disk_weight_update_enabled():
+            raise RuntimeError("Overlap requires distributed full weight transfer")
+        results = ray.get(
+            [
+                actor.update_weights.remote(draft_job=(rollout_id, inputs if rank == 0 else None))
+                for rank, actor in enumerate(self._actor_handlers)
+            ]
+        )
+        if not results or not isinstance(results[0], dict) or not all(r is True for r in results[1:]):
+            raise RuntimeError("Incomplete Target/Draft publication")
+        return results[0]
 
     def set_external_draft_weights(self, weights_ref, draft_version: str) -> None:
         """Stage Draft tensors on Actor rank zero and publish the pending flag to all ranks."""

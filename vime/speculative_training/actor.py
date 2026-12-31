@@ -1,12 +1,23 @@
 """External Draft state and Ray methods hosted by the Megatron Actor."""
 
 import logging
+from dataclasses import dataclass
 
 import ray
 import torch
 import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LocalDraftBatch:
+    """Receipt for pre-update targets and rank-zero samples already staged locally."""
+
+    rollout_id: int
+    version: str
+    received: int
+    accepted: int
 
 
 class ExternalDraftActorMixin:
@@ -41,7 +52,35 @@ class ExternalDraftActorMixin:
             )
         return self._draft_target_cache[version]
 
+    def _stage_local_draft_targets(self):
+        from .feature_collector import find_target_embedding_weight, find_target_output_weight
+
+        self._draft_target_cache.clear()
+        version = str(self.weight_updater.weight_version)
+        # All ranks join both TP gathers. Rank zero copies the pre-step values
+        # directly into the trainer before the Actor optimizer can change them.
+        head = self._gather_vocab_weight(find_target_output_weight(self.model), "LM Head")
+        embedding = self._gather_vocab_weight(find_target_embedding_weight(self.model), "embedding")
+        if dist.get_rank() == 0:
+            trainer = self._require_external_draft_trainer()
+            trainer.sync_target_lm_head(head, version)
+            trainer.sync_target_embedding(embedding.to(dtype=torch.bfloat16), version)
+
+    def _stage_local_draft_samples(self, rollout_id):
+        trainer = self._require_external_draft_trainer()
+        version = str(self.weight_updater.weight_version)
+        if trainer.target_weight_version != version:
+            raise RuntimeError("Stale local Draft supervision")
+        accepted = trainer.collect(self._draft_feature_payloads, expected_version=version)
+        return LocalDraftBatch(rollout_id, version, len(self._draft_feature_payloads), accepted)
+
     def _export_vocab_weight(self, weight, name):
+        weight = self._gather_vocab_weight(weight, name)
+        if weight is None:
+            return None
+        return ray.put(weight.to(device="cpu", dtype=torch.bfloat16).contiguous())
+
+    def _gather_vocab_weight(self, weight, name):
         from megatron.core import mpu
 
         weight = weight.detach()
@@ -57,7 +96,7 @@ class ExternalDraftActorMixin:
             weight = weight[:vocab]
         if dist.get_rank() != 0:
             return None
-        return ray.put(weight.to(device="cpu", dtype=torch.bfloat16).contiguous())
+        return weight
 
     def set_external_draft_weights(self, weights, draft_version: str | None) -> None:
         """Stage a Draft publish snapshot for the next Target weight update."""
@@ -88,25 +127,36 @@ class ExternalDraftActorMixin:
     ):
         """Move all Actor feature manifests into the local rank-zero Draft queue."""
         trainer = self._require_external_draft_trainer()
-        target_lm_head = (
-            ray.get(target_lm_head_ref) if isinstance(target_lm_head_ref, ray.ObjectRef) else target_lm_head_ref
-        )
-        if target_lm_head is not None:
-            trainer.sync_target_lm_head(target_lm_head, target_version)
-        target_embedding = (
-            ray.get(target_embedding_ref) if isinstance(target_embedding_ref, ray.ObjectRef) else target_embedding_ref
-        )
-        if target_embedding is not None:
-            trainer.sync_target_embedding(target_embedding, target_version)
+        local = isinstance(target_lm_head_ref, LocalDraftBatch)
+        if local:
+            if target_lm_head_ref.version != target_version or trainer.target_weight_version != target_version:
+                raise RuntimeError("Draft supervision version changed before publication")
+        else:
+            target_lm_head = (
+                ray.get(target_lm_head_ref) if isinstance(target_lm_head_ref, ray.ObjectRef) else target_lm_head_ref
+            )
+            if target_lm_head is not None:
+                trainer.sync_target_lm_head(target_lm_head, target_version)
+            target_embedding = (
+                ray.get(target_embedding_ref)
+                if isinstance(target_embedding_ref, ray.ObjectRef)
+                else target_embedding_ref
+            )
+            if target_embedding is not None:
+                trainer.sync_target_embedding(target_embedding, target_version)
+        refs = [value for value in feature_refs if isinstance(value, ray.ObjectRef)]
+        fetched = iter(ray.get(refs) if refs else ())
         payloads = []
         for value in feature_refs:
-            resolved = ray.get(value) if isinstance(value, ray.ObjectRef) else value
+            resolved = next(fetched) if isinstance(value, ray.ObjectRef) else value
             if resolved:
                 payloads.extend(resolved)
-        accepted = trainer.collect(payloads, expected_version=target_version)
+        accepted = trainer.collect(payloads, expected_version=target_version) if payloads else 0
+        if local:
+            accepted += target_lm_head_ref.accepted
         return {
             "accepted": accepted,
-            "received": len(payloads),
+            "received": len(payloads) + (target_lm_head_ref.received if local else 0),
             "queued": trainer.queue.count(target_version),
             "rejected_version_mismatch": trainer.queue.rejected_version_mismatch,
         }

@@ -397,6 +397,7 @@ def forward_only(
         store_prefix (str): Prefix to prepend to stored output keys.
         use_rollout_top_p_replay (bool): Whether to pass rollout top-p token sets
             to the post-forward log-prob callback when top-p rollout is enabled.
+        feature_collector: Optional external Draft feature collector.
 
     Returns:
         dict[str, list[torch.Tensor]]: Aggregated outputs keyed by ``store_prefix + key``.
@@ -435,20 +436,9 @@ def forward_only(
         assert not return_schedule_plan, "forward_only step should never return schedule plan"
 
         # Get the batch.
-        # The draft collector tags every sample with its dataset index, so a
-        # missing plan is a hard error while collection is enabled. With
-        # collection off the read is skipped entirely, keeping the original
-        # behaviour for datasets that carry no micro-batch plan.
-        original_indices = None
-        if feature_collector is not None:
-            plan = getattr(data_iterator, "micro_batch_indices", None)
-            if plan is None or data_iterator.offset >= len(plan):
-                raise RuntimeError(
-                    "Draft feature collection requires a data iterator with micro-batch indices "
-                    f"(offset={getattr(data_iterator, 'offset', '?')}, "
-                    f"plan={'missing' if plan is None else len(plan)})"
-                )
-            original_indices = list(plan[data_iterator.offset])
+        original_indices = (
+            feature_collector.get_original_indices(data_iterator) if feature_collector is not None else None
+        )
         batch = get_batch(
             data_iterator,
             batch_keys,
@@ -470,16 +460,10 @@ def forward_only(
         }
         if batch["multimodal_train_inputs"] is not None:
             forward_kwargs.update(batch["multimodal_train_inputs"])
-        if feature_collector is not None:
-            feature_collector.begin_microbatch(batch, original_indices)
-        try:
+        if feature_collector is None:
             output_tensor = model(**forward_kwargs)
-        except Exception:
-            if feature_collector is not None:
-                feature_collector.abort_microbatch()
-            raise
-        if feature_collector is not None:
-            feature_collector.end_microbatch()
+        else:
+            output_tensor = feature_collector.forward(model, forward_kwargs, batch, original_indices)
 
         output_kwargs = {
             "args": args,
@@ -566,6 +550,7 @@ def train_one_step(
     num_microbatches: int,
     step_global_batch_size: int,
     microbatch_pbar=None,
+    feature_collector=None,
 ) -> tuple[dict[str, float], float]:
     """Execute a single pipeline-parallel training step.
 
@@ -588,6 +573,7 @@ def train_one_step(
             normalizer inside the closure and as the LR scheduler
             ``increment``. In the common case (1 rollout = 1 sample) this
             equals the per-step sample count, so behavior is unchanged.
+        feature_collector: Capture features during forward, before backward recomputation.
 
     Returns:
         tuple[dict[str, float], float]: Reduced loss dictionary (last stage only)
@@ -623,6 +609,9 @@ def train_one_step(
         """
 
         # Get the batch.
+        original_indices = (
+            feature_collector.get_original_indices(data_iterator) if feature_collector is not None else None
+        )
         batch = get_batch(
             data_iterator,
             _with_rollout_top_p_token_keys(
@@ -659,6 +648,8 @@ def train_one_step(
             os.environ["ROUTING_REPLAY_STAGE"] = "replay_forward"
 
         if return_schedule_plan:
+            if feature_collector is not None:
+                raise RuntimeError("Cannot collect Draft features from a deferred schedule plan")
             assert not args.enable_mtp_training, "MTP training should not be enabled when using combined 1f1b"
             position_ids = None
             output_tensor = model.build_schedule_plan(
@@ -711,6 +702,8 @@ def train_one_step(
                     batch,
                     args.dspark_target_layer_ids,
                 )
+            elif feature_collector is not None:
+                output_tensor = feature_collector.forward(model, forward_kwargs, batch, original_indices)
             else:
                 output_tensor = model(**forward_kwargs)
 
@@ -809,6 +802,8 @@ def train(
     data_iterator: Sequence[DataIterator],
     num_microbatches: Sequence[int],
     global_batch_sizes: Sequence[int],
+    *,
+    feature_collector=None,
 ) -> None:
     """Run training over a rollout consisting of multiple steps.
 
@@ -828,6 +823,7 @@ def train(
             ``num_microbatches``; consumed by ``train_one_step`` for loss
             scaling and LR scheduler increments. Equals per-step sample count
             in the common case (1 rollout = 1 sample).
+        feature_collector: Optional collector for a single optimizer step.
     """
     args = get_args()
 
@@ -835,6 +831,9 @@ def train(
         f"num_microbatches and global_batch_sizes must have the same length, "
         f"got {len(num_microbatches)} vs {len(global_batch_sizes)}"
     )
+
+    if feature_collector is not None and len(num_microbatches) != 1:
+        raise ValueError("Draft collection during training requires a single optimizer step")
 
     for iterator in data_iterator:
         iterator.reset()
@@ -934,6 +933,7 @@ def train(
             num_microbatches[step_id],
             global_batch_sizes[step_id],
             microbatch_pbar=microbatch_pbar,
+            feature_collector=feature_collector,
         )
 
         if step_id == 0:

@@ -128,7 +128,7 @@ def _hash_offset(key: str, inclusive_max: int) -> int:
 
 
 class DraftFeatureCollector:
-    """Collect selected Target layer activations from a Megatron forward-only pass."""
+    """Collect selected Target layer activations from a Megatron forward pass."""
 
     def __init__(
         self,
@@ -190,6 +190,29 @@ class DraftFeatureCollector:
     def _final_hidden_hook(self, _module, inputs):
         if self._current_batch is not None:
             self._captured_final = _as_token_hidden(_first_tensor(inputs))
+
+    @staticmethod
+    def get_original_indices(data_iterator) -> list[int]:
+        # get_batch advances the iterator, so snapshot the sample ids before reading it.
+        plan = getattr(data_iterator, "micro_batch_indices", None)
+        if plan is None or data_iterator.offset >= len(plan):
+            raise RuntimeError(
+                "Draft feature collection requires a data iterator with micro-batch indices "
+                f"(offset={getattr(data_iterator, 'offset', '?')}, "
+                f"plan={'missing' if plan is None else len(plan)})"
+            )
+        return list(plan[data_iterator.offset])
+
+    def forward(self, model, forward_kwargs, batch, original_indices):
+        """Close the capture window before backward can replay checkpointed layers."""
+        self.begin_microbatch(batch, original_indices)
+        try:
+            output = model(**forward_kwargs)
+        except BaseException:
+            self.abort_microbatch()
+            raise
+        self.end_microbatch()
+        return output
 
     def begin_microbatch(self, batch: dict[str, Any], original_indices: Sequence[int]) -> None:
         if self._current_batch is not None:

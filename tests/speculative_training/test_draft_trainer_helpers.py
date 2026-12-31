@@ -1,7 +1,9 @@
 import json
+import os
 from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -238,6 +240,8 @@ def test_dspark_publish_includes_synced_frozen_lm_head():
     assert tensors["lm_head.weight"].dtype == torch.bfloat16
     assert tensors["confidence_head.weight"].dtype == torch.float32
     assert tensors["confidence_head.bias"].dtype == torch.float32
+    # No dtype or device conversion here: the snapshot must still own its storage.
+    assert tensors["confidence_head.weight"].data_ptr() != model.confidence_head.weight.data_ptr()
 
 
 @pytest.mark.unit
@@ -853,6 +857,43 @@ def test_checkpoint_lm_head_probe_reads_the_safetensors_header(tmp_path):
     assert checkpoint_has_lm_head(with_lm) is True
     assert checkpoint_has_lm_head(without_lm) is False
     assert checkpoint_has_lm_head(tmp_path / "missing") is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("link_supported", [True, False])
+def test_latest_checkpoint_shares_round_or_falls_back(tmp_path, link_supported):
+    trainer = _head_trainer(_DsparkHeadDraft(), checkpoint_path=tmp_path, shared=False)
+    latest = tmp_path / "draft_latest.pt"
+    trainer.save_checkpoint(0)
+    failure = None if link_supported else OSError("hard links unavailable")
+    with patch.object(os, "link", wraps=os.link, side_effect=failure), patch.object(
+        torch, "save", wraps=torch.save
+    ) as save:
+        assert trainer.save_checkpoint(1) == str(latest)
+        assert save.call_count == (1 if link_supported else 2)
+
+    assert latest.samefile(draft_checkpoint_for_round(tmp_path, 1)) == link_supported
+    assert torch.load(latest, map_location="cpu", weights_only=False)["rollout_id"] == 1
+    assert _restore_head_trainer(tmp_path, _DsparkHeadDraft(), expected_round=0).last_trained_rollout == 0
+
+
+@pytest.mark.unit
+def test_failed_latest_replace_preserves_previous_checkpoint(tmp_path, monkeypatch):
+    trainer = _head_trainer(_DsparkHeadDraft(), checkpoint_path=tmp_path, shared=False)
+    latest = Path(trainer.save_checkpoint(0))
+    replace = os.replace
+
+    def fail_latest(src, dst):
+        if dst == latest:
+            raise OSError("latest update failed")
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_latest)
+    with pytest.raises(OSError, match="latest update failed"):
+        trainer.save_checkpoint(1)
+    assert torch.load(latest, map_location="cpu", weights_only=False)["rollout_id"] == 0
+    assert draft_checkpoint_for_round(tmp_path, 1).is_file()
+    assert not list(tmp_path.glob(".*.tmp-*"))
 
 
 @pytest.mark.unit

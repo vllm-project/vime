@@ -111,7 +111,7 @@ class UpdateWeightFromDistributed:
         return self.weight_version if pending is None else pending
 
     def set_external_draft_weights(self, payload: dict[str, Any] | None, draft_version: str | None) -> None:
-        """Stage a CPU Draft state for publication in the next Target update pause."""
+        """Stage a CPU or device-local Draft state for publication in the next Target update pause."""
         self._external_draft_named_tensors = payload
         self._external_draft_version = None if draft_version is None else str(draft_version)
 
@@ -125,13 +125,16 @@ class UpdateWeightFromDistributed:
         if not isinstance(payload, dict) or not payload.get("named_tensors"):
             return []
         device = accelerator.device(accelerator.current_device())
-        return [
-            (str(name), value.detach().to(device=device, non_blocking=False).contiguous())
-            for name, value in payload["named_tensors"]
-        ]
+        tensors = []
+        for name, value in payload["named_tensors"]:
+            if value.device == device:
+                # Allocated on the Draft stream, consumed on the sender stream.
+                value.record_stream(accelerator.current_stream(value.device))
+            tensors.append((str(name), value.detach().to(device=device, non_blocking=False).contiguous()))
+        return tensors
 
     @torch.no_grad()
-    def update_weights(self, *, resume_generation: bool = True) -> None:
+    def update_weights(self, *, resume_generation: bool = True, job=None) -> None:
         assert self._trainer is not None
         # Bump only once every engine has the new weights; a failure halfway
         # through must leave the version untouched so the next attempt publishes
@@ -167,7 +170,13 @@ class UpdateWeightFromDistributed:
         try:
             client = self._trainer.client
             client.draft = False
-            self._trainer.send_weights()
+            if job is None:
+                self._trainer.send_weights()
+            else:
+                payload, version = job.run(self._trainer.send_weights, get_gloo_group(), self.weight_version)
+                self.set_external_draft_weights(payload, version)
+                del payload
+                external_draft_pending = version is not None
 
             if external_draft_pending:
                 # One full draft round through the trainer: client.draft routes
