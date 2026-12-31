@@ -90,6 +90,7 @@ class Case:
     env: dict = field(default_factory=dict)
     timeout_in_minutes: int = 180
     precheck_script: str = ""
+    name: str = ""
 
 
 SUITES = {
@@ -118,7 +119,16 @@ SUITES = {
         ),
         Case("test_qwen3_4B_npu.py", A5_8),
     ],
-    "nightly": [],
+    "nightly": [
+        Case(
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": run_id},
+            timeout_in_minutes=2880,
+            name=run_id,
+        )
+        for run_id in ("run1", "run2", "run3", "run4", "run5")
+    ],
 }
 
 
@@ -217,6 +227,8 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
     command = "bash -c '" + "\n".join(commands) + "'"
 
     label = f":fire: {suite} [{case.preset.variant.upper()} {case.preset.resource_class}]: {case.script} {case.extra_args}".rstrip()
+    if case.name:
+        label = f"{label} [{case.name}]"
     step = {
         "label": label,
         "command": command,
@@ -229,6 +241,11 @@ def npu_step(suite: str, case: Case, image: str) -> dict:
         "plugins": [{"kubernetes": {"podSpecPatch": pod_patch}}],
         "env": step_env,
     }
+    if suite == "nightly":
+        # Repeated runs produce the same filenames. Keep each run's artifacts separate.
+        out_dir = f"perf_output/{Path(case.script).stem}/{case.name}"
+        step["env"].update(PERF_BASELINE_PATH=out_dir, PERF_OUT_DIR=out_dir)
+        step["artifact_paths"] = [f"{out_dir}/*.json", f"{out_dir}/*.png"]
     return step
 
 
