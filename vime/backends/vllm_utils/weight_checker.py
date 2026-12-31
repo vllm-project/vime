@@ -1,4 +1,4 @@
-"""Validate vLLM weight digests against the API server's managed rank layout."""
+"""Validate rank coverage and responses from the vLLM weight checker."""
 
 import re
 from collections.abc import Sequence
@@ -64,3 +64,19 @@ def validate_checksums(response: dict, expected_ranks: Sequence[str]) -> dict[st
             f"unexpected={sorted(ranks - set(expected_ranks))}"
         )
     return dict(checksums)
+
+
+def validate_compare_response(response: object) -> list[str]:
+    """Return mismatched keys from a well-formed weight comparison response."""
+    if not isinstance(response, dict):
+        raise ValueError(f"Invalid weight checker compare response {response!r}")
+    matched = response.get("match")
+    mismatches = response.get("mismatches")
+    if (
+        not isinstance(matched, bool)
+        or not isinstance(mismatches, list)
+        or not all(isinstance(key, str) and key for key in mismatches)
+        or matched == bool(mismatches)
+    ):
+        raise ValueError(f"Invalid weight checker compare response {response!r}")
+    return mismatches

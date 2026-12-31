@@ -23,7 +23,11 @@ from vime.backends.vllm_utils.runtime import (
     terminate_server_process,
 )
 from vime.backends.vllm_utils.server_control import register_worker, unregister_worker
-from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes, validate_checksums
+from vime.backends.vllm_utils.weight_checker import (
+    expected_rank_prefixes,
+    validate_checksums,
+    validate_compare_response,
+)
 from vime.ray.ray_actor import RayActor
 from vime.utils import accelerator, device_env
 from vime.utils.http_utils import _wrap_ipv6, get_host_info
@@ -32,6 +36,7 @@ from vime.utils.weight_sync import normalize_weight_transport
 
 logger = logging.getLogger(__name__)
 
+_MAX_DISPLAYED_MISMATCHES = 10
 _VLLM_WAKE_TAGS = frozenset({"weights", "kv_cache"})
 _LEGACY_VLLM_PARALLEL_FIELDS = frozenset({"tp_size", "pp_size", "pcp_size", "dp_size"})
 _INVALID_VLLM_PARALLEL_FIELDS = frozenset({"ep_size", "expert_parallel_size", "moe_dp_size", "moe_data_parallel_size"})
@@ -479,20 +484,16 @@ class VLLMEngine(RayActor):
             response = self._make_request("weight_checker", {"action": "checksum"}, timeout=timeout)
             return validate_checksums(response, expected_ranks)
 
-        if not baseline:
-            raise ValueError("Weight checker compare requires a baseline")
+        if not isinstance(baseline, dict) or not baseline:
+            raise ValueError("Weight checker compare requires a non-empty baseline dictionary")
         response = self._make_request("weight_checker", {"action": "compare", "baseline": baseline}, timeout=timeout)
-        if not isinstance(response, dict):
-            raise ValueError(f"Invalid weight checker compare response {response!r}")
-        matched = response.get("match")
-        mismatches = response.get("mismatches")
-        if (
-            not isinstance(matched, bool)
-            or not isinstance(mismatches, list)
-            or not all(isinstance(key, str) and key for key in mismatches)
-            or matched == bool(mismatches)
-        ):
-            raise ValueError(f"Invalid weight checker compare response {response!r}")
+        mismatches = validate_compare_response(response)
+        if len(mismatches) > _MAX_DISPLAYED_MISMATCHES:
+            logger.debug("Full weight checker mismatches: %s", mismatches)
+            raise ValueError(
+                f"mismatch_count={len(mismatches)}, mismatches={mismatches[:_MAX_DISPLAYED_MISMATCHES]}, "
+                f"omitted={len(mismatches) - _MAX_DISPLAYED_MISMATCHES}"
+            )
         if mismatches:
             raise ValueError(f"mismatches={mismatches}")
         return None

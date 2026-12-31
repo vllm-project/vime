@@ -1,8 +1,12 @@
-"""Rank coverage and digest validation for the vLLM checker protocol."""
+"""Rank coverage and response validation for the vLLM checker protocol."""
 
 import pytest
 
-from vime.backends.vllm_utils.weight_checker import expected_rank_prefixes, validate_checksums
+from vime.backends.vllm_utils.weight_checker import (
+    expected_rank_prefixes,
+    validate_checksums,
+    validate_compare_response,
+)
 
 NUM_GPUS = 0
 pytestmark = pytest.mark.unit
@@ -100,3 +104,28 @@ def test_validated_baseline_is_an_independent_dictionary():
     baseline = validate_checksums({"checksums": values}, ["dp0:pp0:pcp0:tp0"])
     values.clear()
     assert baseline == {"dp0:pp0:pcp0:tp0:w": "a" * 64}
+
+
+@pytest.mark.parametrize("mismatches", [[], ["layer.weight", "layer.bias"]])
+def test_validate_compare_response_returns_mismatches(mismatches):
+    response = {"match": not mismatches, "mismatches": mismatches}
+    assert validate_compare_response(response) == mismatches
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {"match": True},
+        {"mismatches": []},
+        {"match": 1, "mismatches": []},
+        {"match": False, "mismatches": "layer.weight"},
+        {"match": False, "mismatches": ["layer.weight", ""]},
+        {"match": False, "mismatches": [None]},
+        {"match": True, "mismatches": ["layer.weight"]},
+        {"match": False, "mismatches": []},
+    ],
+)
+def test_validate_compare_response_rejects_invalid_results(response):
+    with pytest.raises(ValueError, match="Invalid weight checker compare response"):
+        validate_compare_response(response)
