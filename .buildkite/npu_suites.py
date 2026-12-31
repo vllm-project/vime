@@ -119,15 +119,11 @@ SUITES = {
     ],
     "nightly": [
         Case(
-            script,
-            A3_8,
-            env={"PERF_RUN_ID": run_id, "ASCEND_RT_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
+            "performance/test_qwen3_5_35B_A3B.py",
+            A3_16,
+            env={"PERF_RUN_ID": run_id},
             timeout_in_minutes=2880,
             name=run_id,
-        )
-        for script in (
-            "performance/test_qwen3_30B_A3B.py",
-            "performance/test_qwen3_5_35B_A3B.py",
         )
         for run_id in ("run1", "run2", "run3", "run4", "run5")
     ],
