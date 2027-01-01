@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
 import torch
 import torch.nn.functional as F
@@ -10,6 +11,8 @@ from vime.utils import accelerator
 from vime.utils.types import RolloutBatch
 
 from .cp_utils import slice_with_cp
+
+_PAD_TOKEN_ID = 0
 
 
 @dataclass
@@ -23,6 +26,22 @@ class PackedSeqParamsWithCPUOffsets(PackedSeqParams):
     """
 
     cu_seqlens_q_cpu: tuple[int, ...] | None = None
+    pre_cp_tokens: list[torch.Tensor] | None = None
+
+    def get_full_input_ids(self) -> torch.Tensor | None:
+        """Build the padded THD stream locally from the original tokens, if retained."""
+        if self.pre_cp_tokens is None or self.cu_seqlens_q_cpu is None:
+            return None
+
+        # The last sample can absorb the final batch padding in the output tensor.
+        # Keep the original cu_seqlens, where that padding is a separate segment.
+        offsets = self.cu_seqlens_q_cpu
+        bounds = (*offsets[: len(self.pre_cp_tokens)], offsets[-1])
+        samples = []
+        for tokens, (start, end) in zip(self.pre_cp_tokens, pairwise(bounds), strict=True):
+            pad = end - start - tokens.numel()
+            samples.append(F.pad(tokens, (0, pad), value=_PAD_TOKEN_ID) if pad else tokens)
+        return (samples[0] if len(samples) == 1 else torch.cat(samples)).unsqueeze(0)
 
 
 def get_batch(
@@ -56,8 +75,6 @@ def get_batch(
     batch = data_iterator.get_next(keys)
 
     tokens = batch["tokens"]
-    # use 0 as the pad token id should be fine?
-    pad_token_id = 0
     pad_size = mpu.get_tensor_model_parallel_world_size() * pad_multiplier
 
     # for cp, we need all tokens to calculate logprob
@@ -80,12 +97,12 @@ def get_batch(
         global_pad_size = cp_size * pad_size
         pad = (global_pad_size - tokens.size(0) % global_pad_size) % global_pad_size
         if pad != 0:
-            tokens = F.pad(tokens, (0, pad), value=pad_token_id)
+            tokens = F.pad(tokens, (0, pad), value=_PAD_TOKEN_ID)
             cu_seqlens_list.append(cu_seqlens_list[-1] + pad)
 
         tokens = tokens.chunk(cp_size, dim=0)[cp_rank]
     else:
-        tokens = [slice_with_cp(t, pad_token_id) for t in tokens]
+        tokens = [slice_with_cp(t, _PAD_TOKEN_ID) for t in tokens]
 
         cu_seqlens_list = [0]
         for t in tokens:
@@ -96,7 +113,7 @@ def get_batch(
         # Always pad to reduce memory fragmentation and maybe make the computation faster
         pad = (pad_size - tokens.size(0) % pad_size) % pad_size
         if pad != 0:
-            tokens = F.pad(tokens, (0, pad), value=pad_token_id)
+            tokens = F.pad(tokens, (0, pad), value=_PAD_TOKEN_ID)
             cu_seqlens_list.append(cu_seqlens_list[-1] + pad)
 
         # thd requires the cu_seqlens to be of the origin length
@@ -108,6 +125,8 @@ def get_batch(
         cu_seqlens_q=cu_seqlens,
         cu_seqlens_kv=cu_seqlens,
         cu_seqlens_q_cpu=tuple(cu_seqlens_list),
+        # Only the mirrored THD layout has the per-sample padding used by this reconstruction.
+        pre_cp_tokens=batch["unconcat_tokens"] if cp_size > 1 and not allgather_cp else None,
         max_seqlen_q=max_seqlen,
         max_seqlen_kv=max_seqlen,
         qkv_format="thd",
